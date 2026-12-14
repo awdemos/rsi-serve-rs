@@ -229,6 +229,8 @@ dependencies = [
  "rsi-board",
  "rsi-parity",
  "rsi-runtime",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
