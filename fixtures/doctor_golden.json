@@ -1,0 +1,94 @@
+{
+  "schema_version": "1.0",
+  "repo_root": "/var/home/a/code/RedRSI-Serve",
+  "python": {
+    "control_python": "/var/home/a/.hermes/installs/87c1b95341e6c2e4/environments/37362909aa74468699658eb0f47b9c6a/venv/bin/python3",
+    "version": "3.14.9",
+    "ok": true,
+    "serving_python": "/var/home/a/.hermes/installs/87c1b95341e6c2e4/environments/37362909aa74468699658eb0f47b9c6a/venv/bin/python3"
+  },
+  "accelerator": {
+    "has_accelerator": true,
+    "vendor": "nvidia",
+    "count": 1,
+    "name": "NVIDIA GeForce RTX 4060 Ti",
+    "mem_gb": 16.0,
+    "arch": "sm_89"
+  },
+  "engines": {
+    "packages": {
+      "torch": false,
+      "sglang": false,
+      "vllm": false,
+      "vllm_ascend": false
+    },
+    "detected": [],
+    "recommended_engine_kind": "",
+    "ready": false
+  },
+  "llm_api": {
+    "configured": false,
+    "api_base": "",
+    "model": "",
+    "is_private_or_local": false,
+    "api_key_set": false,
+    "missing": [
+      "OPENAI_BASE_URL",
+      "OPENAI_API_KEY",
+      "OPENAI_MODEL"
+    ],
+    "reachable": null,
+    "reachability_detail": "",
+    "env_files_found": []
+  },
+  "model": {
+    "provided": false,
+    "path": "",
+    "valid": false,
+    "has_config_json": false,
+    "model_type": "",
+    "weight_files": 0,
+    "detail": "Not provided (pass --model /path/to/local/model to validate)"
+  },
+  "disk": {
+    "cwd": "/var/home/a/code/RedRSI-Serve",
+    "free_gb": 208.5,
+    "ok": true
+  },
+  "accelerator_lock": {
+    "held": false,
+    "path": "/tmp/redrsi-serve-accelerator.lock"
+  },
+  "available_scenarios": [
+    "sglang-4xH20-Hy4-Flash",
+    "sglang-8xGPU-HM-DS-V4.1",
+    "sglang-8xH20-DS-V4.1",
+    "sglang-8xH800-Qwen-27B",
+    "sglang-8xH800-Qwen-Next",
+    "vllm-8xH800-Qwen-27B",
+    "vllm-ascend-16xAscend910C-DS-V4.1",
+    "vllm-ascend-16xAscend950DT-Qwen-VL"
+  ],
+  "ready_for": {
+    "zero_gpu_demo": true,
+    "live_rsi": false,
+    "live_rsi_needs_model_path": false,
+    "ablation_3way": false
+  },
+  "recommended_mode": "0-gpu-demo",
+  "missing_for_live_rsi": [
+    "serving_engine(sglang_or_vllm)",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_KEY",
+    "OPENAI_MODEL",
+    "model_path(--model)"
+  ],
+  "recommended_commands": {
+    "preflight_tests": "PYTHONPATH=. python3 -m unittest discover -s tests",
+    "zero_gpu_demo": "./redrsi-serve demo --once",
+    "live_rsi_start": "./redrsi-serve start --model /path/to/your/local/model --engine-src auto --engine-kind sglang --minimal-baseline --allow-cold-restart --max-minutes 30 --daemon",
+    "live_rsi_monitor": "./redrsi-serve tui --once",
+    "live_rsi_stop": "./redrsi-serve stop",
+    "ablation_3way": "python3 engines/run_3way_ablation.py --scenario sglang-8xH800-Qwen-27B --model-path /path/to/your/local/model --output-json runs/ablation_result.json"
+  }
+}
