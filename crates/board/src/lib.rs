@@ -1,1 +1,14 @@
-//! board — see docs/PORT_MAP.md
+//! board — typed `shared_board.json` for the Rust port of RedRSI-Serve.
+//!
+//! Mirrors `fixtures/board_golden.json` (the schema authority) with a typed
+//! [`SharedBoard`], plus atomic writes and `runs/latest` symlink management
+//! matching the Python reference's on-disk behavior. See docs/PORT_MAP.md.
+
+mod store;
+mod types;
+
+pub use crate::store::{ensure_latest_link, read_board, write_atomic};
+pub use crate::types::{
+    AgentEntry, FleetEvent, GpuLock, Hotspot, LedgerEntry, ReadyRequest, RejectedEntry, Roofline,
+    Scheduler, SchedulerProfile, SharedBoard, WorkflowEvolution,
+};
