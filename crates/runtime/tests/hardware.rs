@@ -6,11 +6,28 @@
 //! never panic, and never propagate spawn errors.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use rsi_runtime::{
     accelerator_lock_path, detect_accelerators, detect_engines, disk_free_gb, load_redrsi_env,
     parse_env_file,
 };
+
+/// Serialize every test in this binary that touches process env — directly
+/// (`std::env::var`/`set_var`/`remove_var`) or indirectly via
+/// `load_redrsi_env`, which reads the three overlay keys. libtest runs
+/// tests in parallel threads, and edition 2024 marks env mutation `unsafe`
+/// precisely because concurrent env access is UB; holding this lock around
+/// all readers and the one writer removes that race. Poisoned locks (a
+/// holder panicked) are recovered via `into_inner` so one failing test
+/// cannot cascade into spurious lock panics.
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    ENV_LOCK
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 // ---------------------------------------------------------------------------
 // parse_env_file
@@ -189,6 +206,7 @@ fn unique_temp_repo(tag: &str) -> PathBuf {
 
 #[test]
 fn load_redrsi_env_never_leaks_malformed_line_values() {
+    let _env = env_lock(); // reads process env via load_redrsi_env
     // Fake secret assembled from fragments at runtime so it never appears
     // literally in source (or in any committed artifact).
     let secret = "sk-".to_string() + "FAKE";
@@ -210,6 +228,7 @@ fn load_redrsi_env_never_leaks_malformed_line_values() {
 
 #[test]
 fn load_redrsi_env_reads_file_and_process_env_wins() {
+    let _env = env_lock(); // reads OPENAI_BASE_URL + load_redrsi_env
     let root = unique_temp_repo("readfile");
     let file_val = "https://file.example.invalid/v1";
     std::fs::write(
@@ -232,6 +251,7 @@ fn load_redrsi_env_reads_file_and_process_env_wins() {
 
 #[test]
 fn load_redrsi_env_missing_file_is_empty_not_an_error() {
+    let _env = env_lock(); // reads all three overlay keys
     let root = unique_temp_repo("nofile");
     let map = load_redrsi_env(&root);
     // Only the process-env overlay keys may appear, never a panic/Err.
@@ -247,23 +267,25 @@ fn load_redrsi_env_missing_file_is_empty_not_an_error() {
 
 #[test]
 fn load_redrsi_env_overlays_process_env_vars() {
-    // SAFETY: this test only mutates OPENAI_MODEL, which no other test in
-    // this binary reads or writes; the test harness runs tests in threads
-    // but env access here is confined to this test's critical section.
+    // SAFETY: `env_lock()` is held for the whole test, and EVERY other test
+    // in this binary that reads or writes process env (directly or via
+    // `load_redrsi_env`) holds the same lock — so no concurrent
+    // `std::env` access can race with the mutations below, which is the
+    // hazard edition 2024's `unsafe` marker on `set_var`/`remove_var`
+    // exists for. The prior value of OPENAI_MODEL is restored before any
+    // assertion runs, and the lock guard is released on every exit path.
+    let _env = env_lock();
     let prior = std::env::var("OPENAI_MODEL").ok();
     unsafe { std::env::set_var("OPENAI_MODEL", "overlay-model-task4") };
-    let result = std::panic::catch_unwind(|| {
-        let map = load_redrsi_env(Path::new("/nonexistent-rsi-runtime-root-42"));
-        assert_eq!(
-            map.get("OPENAI_MODEL").map(String::as_str),
-            Some("overlay-model-task4")
-        );
-    });
+    let map = load_redrsi_env(Path::new("/nonexistent-rsi-runtime-root-42"));
     match prior {
         Some(v) => unsafe { std::env::set_var("OPENAI_MODEL", v) },
         None => unsafe { std::env::remove_var("OPENAI_MODEL") },
     }
-    result.expect("overlay test panicked");
+    assert_eq!(
+        map.get("OPENAI_MODEL").map(String::as_str),
+        Some("overlay-model-task4")
+    );
 }
 
 // ---------------------------------------------------------------------------
