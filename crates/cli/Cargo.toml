@@ -1,0 +1,13 @@
+[package]
+name = "rsi-serve"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+rsi-board = { path = "../board" }
+rsi-runtime = { path = "../runtime" }
+
+[dev-dependencies]
+rsi-parity = { path = "../parity" }
