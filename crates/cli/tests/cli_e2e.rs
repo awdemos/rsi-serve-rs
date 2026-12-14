@@ -81,61 +81,6 @@ fn doctor_json(dir: &Path, extra_args: &[&str]) -> Value {
         .unwrap_or_else(|e| panic!("doctor --json stdout must be valid JSON: {e}\n{text}"))
 }
 
-/// Structural parity with relaxed array lengths: identical key sets and type
-/// tags everywhere, elements matched against the golden prototype — but an
-/// array's length is NOT required to equal the golden's. The brief pins the
-/// demo board at 3 accepted + 2 rejected ledger entries while
-/// `board_golden.json` carries 5 + 3, so the demo board is schema-identical
-/// modulo array lengths (the strict `rsi_parity::assert_schema_match` is used
-/// for the doctor report, where lengths are host-invariant).
-fn assert_schema_match_relaxed_arrays(got: &Value, golden: &Value, path: &str) {
-    match (got, golden) {
-        (Value::Object(g), Value::Object(golden_obj)) => {
-            for (key, golden_val) in golden_obj {
-                let got_val = g
-                    .get(key)
-                    .unwrap_or_else(|| panic!("{path}.{key}: missing key (present in golden)"));
-                let p = if path.is_empty() {
-                    key.clone()
-                } else {
-                    format!("{path}.{key}")
-                };
-                assert_schema_match_relaxed_arrays(got_val, golden_val, &p);
-            }
-            for key in g.keys() {
-                assert!(
-                    golden_obj.contains_key(key),
-                    "{path}.{key}: unexpected key (absent from golden)"
-                );
-            }
-        }
-        (Value::Array(g), Value::Array(golden_arr)) => {
-            if let Some(prototype) = golden_arr.first() {
-                for (i, got_val) in g.iter().enumerate() {
-                    assert_schema_match_relaxed_arrays(got_val, prototype, &format!("{path}[{i}]"));
-                }
-            }
-        }
-        (got_val, golden_val) => {
-            let tag = |v: &Value| match v {
-                Value::Null => "null",
-                Value::Bool(_) => "bool",
-                Value::Number(_) => "number",
-                Value::String(_) => "string",
-                Value::Array(_) => "array",
-                Value::Object(_) => "object",
-            };
-            assert_eq!(
-                tag(got_val),
-                tag(golden_val),
-                "{path}: expected {}, got {}",
-                tag(golden_val),
-                tag(got_val)
-            );
-        }
-    }
-}
-
 /// `doctor --json` must be schema-identical to fixtures/doctor_golden.json:
 /// 14 top-level keys, `ready_for` with exactly 4 keys including
 /// `live_rsi_needs_model_path` (controller ruling 1: fixture wins).
@@ -293,7 +238,11 @@ fn demo_writes_board() {
     let text = fs::read_to_string(&board_path).unwrap();
     let board: Value = serde_json::from_str(&text).expect("board is valid JSON");
     let golden = rsi_parity::load_fixture("board_golden.json");
-    assert_schema_match_relaxed_arrays(&board, &golden, "");
+    // Strict parity (controller ruling): the demo board mirrors
+    // board_golden.json structurally — key sets, types, AND array lengths;
+    // only element values stay synthetic.
+    assert_schema_match(&board, &golden)
+        .expect("demo board must be schema-identical to board_golden.json");
 
     // Brief-pinned demo values.
     assert_eq!(board["status"], "stopped");
@@ -303,8 +252,16 @@ fn demo_writes_board() {
     assert!((board["baseline_tok_s"].as_f64().unwrap() - 1069.6).abs() < 1e-9);
     assert!((board["current_best_tok_s"].as_f64().unwrap() - 5059.3).abs() < 1e-9);
     assert!((board["cumulative_speedup_pct"].as_f64().unwrap() - 373.0).abs() < 1e-9);
-    assert_eq!(board["accepted_ledger"].as_array().unwrap().len(), 3);
-    assert_eq!(board["rejected_recent"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        board["accepted_ledger"].as_array().unwrap().len(),
+        golden["accepted_ledger"].as_array().unwrap().len()
+    );
+    assert_eq!(
+        board["rejected_recent"].as_array().unwrap().len(),
+        golden["rejected_recent"].as_array().unwrap().len()
+    );
+    assert_eq!(board["accepted_count"], 5);
+    assert_eq!(board["rejected_count"], 3);
     assert_eq!(board["gpu_lock"]["locked"], false);
 
     // runs/latest resolves to the run dir.
