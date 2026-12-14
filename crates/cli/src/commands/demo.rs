@@ -5,6 +5,11 @@
 //! accumulation), points `runs/latest` at it, and prints one text frame.
 //! `--once` is accepted and is the default and only M0 behavior (no live
 //! TUI loop yet).
+//!
+//! Schema contract: the board is schema-identical to `fixtures/board_golden.json`
+//! — identical key sets, types, AND array lengths (controller ruling: the
+//! golden IS the upstream demo output, so the demo mirrors it structurally;
+//! element values stay synthetic per the brief).
 
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,7 +17,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use clap::Args;
 use rsi_board::{
-    GpuLock, LedgerEntry, RejectedEntry, Roofline, SharedBoard, ensure_latest_link, write_atomic,
+    AgentEntry, FleetEvent, GpuLock, Hotspot, LedgerEntry, ReadyRequest, RejectedEntry, Roofline,
+    Scheduler, SharedBoard, WorkflowEvolution, ensure_latest_link, write_atomic,
 };
 use serde_json::{Map, Value, json};
 
@@ -67,9 +73,11 @@ fn obj(v: Value) -> Map<String, Value> {
     v.as_object().cloned().unwrap_or_default()
 }
 
-/// The synthetic demo board (brief-pinned values; all 35 golden keys via
-/// `SharedBoard`'s serde contract). A stopped showcase run: no agents or
-/// fleet events, telemetry dicts in fixture shape.
+/// The synthetic demo board: brief-pinned top-level values (status, model,
+/// GPU, throughputs) with every golden array at its exact fixture length
+/// (5 accepted / 3 rejected / 5 agents / 3 fleet events / 4 hotspots /
+/// 2 ready requests / 8 devices / 2 dead symbols) so strict schema parity
+/// against `board_golden.json` holds.
 fn synthetic_board(now: f64) -> SharedBoard {
     let accepted_ledger = vec![
         LedgerEntry {
@@ -111,6 +119,32 @@ fn synthetic_board(now: f64) -> SharedBoard {
             hypothesis: "Eliminate per-step GPU torch.arange allocation & host stream sync in target verification (Δp=0.0000)".to_string(),
             finished_ts: now - 400.0,
         },
+        LedgerEntry {
+            seq_id: 27,
+            git_commit: "e57f0c1".to_string(),
+            agent_id: "agent_scheduler".to_string(),
+            role: "scheduler".to_string(),
+            apply_mode: "hot_code".to_string(),
+            gpu_eval_sec: 19.4,
+            after_tok_s: 5012.8,
+            speedup_pct: 1.44,
+            target_scope: "srt/managers/scheduler.py::prefill_batch_size".to_string(),
+            hypothesis: "Raise dynamic prefill batch ceiling under 8x H800 topology to eliminate decode-phase starvation under heavy load (Δp=0.0000)".to_string(),
+            finished_ts: now - 200.0,
+        },
+        LedgerEntry {
+            seq_id: 34,
+            git_commit: "f92b3d8".to_string(),
+            agent_id: "agent_coordinator".to_string(),
+            role: "global_coordinator".to_string(),
+            apply_mode: "tier3_cached".to_string(),
+            gpu_eval_sec: 52.1,
+            after_tok_s: 5059.3,
+            speedup_pct: 0.93,
+            target_scope: "topology::prefix_aware_dp_balancer".to_string(),
+            hypothesis: "Enable prefix-aware DP load balancing to smooth radix-cache hit rates across the 8-GPU ring (Δp=0.0000)".to_string(),
+            finished_ts: now - 100.0,
+        },
     ];
     let rejected_recent = vec![
         RejectedEntry {
@@ -128,6 +162,14 @@ fn synthetic_board(now: f64) -> SharedBoard {
             apply_mode: "golden_reject".to_string(),
             gpu_eval_sec: 2.1,
             reject_reason: "E2E Lossless Fidelity Gate: mean Δp=0.0182 > calibrated floor 0.0025 -> instant atomic rollback".to_string(),
+        },
+        RejectedEntry {
+            seq_id: 35,
+            agent_id: "agent_scheduler".to_string(),
+            role: "scheduler".to_string(),
+            apply_mode: "gpu_eval".to_string(),
+            gpu_eval_sec: 25.3,
+            reject_reason: "Throughput Regression: tok/s 5041.2 < best 5059.3 -> rejected, rolled back".to_string(),
         },
     ];
 
@@ -190,21 +232,167 @@ fn synthetic_board(now: f64) -> SharedBoard {
             "sample_age_sec": 1.1,
             "latest_devices": [
                 {"index": 0, "util_pct": 72.0, "mem_used_mb": 64200, "mem_total_mb": 81920},
-                {"index": 1, "util_pct": 72.0, "mem_used_mb": 64200, "mem_total_mb": 81920}
+                {"index": 1, "util_pct": 72.0, "mem_used_mb": 64200, "mem_total_mb": 81920},
+                {"index": 2, "util_pct": 72.0, "mem_used_mb": 64200, "mem_total_mb": 81920},
+                {"index": 3, "util_pct": 72.0, "mem_used_mb": 64200, "mem_total_mb": 81920},
+                {"index": 4, "util_pct": 65.0, "mem_used_mb": 64200, "mem_total_mb": 81920},
+                {"index": 5, "util_pct": 65.0, "mem_used_mb": 64200, "mem_total_mb": 81920},
+                {"index": 6, "util_pct": 65.0, "mem_used_mb": 64200, "mem_total_mb": 81920},
+                {"index": 7, "util_pct": 65.0, "mem_used_mb": 64200, "mem_total_mb": 81920}
             ]
         })),
         gpu_lock: GpuLock {
             locked: false,
+            scheduler: Scheduler {
+                ready: vec![
+                    ReadyRequest {
+                        agent_id: "agent_coordinator".to_string(),
+                        class: "fast".to_string(),
+                        wait_sec: 0.4,
+                        estimated_service_sec: 2.0,
+                        req_id: "101".to_string(),
+                    },
+                    ReadyRequest {
+                        agent_id: "agent_spec_graph".to_string(),
+                        class: "fast".to_string(),
+                        wait_sec: 1.1,
+                        estimated_service_sec: 3.5,
+                        req_id: "102".to_string(),
+                    },
+                ],
+                ..Default::default()
+            },
             ..Default::default()
         },
-        agents: Vec::new(),
-        fleet_events: Vec::new(),
-        hotspots: Vec::new(),
+        agents: vec![
+            AgentEntry {
+                agent_id: "agent_coordinator".to_string(),
+                role: "global_coordinator".to_string(),
+                state: "proposing".to_string(),
+                detail: "Global coordination".to_string(),
+                target: "all editable engine surfaces".to_string(),
+                submissions: 8,
+                accepts: 5,
+                prompt_tokens: 14250,
+                completion_tokens: 3120,
+                llm_tok_s: 48.2,
+                last_think_sec: 1.8,
+                hot_plugged: false,
+            },
+            AgentEntry {
+                agent_id: "agent_spec_graph".to_string(),
+                role: "spec_graph".to_string(),
+                state: "proposing".to_string(),
+                detail: "Speculative decoding".to_string(),
+                target: "speculative algorithms & CUDA graphs".to_string(),
+                submissions: 7,
+                accepts: 3,
+                prompt_tokens: 11800,
+                completion_tokens: 2650,
+                llm_tok_s: 52.1,
+                last_think_sec: 2.1,
+                hot_plugged: false,
+            },
+            AgentEntry {
+                agent_id: "agent_kernel_attn".to_string(),
+                role: "kernel_attn".to_string(),
+                state: "proposing".to_string(),
+                detail: "Attention kernels".to_string(),
+                target: "attention & matmul CUDA kernels".to_string(),
+                submissions: 9,
+                accepts: 4,
+                prompt_tokens: 16400,
+                completion_tokens: 3890,
+                llm_tok_s: 45.7,
+                last_think_sec: 1.5,
+                hot_plugged: false,
+            },
+            AgentEntry {
+                agent_id: "agent_scheduler".to_string(),
+                role: "scheduler".to_string(),
+                state: "proposing".to_string(),
+                detail: "Batch scheduling".to_string(),
+                target: "scheduler & batch manager".to_string(),
+                submissions: 6,
+                accepts: 3,
+                prompt_tokens: 9600,
+                completion_tokens: 2100,
+                llm_tok_s: 50.3,
+                last_think_sec: 1.9,
+                hot_plugged: false,
+            },
+            AgentEntry {
+                agent_id: "agent_memory".to_string(),
+                role: "memory".to_string(),
+                state: "proposing".to_string(),
+                detail: "KV-cache tuning".to_string(),
+                target: "memory pool & radix cache".to_string(),
+                submissions: 5,
+                accepts: 2,
+                prompt_tokens: 8200,
+                completion_tokens: 1750,
+                llm_tok_s: 47.8,
+                last_think_sec: 2.4,
+                hot_plugged: false,
+            },
+        ],
+        fleet_events: vec![
+            FleetEvent {
+                ts: now - 1500.0,
+                op: "hot_plug_agent".to_string(),
+                agent_id: "agent_kernel_attn".to_string(),
+                role: "kernel_attn".to_string(),
+                reason: "spawned on-demand for attn kernel sweep".to_string(),
+            },
+            FleetEvent {
+                ts: now - 900.0,
+                op: "scale_down_agent".to_string(),
+                agent_id: "agent_memory".to_string(),
+                role: "memory".to_string(),
+                reason: "idle beyond timeout, returned to pool".to_string(),
+            },
+            FleetEvent {
+                ts: now - 300.0,
+                op: "hot_plug_agent".to_string(),
+                agent_id: "agent_scheduler".to_string(),
+                role: "scheduler".to_string(),
+                reason: "spawned for scheduler tuning under high load".to_string(),
+            },
+        ],
+        hotspots: vec![
+            Hotspot {
+                kernel: "flash_attn_varlen_fwd".to_string(),
+                share_pct: 34.2,
+                self_ms: 3.12,
+            },
+            Hotspot {
+                kernel: "verify_draft_model".to_string(),
+                share_pct: 21.8,
+                self_ms: 1.98,
+            },
+            Hotspot {
+                kernel: "nccl_allreduce".to_string(),
+                share_pct: 18.5,
+                self_ms: 1.67,
+            },
+            Hotspot {
+                kernel: "radix_cache_insert".to_string(),
+                share_pct: 12.1,
+                self_ms: 1.10,
+            },
+        ],
         accepted_count: accepted_ledger.len() as u64,
         rejected_count: rejected_recent.len() as u64,
         accepted_ledger,
         rejected_recent,
-        workflow_evolution: Default::default(),
+        workflow_evolution: WorkflowEvolution {
+            generation: 4,
+            default_mode: "adaptive_dual_loop".to_string(),
+            dead_symbols: vec![
+                "legacy_tp8_fallback".to_string(),
+                "deprecated_spec_draft_v1".to_string(),
+            ],
+        },
     }
 }
 
