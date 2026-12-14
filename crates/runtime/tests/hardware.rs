@@ -14,13 +14,15 @@ use rsi_runtime::{
 };
 
 /// Serialize every test in this binary that touches process env — directly
-/// (`std::env::var`/`set_var`/`remove_var`) or indirectly via
-/// `load_redrsi_env`, which reads the three overlay keys. libtest runs
-/// tests in parallel threads, and edition 2024 marks env mutation `unsafe`
-/// precisely because concurrent env access is UB; holding this lock around
-/// all readers and the one writer removes that race. Poisoned locks (a
-/// holder panicked) are recovered via `into_inner` so one failing test
-/// cannot cascade into spurious lock panics.
+/// (`std::env::var`/`set_var`/`remove_var`/`temp_dir`, the last being a
+/// TMPDIR getenv read) or indirectly via `load_redrsi_env` (reads the three
+/// overlay keys), `accelerator_lock_path` (calls `temp_dir`), or
+/// `unique_temp_repo` (calls `temp_dir`; only ever called from locked
+/// tests). libtest runs tests in parallel threads, and edition 2024 marks
+/// env mutation `unsafe` precisely because concurrent env access is UB;
+/// holding this lock around all readers and the one writer removes that
+/// race. Poisoned locks (a holder panicked) are recovered via `into_inner`
+/// so one failing test cannot cascade into spurious lock panics.
 fn env_lock() -> std::sync::MutexGuard<'static, ()> {
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     ENV_LOCK
@@ -90,6 +92,7 @@ fn parse_env_file_empty_text() {
 
 #[test]
 fn disk_free_gb_on_temp_dir_is_ok_and_positive() {
+    let _env = env_lock(); // std::env::temp_dir() reads TMPDIR from process env
     // NOTE: the brief suggested `/`, but on some hosts (e.g. Fedora
     // composefs) `/` is a read-only mount reporting 0 KB available.
     // Per the structural-invariants ruling we probe a path that must be
@@ -267,11 +270,13 @@ fn load_redrsi_env_missing_file_is_empty_not_an_error() {
 
 #[test]
 fn load_redrsi_env_overlays_process_env_vars() {
-    // SAFETY: `env_lock()` is held for the whole test, and EVERY other test
-    // in this binary that reads or writes process env (directly or via
-    // `load_redrsi_env`) holds the same lock — so no concurrent
-    // `std::env` access can race with the mutations below, which is the
-    // hazard edition 2024's `unsafe` marker on `set_var`/`remove_var`
+    // SAFETY: `env_lock()` is held for the whole test, and EVERY test in
+    // this binary that touches process env — directly (`std::env::var`,
+    // `set_var`, `remove_var`, `temp_dir`) or indirectly via helpers that
+    // do (`load_redrsi_env`, `accelerator_lock_path`, `unique_temp_repo`) —
+    // holds the same lock. libtest runs tests in parallel threads, so the
+    // getenv-style reads cannot race the mutations below; that is exactly
+    // the hazard edition 2024's `unsafe` marker on `set_var`/`remove_var`
     // exists for. The prior value of OPENAI_MODEL is restored before any
     // assertion runs, and the lock guard is released on every exit path.
     let _env = env_lock();
@@ -294,6 +299,7 @@ fn load_redrsi_env_overlays_process_env_vars() {
 
 #[test]
 fn accelerator_lock_path_points_into_temp_dir() {
+    let _env = env_lock(); // accelerator_lock_path() calls std::env::temp_dir()
     let p: PathBuf = accelerator_lock_path();
     assert_eq!(
         p.file_name().map(|s| s.to_string_lossy().to_string()),
