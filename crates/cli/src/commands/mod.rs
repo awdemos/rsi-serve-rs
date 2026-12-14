@@ -1,23 +1,19 @@
 //! Subcommand implementations.
 //!
-//! M0: every subcommand is a stub that prints "<cmd>: not implemented in M0"
-//! to stderr and exits with code 2. `doctor` and `demo` land in later tasks.
+//! M0: `doctor` and `demo` are implemented (Task 5); every other subcommand
+//! is a stub that prints "<cmd>: not implemented in M0" to stderr and exits
+//! with code 2.
 
 use std::process::ExitCode;
+
+pub mod demo;
+pub mod doctor;
 
 const NOT_IMPLEMENTED_EXIT_CODE: u8 = 2;
 
 fn not_implemented(command: &str) -> ExitCode {
     eprintln!("{command}: not implemented in M0");
     ExitCode::from(NOT_IMPLEMENTED_EXIT_CODE)
-}
-
-pub fn doctor() -> ExitCode {
-    not_implemented("doctor")
-}
-
-pub fn demo() -> ExitCode {
-    not_implemented("demo")
 }
 
 pub fn tui() -> ExitCode {

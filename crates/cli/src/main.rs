@@ -5,6 +5,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 mod commands;
+mod doctor_report;
+
+use commands::{demo::DemoArgs, doctor::DoctorArgs};
 
 #[derive(Parser)]
 #[command(
@@ -20,9 +23,9 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Probe hardware, serving engine, and LLM API configuration
-    Doctor,
+    Doctor(DoctorArgs),
     /// Render the 0-GPU demo board
-    Demo,
+    Demo(DemoArgs),
     /// Interactive terminal UI
     Tui,
     /// Web dashboard
@@ -44,8 +47,8 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::Doctor => commands::doctor(),
-        Command::Demo => commands::demo(),
+        Command::Doctor(args) => commands::doctor::run(args),
+        Command::Demo(args) => commands::demo::run(args),
         Command::Tui => commands::tui(),
         Command::Web => commands::web(),
         Command::Start => commands::start(),
