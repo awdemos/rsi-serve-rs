@@ -84,13 +84,37 @@ fn doctor_json(dir: &Path, extra_args: &[&str]) -> Value {
 /// `doctor --json` must be schema-identical to fixtures/doctor_golden.json:
 /// 14 top-level keys, `ready_for` with exactly 4 keys including
 /// `live_rsi_needs_model_path` (controller ruling 1: fixture wins).
+///
+/// Host-hermetic (fix round 1): three golden arrays have host-dependent
+/// lengths — `engines.detected` (non-empty wherever torch/sglang/vllm
+/// import), `missing_for_live_rsi` (6 entries on GPU-less hosts or with a
+/// stale lock file), `llm_api.env_files_found` (non-empty when
+/// `~/.redrsi.env` exists). Their contents are blanked on BOTH sides before
+/// the strict check, so key sets, element types, and every other length
+/// (incl. the 8 scenarios and 6 recommended commands) stay strictly verified
+/// while host-specific array lengths do not gate the suite.
 #[test]
 fn doctor_json_schema_parity() {
     let dir = TempDir::new("doctor-parity");
     let got = doctor_json(&dir.0, &[]);
 
     let golden = rsi_parity::load_fixture("doctor_golden.json");
-    assert_schema_match(&got, &golden)
+    let mut got_n = got.clone();
+    let mut golden_n = golden.clone();
+    // Blank contents only when the slot IS an array: a wrong type at these
+    // paths must still fail the strict check against golden's array.
+    let blank_if_array = |v: &mut Value| {
+        if v.is_array() {
+            *v = Value::Array(Vec::new());
+        }
+    };
+    blank_if_array(&mut got_n["engines"]["detected"]);
+    blank_if_array(&mut golden_n["engines"]["detected"]);
+    blank_if_array(&mut got_n["missing_for_live_rsi"]);
+    blank_if_array(&mut golden_n["missing_for_live_rsi"]);
+    blank_if_array(&mut got_n["llm_api"]["env_files_found"]);
+    blank_if_array(&mut golden_n["llm_api"]["env_files_found"]);
+    assert_schema_match(&got_n, &golden_n)
         .expect("doctor --json must be schema-identical to doctor_golden.json");
 
     // Belt-and-braces on the ruling-1 specifics (also implied by parity).
