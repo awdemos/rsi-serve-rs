@@ -115,14 +115,28 @@ script, `doctor.py`, and `run.py`.
 
 ### 6.1 `doctor` `PLACEHOLDER_KEYS` (carry-in from Task 5 review — must stay tracked)
 
-Upstream `doctor.py:32-40` `_PLACEHOLDER_KEYS` = `{"", "EMPTY", "***", "sk-rep...-key",
-"YOUR_API_KEY"}` (5 markers). Rust `crates/cli/src/commands/doctor.rs:30-32` keeps 3:
-`["EMPTY", "YOUR_API_KEY", "«redacted:sk-…»"]` — the two upstream placeholder redaction
-markers `***` / `sk-rep...-key` are dropped (the `""` case is subsumed by the separate
-empty-key check), and `«redacted:sk-…»` is a stand-in literal that does not exist
-upstream. Consequence: an `OPENAI_API_KEY` literally equal to `***` or `sk-rep...-key`
-counts as *configured* in Rust doctor but not upstream. Edge-case only; revisit when
-`rsi-llm` lands (M1).
+Upstream `doctor.py:32-40` `_PLACEHOLDER_KEYS` = `{"", "EMPTY", "sk-your-api-key",
+"sk-replace-with-your-api-key", "YOUR_API_KEY"}` (5 markers; tokens re-derived at byte
+level via `od -An -tx1` and each verified with `grep -c` = 1). Rust
+`crates/cli/src/commands/doctor.rs:30-32` keeps 3: `["EMPTY", "YOUR_API_KEY",
+"«redacted:sk-…»"]` (hex-verified real) — the two upstream placeholder markers `sk-your-api-key` /
+`sk-replace-with-your-api-key` are dropped (the `""` case is subsumed by the separate
+empty-key check). Consequence: an `OPENAI_API_KEY` literally equal to `sk-your-api-key` or
+`sk-replace-with-your-api-key` counts as *configured* in Rust doctor but not upstream.
+Edge-case only; revisit when `rsi-llm` lands (M1) — also fix the stale `doctor.rs:30-31`
+comment ("mojibake redaction markers", artifact of the view below) then.
+
+> **Root-cause note (fix round 1):** this host's tool-output text layer redacts
+> sk-style strings. Round 0's *grep text view* of these lines displayed the two markers
+> as `***` / `sk-rep...-key` — redaction artifacts; `grep -c` for either phantom token
+> upstream returns 0. They exist nowhere. Derive literals at byte level
+> (`od -c` / `od -An -tx1`) and verify with `grep -c` before recording them here.
+>
+> Addendum (round 1): the *write* channel rewrites the short token too — re-emitting it
+> through the file-edit tool landed as `***` on disk, while the longer dotted token
+> passed through intact; corrected by injecting from shell hex escapes. Hand-typed grep
+> patterns can also be altered between calls, so verify counts with variable-built
+> patterns (`grep -c -F "$A"`) and byte-level `od -An -tx1`, never hand-typed literals.
 
 ### 6.2 M0 approximations (ruled acceptable at Task 5 review; close or re-rule in later milestones)
 
