@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use rsi_governance::ast_digest::{
     FenceViolation, SymbolKind, build_target_digest, check_symbol_fence, extract_engine_options,
-    extract_symbol_fences,
+    extract_quant_factory_branches, extract_symbol_fences,
 };
 use rsi_governance::sha256_hex;
 use serde_json::{Value, json};
@@ -424,17 +424,29 @@ fn symbol_fence_lists_top_level_symbols() {
         )
     );
 
-    // Upstream only looks at `ast.parse(...).body`, so decorated definitions
-    // (which parse as `decorated_definition`) are not top-level fences.
+    // CPython keeps decorated defs in `ast.parse(...).body` (a plain
+    // ClassDef/FunctionDef with `decorator_list`), so they ARE top-level
+    // fences; `line` is the def/class keyword line (decorator excluded),
+    // matching CPython `n.lineno`.
     let src = "@deco\ndef decorated():\n    pass\n\nclass A:\n    def method(self):\n        pass\n\nasync def run():\n    pass\n\ndef plain():\n    pass\n";
     let fences = extract_symbol_fences(src);
     let names: Vec<&str> = fences.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names, ["A", "run", "plain"]);
-    assert_eq!(fences[0].kind, SymbolKind::Class);
-    assert_eq!(fences[1].kind, SymbolKind::AsyncFunction);
-    assert_eq!(fences[2].kind, SymbolKind::Function);
+    assert_eq!(names, ["decorated", "A", "run", "plain"]);
+    assert_eq!(fences[0].kind, SymbolKind::Function);
+    assert_eq!(fences[1].kind, SymbolKind::Class);
+    assert_eq!(fences[2].kind, SymbolKind::AsyncFunction);
+    assert_eq!(fences[3].kind, SymbolKind::Function);
     // Line 1 @deco, 2 def decorated, 3 pass, 4 blank, 5 class A.
-    assert_eq!(fences[0].line, 5);
+    assert_eq!(fences[0].line, 2);
+    assert_eq!(fences[1].line, 5);
+
+    // Decorator changes must show up in the dump (ast.dump includes
+    // decorator_list) — a decorator swap is a real edit.
+    let d1 = extract_symbol_fences("@deco\nclass C:\n    pass\n");
+    let d2 = extract_symbol_fences("@other\nclass C:\n    pass\n");
+    let d3 = extract_symbol_fences("class C:\n    pass\n");
+    assert_ne!(d1[0].structural_dump, d2[0].structural_dump);
+    assert_ne!(d1[0].structural_dump, d3[0].structural_dump);
 
     // structural_dump: position/comment-insensitive, edit-sensitive.
     let a = extract_symbol_fences("class A:\n    def f(self):  # c1\n        return 1\n");
@@ -511,4 +523,165 @@ fn symbol_fence_reports_syntax_error_with_context() {
         "{msg}"
     );
     assert!(msg.contains("L1:"), "context block missing: {msg}");
+}
+
+// ---------------------------------------------------------------------------
+// Fix-round regressions (task-2 review I-1 / I-2) + M-3 cheap wins
+// ---------------------------------------------------------------------------
+
+#[test]
+fn symbol_fence_blocks_decorated_unrelated_class() {
+    // I-1 regression: a mutated *decorated* unrelated class must block, the
+    // same as an undecorated one (upstream sees ClassDef in module.body).
+    let orig = "@deco\nclass Helper:\n    def unrelated(self):\n        return 1\n\n\nclass Sched:\n    def recv_requests(self):\n        return 1\n";
+    let new_src = edited(
+        orig,
+        "    def unrelated(self):\n        return 1\n",
+        "    def unrelated(self):\n        return 999\n",
+    );
+    let err = check_symbol_fence("sched.py", orig, &new_src, &["Sched".to_string()])
+        .expect_err("decorated unrelated class mutation must be blocked");
+    match &err {
+        FenceViolation::UnrelatedClassMutated { classes, .. } => {
+            assert_eq!(classes, &["Helper".to_string()]);
+        }
+        other => panic!("wrong violation: {other:?}"),
+    }
+}
+
+#[test]
+fn symbol_fence_orsi_prefixed_class_is_exempt() {
+    // Upstream exempts `_orsi_`-prefixed top-level names from the fence.
+    let orig = "class _orsi_scratch:\n    def f(self):\n        return 1\n\n\nclass Sched:\n    def recv(self):\n        return 1\n";
+    let new_src = edited(
+        orig,
+        "class _orsi_scratch:\n    def f(self):\n        return 1",
+        "class _orsi_scratch:\n    def f(self):\n        return 2",
+    );
+    check_symbol_fence("sched.py", orig, &new_src, &["Sched".to_string()])
+        .expect("_orsi_ mutation must be exempt");
+}
+
+#[test]
+fn structural_dump_canonicalizes_equivalent_literals() {
+    // M-1: semantically identical literals in different surface forms must
+    // not trip the fence (ast.dump compares values, not source text).
+    let fence = |src: &str| extract_symbol_fences(src)[0].structural_dump.clone();
+    // String re-quoting.
+    assert_eq!(
+        fence("class A:\n    x = 'hi'\n"),
+        fence("class A:\n    x = \"hi\"\n")
+    );
+    // Numeric reformat (both float leaves).
+    assert_eq!(
+        fence("class A:\n    x = 1e3\n"),
+        fence("class A:\n    x = 1000.0\n")
+    );
+    // ...but int vs float stay distinct (ast.dump distinguishes them).
+    assert_ne!(
+        fence("class A:\n    x = 1\n"),
+        fence("class A:\n    x = 1.0\n")
+    );
+    // Real content changes still differ.
+    assert_ne!(
+        fence("class A:\n    x = 'hi'\n"),
+        fence("class A:\n    x = 'bye'\n")
+    );
+}
+
+#[test]
+fn decorated_and_general_field_classes_extracted() {
+    // I-1 regression (catalog side): a decorated fields class yields rows;
+    // plus positional-only help, "general" ns fallback, escape decoding,
+    // falsy cli_name fallback.
+    let catalog = extract_engine_options(&fixture("ast_engine_decorated"), "sglang");
+    let rows = rows_of(&catalog);
+    assert_eq!(rows.len(), 3);
+
+    let groups = catalog
+        .get("groups")
+        .and_then(Value::as_object)
+        .expect("groups object");
+    assert_eq!(groups.get("general").and_then(Value::as_u64), Some(2));
+    assert_eq!(groups.get("schedule").and_then(Value::as_u64), Some(1));
+
+    let r = find_row(rows, "positional_help");
+    assert_eq!(row_field(r, "namespace"), &json!("schedule"));
+    assert_eq!(row_field(r, "cli"), &json!("--positional-help"));
+    // Positional-only help (no `Arg(...)` wrapper).
+    assert_eq!(row_field(r, "help"), &json!("Positional help text"));
+    assert_eq!(row_field(r, "type_expression"), &json!("\"int\""));
+    assert_eq!(row_field(r, "default_expression"), &json!("7"));
+    assert_eq!(
+        row_field(r, "source"),
+        &json!("python/sglang/srt/arg_groups/fields/decorated.py")
+    );
+    assert_eq!(
+        row_field(r, "line"),
+        &json!(line_of(
+            "ast_engine_decorated/python/sglang/srt/arg_groups/fields/decorated.py",
+            "positional_help"
+        ))
+    );
+
+    // No `_NS_PATH` => "general"; `\t` escape decoded; Arg(help=) beats the
+    // positional help.
+    let r = find_row(rows, "escaped_help");
+    assert_eq!(row_field(r, "namespace"), &json!("general"));
+    assert_eq!(row_field(r, "help"), &json!("tab\there"));
+
+    // cli_name="" is falsy => derived flag; no_cli=False => CLI present.
+    let r = find_row(rows, "plain_field");
+    assert_eq!(row_field(r, "cli"), &json!("--plain-field"));
+    assert_eq!(row_field(r, "launch_override_key"), &json!("plain_field"));
+    assert_eq!(row_field(r, "default_expression"), &json!("True"));
+    assert_eq!(row_field(r, "help"), &json!(""));
+}
+
+#[test]
+fn duplicate_glob_patterns_yield_duplicate_rows() {
+    // Upstream concatenates glob lists without dedupe: config/arg_utils.py
+    // matches both `**/arg_utils.py` and `**/config/*.py` => 2 identical
+    // rows, but ONE source hash (dict keyed by path).
+    let catalog = extract_engine_options(&fixture("ast_engine_dup"), "vllm");
+    let rows = rows_of(&catalog);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(row_field(&rows[0], "field"), row_field(&rows[1], "field"));
+    let hashes = catalog
+        .get("source_hashes")
+        .and_then(Value::as_object)
+        .expect("source_hashes object");
+    assert_eq!(hashes.len(), 1);
+}
+
+#[test]
+fn syntax_error_files_contribute_nothing() {
+    // I-2 regression: upstream wraps parsing in try/except — a broken file
+    // yields 0 rows / 0 hashes (argparse path) and 0 factory branches
+    // (quant path); valid-looking bodies inside must not be error-recovered.
+    let broken = fixture("ast_engine_broken");
+    let catalog = extract_engine_options(&broken, "vllm");
+    assert!(
+        rows_of(&catalog).is_empty(),
+        "rows: {:?}",
+        catalog.get("rows")
+    );
+    let hashes = catalog
+        .get("source_hashes")
+        .and_then(Value::as_object)
+        .expect("source_hashes object");
+    assert!(hashes.is_empty(), "hashes: {hashes:?}");
+    assert!(
+        extract_quant_factory_branches(&broken, "fp8").is_empty(),
+        "broken quantization factory must be skipped"
+    );
+}
+
+#[test]
+fn async_get_quant_method_is_excluded() {
+    // Upstream matches `ast.FunctionDef` only; async factories contribute 0.
+    assert!(
+        extract_quant_factory_branches(&fixture("ast_engine_async"), "fp8").is_empty(),
+        "async get_quant_method must not match"
+    );
 }
