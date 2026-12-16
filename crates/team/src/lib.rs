@@ -12,11 +12,14 @@
 
 mod autoscale;
 mod manager;
+pub mod mock;
 mod notes;
 mod prompts;
+pub mod workflow;
 
 pub use autoscale::{
-    AgentStat, DemandContext, EvolverOutcome, FleetView, RetiredRole, WorkflowAndFleetEvolver,
+    AgentStat, AgentWorkflowConfig, DemandContext, EvolverOutcome, FleetView, RetiredRole,
+    WorkflowAndFleetEvolver,
 };
 pub use manager::{
     AgentLiveStats, AgentTeamManager, FleetAction, ManagerConfig, RemoveOutcome, SpawnOutcome,

@@ -827,6 +827,7 @@ name = "rsi-board"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "rsi-governance",
  "rsi-parity",
  "serde",
  "serde_json",
@@ -887,20 +888,29 @@ dependencies = [
  "anyhow",
  "clap",
  "rsi-board",
+ "rsi-governance",
+ "rsi-llm",
  "rsi-parity",
  "rsi-runtime",
+ "rsi-scheduler",
+ "rsi-team",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
 name = "rsi-team"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "rsi-board",
  "rsi-governance",
+ "rsi-llm",
+ "rsi-scheduler",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

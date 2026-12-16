@@ -7,9 +7,14 @@ edition = "2024"
 anyhow = { workspace = true }
 clap = { workspace = true }
 rsi-board = { path = "../board" }
+rsi-governance = { path = "../governance" }
+rsi-llm = { path = "../llm" }
 rsi-runtime = { path = "../runtime" }
+rsi-scheduler = { path = "../scheduler" }
+rsi-team = { path = "../team" }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["preserve_order"] }
+tokio = { workspace = true }
 
 [dev-dependencies]
 rsi-parity = { path = "../parity" }

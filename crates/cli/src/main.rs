@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 mod commands;
 mod doctor_report;
 
-use commands::{demo::DemoArgs, doctor::DoctorArgs};
+use commands::{demo::DemoArgs, doctor::DoctorArgs, start::StartArgs};
 
 #[derive(Parser)]
 #[command(
@@ -30,8 +30,8 @@ enum Command {
     Tui,
     /// Web dashboard
     Web,
-    /// Start the autonomous optimization controller
-    Start,
+    /// Start the autonomous optimization controller (M1: `--mock-engine`)
+    Start(StartArgs),
     /// Stop the running controller
     Stop,
     /// Run outer-loop distillation on a finished run
@@ -51,7 +51,7 @@ fn main() -> ExitCode {
         Command::Demo(args) => commands::demo::run(args),
         Command::Tui => commands::tui(),
         Command::Web => commands::web(),
-        Command::Start => commands::start(),
+        Command::Start(args) => commands::start::run(args),
         Command::Stop => commands::stop(),
         Command::Evolve => commands::evolve(),
         Command::PrepareEngine => commands::prepare_engine(),

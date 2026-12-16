@@ -4,8 +4,8 @@
 //!
 //! Deviations from upstream (documented in the task report): board reads are
 //! parameterized (`FleetView` + `TopologyContext` + `&AgentTeamManager`), and
-//! `get_agent_workflow_config` is intentionally not ported (Task 6 owns the
-//! workflow loop that consumes it).
+//! `get_agent_workflow_config` is ported verbatim (Task 6) with the dict
+//! returned as the typed [`AgentWorkflowConfig`].
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -105,9 +105,35 @@ pub struct RetiredRole {
     pub reason: String,
 }
 
+/// Upstream `get_agent_workflow_config` return dict (typed: the workflow
+/// runner consumes it every round). Field names mirror the upstream keys.
+#[derive(Clone, Debug)]
+pub struct AgentWorkflowConfig {
+    pub generation: u64,
+    /// `"precision_split" | "turbo_fused" | "standard_6step"`.
+    pub execution_mode: String,
+    pub inv_soft_steps: u64,
+    pub inv_hard_steps: u64,
+    pub inv_soft_sec: f64,
+    pub inv_hard_sec: f64,
+    pub fuse_analyze_implement: bool,
+    pub source_window_per_item: u64,
+    pub source_window_total: u64,
+    pub impl_temperature: f64,
+    /// `sorted(dead_symbols)[-16:]` (upstream sorts for the prompt list).
+    pub dead_symbols: Vec<String>,
+    pub evolved_guardrails: Vec<String>,
+    pub synergy_clues: Vec<String>,
+}
+
 struct EvolverState {
     generation: u64,
     dead_symbols: BTreeMap<String, String>,
+    /// Insertion order of `dead_symbols` keys (upstream dict semantics):
+    /// the "last 20" window in `summary_dict` and the "last 16" prompt list
+    /// are taken from here, not from BTreeMap sort order (task-5 carry-forward
+    /// #3). In-memory only: the persisted state file keeps the map alone.
+    dead_order: Vec<String>,
     evolved_guardrails: Vec<String>,
     synergy_clues: Vec<String>,
     agent_stats: BTreeMap<String, AgentStat>,
@@ -194,6 +220,7 @@ impl WorkflowAndFleetEvolver {
             inner: Mutex::new(EvolverState {
                 generation: 1,
                 dead_symbols: BTreeMap::new(),
+                dead_order: Vec::new(),
                 evolved_guardrails: Vec::new(),
                 synergy_clues: Vec::new(),
                 agent_stats: BTreeMap::new(),
@@ -274,15 +301,21 @@ impl WorkflowAndFleetEvolver {
     /// Upstream `summary_dict`.
     pub fn summary_dict(&self) -> Value {
         let state = self.lock();
+        // Upstream slices the insertion-ordered dict (`list(...)[:-20:]`);
+        // `dead_order` reproduces that window. Serialized via BTreeMap the
+        // JSON key order is sorted — membership is the parity contract.
+        let mut dead_window: BTreeMap<String, String> = BTreeMap::new();
+        for k in state.dead_order.iter().rev().take(20).rev() {
+            if let Some(v) = state.dead_symbols.get(k) {
+                dead_window.insert(k.clone(), v.clone());
+            }
+        }
         json!({
             "generation": state.generation,
             "bounds": {"min_agents": self.min_agents, "max_agents": self.max_agents},
             "enable_turbo_fusion": self.enable_turbo_fusion,
             "dead_symbols_count": state.dead_symbols.len(),
-            "dead_symbols": serde_json::to_value(
-                state.dead_symbols.iter().rev().take(20).rev()
-                    .collect::<BTreeMap<&String, &String>>()
-            ).unwrap_or(Value::Null),
+            "dead_symbols": serde_json::to_value(dead_window).unwrap_or(Value::Null),
             "evolved_guardrails": serde_json::to_value(
                 state.evolved_guardrails.iter().rev().take(12).rev().collect::<Vec<_>>()
             ).unwrap_or(Value::Null),
@@ -297,6 +330,92 @@ impl WorkflowAndFleetEvolver {
             ).unwrap_or(Value::Null),
             "recent_events": state.evolution_events.iter().rev().take(20).rev().collect::<Vec<_>>(),
         })
+    }
+
+    /// Upstream `get_agent_workflow_config` (workflow_evolution.py:113-165),
+    /// ported verbatim — the nested-workflow runner calls this every round
+    /// (Task 6, carry-forward #2). `role` is unused upstream (kept for
+    /// call-site symmetry); the precision branch is driven by
+    /// `agent_stats[agent_id].precision_rounds_left`.
+    pub fn get_agent_workflow_config(
+        &self,
+        agent_id: &str,
+        role: &str,
+        agent_mode: &str,
+        ready_q_depth: u64,
+        no_ready_streak_sec: f64,
+    ) -> AgentWorkflowConfig {
+        let _ = role; // unused upstream
+        let state = self.lock();
+        let precision_rounds_left = state
+            .agent_stats
+            .get(agent_id)
+            .map(|s| s.precision_rounds_left)
+            .unwrap_or(0);
+        let mut sorted_dead: Vec<String> = state.dead_symbols.keys().cloned().collect();
+        sorted_dead.sort();
+        let dead_syms: Vec<String> = sorted_dead.iter().rev().take(16).rev().cloned().collect();
+        let guardrails: Vec<String> = state
+            .evolved_guardrails
+            .iter()
+            .rev()
+            .take(8)
+            .rev()
+            .cloned()
+            .collect();
+        let clues: Vec<String> = state
+            .synergy_clues
+            .iter()
+            .rev()
+            .take(6)
+            .rev()
+            .cloned()
+            .collect();
+
+        let mut cfg = if precision_rounds_left > 0 {
+            AgentWorkflowConfig {
+                generation: state.generation,
+                execution_mode: "precision_split".to_string(),
+                inv_soft_steps: 1,
+                inv_hard_steps: 2,
+                inv_soft_sec: 35.0,
+                inv_hard_sec: 70.0,
+                fuse_analyze_implement: false,
+                source_window_per_item: 8500,
+                source_window_total: 26000,
+                impl_temperature: 0.12,
+                dead_symbols: Vec::new(),
+                evolved_guardrails: Vec::new(),
+                synergy_clues: Vec::new(),
+            }
+        } else {
+            let starving = ready_q_depth == 0 && no_ready_streak_sec >= 15.0;
+            let use_turbo = self.enable_turbo_fusion && (agent_mode == "parallel" || starving);
+            AgentWorkflowConfig {
+                generation: state.generation,
+                execution_mode: if use_turbo {
+                    "turbo_fused"
+                } else {
+                    "standard_6step"
+                }
+                .to_string(),
+                inv_soft_steps: 1,
+                inv_hard_steps: if use_turbo { 2 } else { 3 },
+                inv_soft_sec: 30.0,
+                inv_hard_sec: 65.0,
+                fuse_analyze_implement: use_turbo,
+                source_window_per_item: 6500,
+                source_window_total: 20000,
+                impl_temperature: 0.22,
+                dead_symbols: Vec::new(),
+                evolved_guardrails: Vec::new(),
+                synergy_clues: Vec::new(),
+            }
+        };
+        cfg.dead_symbols = dead_syms;
+        cfg.evolved_guardrails = guardrails;
+        cfg.synergy_clues = clues;
+        cfg
     }
 
     /// Upstream `validate_spawn_request`: reject non-optimizing
@@ -399,9 +518,12 @@ impl WorkflowAndFleetEvolver {
             || error_text.contains("Native CPU configuration validation:")
         {
             let rule = error_text
+                .trim()
                 .lines()
                 .last()
-                .map(|l| truncate_chars(l.trim(), 200))
+                // Upstream: `error_text.strip().splitlines()[-1][:200]` — raw
+                // slice of the raw last line (task-5 minor: no per-line trim).
+                .map(|l| truncate_chars(l, 200))
                 .unwrap_or_default();
             if !rule.is_empty() && !state.evolved_guardrails.iter().any(|g| g == &rule) {
                 state
@@ -501,6 +623,7 @@ impl WorkflowAndFleetEvolver {
                                 ds.clone(),
                                 format!("0 runtime calls in #{}", o.target_scope),
                             );
+                            state.dead_order.push(ds.clone());
                             added.push(ds.clone());
                         }
                     }
