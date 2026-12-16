@@ -10,14 +10,23 @@
 //! - [`roofline`]: heterogeneous accelerator Speed-of-Light bounds.
 //! - [`sandbox`]: role write-ACLs, frozen-core lock, immutable launch keys,
 //!   foreign/unused file exclusion (upstream `verify_role_write_acl_and_hygiene`
-//!   authorization subset; AST fences land with Task 2).
+//!   authorization subset; the AST symbol-fence machinery lives in
+//!   [`ast_digest`]).
 //! - [`keys`]: frozen-core patterns + immutable launch keys.
+//! - [`ast_digest`]: tree-sitter AST digests — engine option catalogs,
+//!   target digest, quant-factory branches, and sandbox symbol fences.
 
+pub mod ast_digest;
 pub mod contracts;
 pub mod keys;
 pub mod roofline;
 pub mod sandbox;
 
+pub use ast_digest::{
+    FactoryBranch, FactoryImport, FenceViolation, MacroLeverDecl, SymbolFence, SymbolKind,
+    TargetDigest, build_target_digest, check_symbol_fence, extract_engine_options,
+    extract_quant_factory_branches, extract_symbol_fences, stage_allowed_ns,
+};
 pub use contracts::{
     ActiveClaim, AttemptRecord, CudaExtensionSpec, FileEdit, PatchRequest, now_unix_ts,
     py_json_dumps, sha256_hex,
