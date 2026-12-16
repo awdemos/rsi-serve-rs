@@ -1,0 +1,1303 @@
+//! `ParallelNestedWorkflowRunner` — the nested 6-step specialist workflow
+//! loop (Task 6). Parity port of upstream `redrsi_serve/nested_workflow.py`
+//! (`run_one_workflow_round` + helpers), driven as a tokio task per
+//! specialist; the offline lifecycle wrapper lives in `rsi-cli`'s `start`.
+//!
+//! The six steps (upstream status strings kept verbatim):
+//! 1. `1/6_profile` — AST digest (cached per commit) + seed discovery.
+//! 2. `2/6_analyze` — workflow config from the evolver, then the analyze
+//!    call (skipped when the config fuses analyze+implement).
+//! 3. `3/6_implement` (or `3/6_fused_synth`) — the proposal call.
+//! 4. `4/6_self_repair_N` / `4/6_preflight_blocked` — CPU validation
+//!    (dead-symbol guardrail → role ACL → duplicate fingerprint) with a
+//!    bounded repair loop (`MAX_REPAIRS = 2`, upstream parity).
+//! 5. `5/6_queued_gpu` / `5/6_claim_conflict` — scope claim, then scheduler
+//!    submit and await the verdict record.
+//! 6. `6/6_adopted` / `6/6_rejected` — notes, evolver, board fold, journal.
+//!
+//! Deviations from upstream (documented in the task report):
+//! - `orchestration/workflow_helpers.py` (policy loading, span inspection,
+//!   diagnostics) is not ported in M1: the mock lifecycle has no profiler
+//!   producer, so seed discovery uses only the explicitly mounted files.
+//! - The stagnation-doctor adapter (step 1) waits for the M2 profiler seam.
+//! - Round artifacts land in `runs/<id>/nested_workflows/<agent>/round_NNN/`
+//!   (`implement_output.json`, `analyze_output.json`, `implement_repair_N.json`).
+//! - `req_id` randomness uses a process-local counter + nanos instead of
+//!   `uuid4` (no new dependency; collision behavior identical for the mock).
+//! - The verdict is awaited through the port scheduler's oneshot channel
+//!   instead of the upstream thread-pool future.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rsi_board::LiveBoard;
+use rsi_governance::{
+    IMMUTABLE_LAUNCH_KEYS, PatchRequest, TargetDigest, build_target_digest, now_unix_ts,
+    verify_write_acl,
+};
+use rsi_llm::{LlmClient, LlmError};
+use rsi_scheduler::CentralScheduler;
+use serde_json::{Map, Value, json};
+
+use crate::autoscale::{AgentWorkflowConfig, WorkflowAndFleetEvolver};
+use crate::notes::ThreadSafeTaskNotes;
+use crate::{EvolverOutcome, py_f64, truncate_chars};
+
+/// Upstream `MAX_REPAIRS` (step 4 bounded self-repair loop).
+const MAX_REPAIRS: u32 = 2;
+
+/// Upstream analyze-call temperature (`nested_workflow.py` step 2).
+const ANALYZE_TEMPERATURE: f64 = 0.25;
+/// Upstream repair-call temperature (step 4).
+const REPAIR_TEMPERATURE: f64 = 0.2;
+
+/// Why a round ended without a GPU verdict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundKind {
+    Adopted,
+    Rejected,
+    Abstained,
+    PreflightBlocked,
+    ClaimConflict,
+}
+
+impl RoundKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            RoundKind::Adopted => "adopted",
+            RoundKind::Rejected => "rejected",
+            RoundKind::Abstained => "abstained",
+            RoundKind::PreflightBlocked => "preflight_blocked",
+            RoundKind::ClaimConflict => "claim_conflict",
+        }
+    }
+}
+
+/// What one [`ParallelNestedWorkflowRunner::run_round`] produced.
+#[derive(Clone, Debug)]
+pub struct RoundOutcome {
+    pub kind: RoundKind,
+    pub round: u64,
+    /// Parsed request (absent only when the agent abstained).
+    pub request: Option<PatchRequest>,
+    /// Scheduler verdict (absent when no submit happened).
+    pub verdict: Option<rsi_governance::AttemptRecord>,
+}
+
+/// Runner failure modes (LLM seam, verdict channel, artifact IO).
+#[derive(Debug)]
+pub enum WorkflowError {
+    Llm(LlmError),
+    VerdictChannelClosed,
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for WorkflowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WorkflowError::Llm(e) => write!(f, "workflow proposal failed: {e}"),
+            WorkflowError::VerdictChannelClosed => {
+                write!(
+                    f,
+                    "scheduler verdict channel closed before a record arrived"
+                )
+            }
+            WorkflowError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for WorkflowError {}
+
+impl From<LlmError> for WorkflowError {
+    fn from(e: LlmError) -> Self {
+        WorkflowError::Llm(e)
+    }
+}
+
+impl From<std::io::Error> for WorkflowError {
+    fn from(e: std::io::Error) -> Self {
+        WorkflowError::Io(e)
+    }
+}
+
+impl From<anyhow::Error> for WorkflowError {
+    fn from(e: anyhow::Error) -> Self {
+        WorkflowError::Io(std::io::Error::other(e.to_string()))
+    }
+}
+
+impl From<serde_json::Error> for WorkflowError {
+    fn from(e: serde_json::Error) -> Self {
+        WorkflowError::Io(std::io::Error::other(e.to_string()))
+    }
+}
+
+/// Everything one specialist runner needs (upstream constructor kwargs).
+pub struct RunnerCfg<L: LlmClient> {
+    pub agent_id: String,
+    pub role: String,
+    pub mission: String,
+    pub llm: Arc<L>,
+    pub scheduler: Arc<CentralScheduler>,
+    pub board: Arc<LiveBoard>,
+    pub task_notes: Arc<ThreadSafeTaskNotes>,
+    pub evolver: Option<Arc<WorkflowAndFleetEvolver>>,
+    /// On-disk engine tree the digest + ACL fences apply to.
+    pub engine_dir: PathBuf,
+    pub hot_plugged: bool,
+    /// Explicitly mounted source files for seed discovery (M1 has no
+    /// profiler producer for the upstream hotpath/introspection channels).
+    pub explicit_files: Vec<String>,
+}
+
+static REQ_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// One specialist's nested workflow loop. `Send + Sync` (shared across the
+/// CLI's round-robin driver); per-round state lives behind mutexes.
+pub struct ParallelNestedWorkflowRunner<L: LlmClient> {
+    agent_id: String,
+    role: String,
+    mission: String,
+    llm: Arc<L>,
+    scheduler: Arc<CentralScheduler>,
+    board: Arc<LiveBoard>,
+    task_notes: Arc<ThreadSafeTaskNotes>,
+    evolver: Option<Arc<WorkflowAndFleetEvolver>>,
+    engine_dir: PathBuf,
+    hot_plugged: bool,
+    explicit_files: Vec<String>,
+    round: Mutex<u64>,
+    digest_cache: Mutex<Option<(String, TargetDigest)>>,
+    last_feedback: Mutex<String>,
+}
+
+impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
+    pub fn new(cfg: RunnerCfg<L>) -> Self {
+        Self {
+            agent_id: cfg.agent_id,
+            role: cfg.role,
+            mission: cfg.mission,
+            llm: cfg.llm,
+            scheduler: cfg.scheduler,
+            board: cfg.board,
+            task_notes: cfg.task_notes,
+            evolver: cfg.evolver,
+            engine_dir: cfg.engine_dir,
+            hot_plugged: cfg.hot_plugged,
+            explicit_files: cfg.explicit_files,
+            round: Mutex::new(0),
+            digest_cache: Mutex::new(None),
+            last_feedback: Mutex::new(String::new()),
+        }
+    }
+
+    /// Upstream `last_feedback` (the step-6 telemetry string fed back into
+    /// the next round's prompt).
+    pub fn last_feedback(&self) -> String {
+        self.last_feedback.lock().expect("feedback lock").clone()
+    }
+
+    fn set_feedback(&self, s: String) {
+        *self.last_feedback.lock().expect("feedback lock") = s;
+    }
+
+    /// Run one full nested-workflow round (upstream
+    /// `run_one_workflow_round`). Errors only for seam failures (LLM,
+    /// verdict channel, artifact IO); business outcomes (abstain, block,
+    /// claim conflict, reject) are `Ok` with the matching [`RoundKind`].
+    pub async fn run_round(&self) -> Result<RoundOutcome, WorkflowError> {
+        let round = {
+            let mut g = self.round.lock().expect("round lock");
+            *g += 1;
+            *g
+        };
+        let r_dir = self
+            .board
+            .run_dir()
+            .join("nested_workflows")
+            .join(&self.agent_id)
+            .join(format!("round_{round:03}"));
+        std::fs::create_dir_all(&r_dir)?;
+        let mut claimed: Option<String> = None;
+        let result = self.run_round_inner(round, &r_dir, &mut claimed).await;
+        if let Some(scope) = claimed.take() {
+            self.board.release_claim(&self.agent_id, &scope);
+        }
+        result
+    }
+
+    async fn run_round_inner(
+        &self,
+        round: u64,
+        r_dir: &Path,
+        claimed: &mut Option<String>,
+    ) -> Result<RoundOutcome, WorkflowError> {
+        // -- Step 1/6: profile + digest + seed discovery ---------------------
+        let snap = self.board.snapshot();
+        self.board.update_agent_status(
+            &self.agent_id,
+            &self.role,
+            "1/6_profile",
+            &format!("R{round} AST digest & bottleneck waterfall"),
+            "",
+            None,
+            None,
+            Some(self.hot_plugged),
+        )?;
+        let _digest = self.refresh_digest(&snap.current_commit).await?;
+        let seeds = self.discover_seed_files().await?;
+
+        // -- Step 2-3/6: workflow config + proposal ---------------------------
+        let wf = self.workflow_config(&snap);
+        let imp_out = self.propose(&wf, &snap, &seeds, r_dir).await?;
+
+        let (mut req, _fleet_notes) = parse_proposal_to_patch_request(
+            &self.agent_id,
+            &self.role,
+            round,
+            &imp_out,
+            &Map::new(),
+            &Map::new(),
+        );
+        req.created_ts = now_unix_ts();
+
+        if !has_content(&req) {
+            return Ok(self.abstain(round, &req, &imp_out));
+        }
+
+        // -- Step 4/6: CPU validation + bounded self-repair -------------------
+        let mut repair_idx: u32 = 0;
+        loop {
+            match self.validate_candidate(&req) {
+                Ok(()) => break,
+                Err(err) => {
+                    if let Some(ev) = &self.evolver {
+                        ev.record_preflight_block(&self.agent_id, &self.role, &err);
+                        self.sync_evolution();
+                    }
+                    if repair_idx >= MAX_REPAIRS {
+                        self.set_feedback(format!(
+                            "CPU Preflight rejected after {MAX_REPAIRS} repair attempts: {}",
+                            truncate_chars(&err, 320)
+                        ));
+                        self.board.update_agent_status(
+                            &self.agent_id,
+                            &self.role,
+                            "4/6_preflight_blocked",
+                            &truncate_chars(&err, 90),
+                            &req.target_scope,
+                            None,
+                            None,
+                            Some(self.hot_plugged),
+                        )?;
+                        self.journal(
+                            round,
+                            RoundKind::PreflightBlocked,
+                            Some(&imp_out),
+                            Some(&req),
+                            None,
+                        )?;
+                        return Ok(RoundOutcome {
+                            kind: RoundKind::PreflightBlocked,
+                            round,
+                            request: Some(req),
+                            verdict: None,
+                        });
+                    }
+                    repair_idx += 1;
+                    self.board.update_agent_status(
+                        &self.agent_id,
+                        &self.role,
+                        &format!("4/6_self_repair_{repair_idx}"),
+                        &truncate_chars(&err, 90),
+                        &req.target_scope,
+                        None,
+                        None,
+                        Some(self.hot_plugged),
+                    )?;
+                    let repair_prompt = format!(
+                        "你的上一个提案在 CPU 快速预检阶段被拦截 (attempt {repair_idx}/{MAX_REPAIRS}): {err}\n\
+                         Revise the proposal so it passes CPU preflight while staying inside your ACL fence \
+                         and targeting a live symbol. Output the same single JSON object contract."
+                    );
+                    let out = self
+                        .llm
+                        .chat_json(&self.implement_system(), &repair_prompt, REPAIR_TEMPERATURE)
+                        .await?;
+                    write_json(
+                        &r_dir.join(format!("implement_repair_{repair_idx}.json")),
+                        &out,
+                    )?;
+                    let (repaired, _) = parse_proposal_to_patch_request(
+                        &self.agent_id,
+                        &self.role,
+                        round,
+                        &out,
+                        &Map::new(),
+                        &Map::new(),
+                    );
+                    req = repaired;
+                    req.created_ts = now_unix_ts();
+                    if !has_content(&req) {
+                        return Ok(self.abstain(round, &req, &imp_out));
+                    }
+                }
+            }
+        }
+
+        // -- Step 5/6: claim + submit -----------------------------------------
+        if !self.board.try_claim(
+            &self.agent_id,
+            &self.role,
+            &req.target_scope,
+            &req.hypothesis,
+        ) {
+            self.set_feedback(format!(
+                "Target `{}` is claimed in-flight by a parallel workflow; choose an orthogonal target or wait for the holder to finish.",
+                req.target_scope
+            ));
+            self.board.update_agent_status(
+                &self.agent_id,
+                &self.role,
+                "5/6_claim_conflict",
+                &truncate_chars(&req.hypothesis, 90),
+                &req.target_scope,
+                None,
+                None,
+                Some(self.hot_plugged),
+            )?;
+            self.journal(
+                round,
+                RoundKind::ClaimConflict,
+                Some(&imp_out),
+                Some(&req),
+                None,
+            )?;
+            return Ok(RoundOutcome {
+                kind: RoundKind::ClaimConflict,
+                round,
+                request: Some(req),
+                verdict: None,
+            });
+        }
+        *claimed = Some(req.target_scope.clone());
+        self.board.update_agent_status(
+            &self.agent_id,
+            &self.role,
+            "5/6_queued_gpu",
+            &req.hypothesis,
+            &req.target_scope,
+            None,
+            None,
+            Some(self.hot_plugged),
+        )?;
+
+        let rec = self
+            .scheduler
+            .submit(&req)
+            .await
+            .map_err(|_| WorkflowError::VerdictChannelClosed)?;
+
+        // Upstream scheduler `finally`: GPU idle + queue telemetry after verdict.
+        self.board.set_gpu_lock_state(
+            false,
+            "",
+            "idle",
+            "",
+            Some(self.scheduler.ready_depth() as u64),
+            rec.gpu_eval_sec,
+        )?;
+        self.board.refresh_scheduler_telemetry(
+            self.scheduler.pending_count() as u64,
+            self.scheduler.ready_depth() as u64,
+        )?;
+
+        // -- Step 6/6: decide, persist, journal --------------------------------
+        let tel_str = if rec.eval_telemetry.is_empty() {
+            "{}".to_string()
+        } else {
+            serde_json::to_string(&rec.eval_telemetry).unwrap_or_else(|_| "{}".into())
+        };
+        let is_transient = !rec.accepted
+            && ([
+                "Cold-restart rate gate",
+                "unrecognized arguments: ----",
+                "System stopped:",
+                "Scheduler error:",
+            ]
+            .iter()
+            .any(|tok| rec.reject_reason.contains(tok))
+                || (rec.apply_mode == "precheck_reject"
+                    && ["Connection refused", "timed out"]
+                        .iter()
+                        .any(|tok| rec.reject_reason.contains(tok))));
+
+        self.board.record_attempt(&req, &rec)?;
+        if let Some(ev) = &self.evolver {
+            ev.record_attempt_outcome(&EvolverOutcome {
+                agent_id: self.agent_id.clone(),
+                role: self.role.clone(),
+                target_scope: req.target_scope.clone(),
+                accepted: rec.accepted,
+                speedup_pct: rec.speedup_pct,
+                after_tok_s: rec.after_tok_s,
+                reject_reason: rec.reject_reason.clone(),
+                eval_telemetry: Some(Value::Object(rec.eval_telemetry.clone())),
+                current_commit: rec.git_commit.clone(),
+                stage_waterfall: None,
+            });
+            self.sync_evolution();
+        }
+
+        if rec.accepted {
+            let after = rec.after_tok_s.unwrap_or(0.0);
+            self.task_notes.record_round_outcome(
+                rec.seq_id,
+                "CANDIDATE_ADOPTED",
+                &format!("[{}] `{}`: {}", self.role, req.target_scope, rec.hypothesis),
+                &format!(
+                    "{} tok/s ({:+.2}%, mode={}, commit={})",
+                    py_f64(after),
+                    rec.speedup_pct,
+                    rec.apply_mode,
+                    rec.git_commit
+                ),
+                None,
+            );
+            self.board.update_agent_status(
+                &self.agent_id,
+                &self.role,
+                "6/6_adopted",
+                &format!("+{:.2}% -> {} tok/s", rec.speedup_pct, py_f64(after)),
+                &req.target_scope,
+                None,
+                None,
+                Some(self.hot_plugged),
+            )?;
+            self.set_feedback(format!(
+                "STEP 6 ADOPTED #{}! `{}` -> {} tok/s ({:+.2}%, commit={}). Real Eval Telemetry: {}.",
+                rec.seq_id,
+                req.target_scope,
+                py_f64(after),
+                rec.speedup_pct,
+                rec.git_commit,
+                tel_str
+            ));
+            self.journal(
+                round,
+                RoundKind::Adopted,
+                Some(&imp_out),
+                Some(&req),
+                Some(&rec),
+            )?;
+            return Ok(RoundOutcome {
+                kind: RoundKind::Adopted,
+                round,
+                request: Some(req),
+                verdict: Some(rec),
+            });
+        }
+
+        if !is_transient && rec.apply_mode != "precheck_reject" {
+            let call_counts = rec.eval_telemetry.get("rebound_call_counts");
+            self.task_notes.record_round_outcome(
+                rec.seq_id,
+                "CANDIDATE_REJECTED",
+                &format!("[{}] `{}`: {}", self.role, req.target_scope, rec.hypothesis),
+                &format!(
+                    "{} | call_counts={}",
+                    truncate_chars(&rec.reject_reason, 180),
+                    py_repr(call_counts)
+                ),
+                None,
+            );
+        }
+        self.board.update_agent_status(
+            &self.agent_id,
+            &self.role,
+            "6/6_rejected",
+            &truncate_chars(&rec.reject_reason, 90),
+            &req.target_scope,
+            None,
+            None,
+            Some(self.hot_plugged),
+        )?;
+        let fleet_str = String::new();
+        self.set_feedback(format!(
+            "STEP 6 REJECTED #{} on `{}` (mode={}): {}. Real Eval Telemetry: {}{fleet_str}",
+            rec.seq_id, req.target_scope, rec.apply_mode, rec.reject_reason, tel_str
+        ));
+        self.journal(
+            round,
+            RoundKind::Rejected,
+            Some(&imp_out),
+            Some(&req),
+            Some(&rec),
+        )?;
+        Ok(RoundOutcome {
+            kind: RoundKind::Rejected,
+            round,
+            request: Some(req),
+            verdict: Some(rec),
+        })
+    }
+
+    // -- steps ----------------------------------------------------------------
+
+    /// Upstream `_get_or_refresh_digest`: cache keyed by commit.
+    async fn refresh_digest(&self, commit: &str) -> Result<TargetDigest, WorkflowError> {
+        if let Some((c, d)) = self.digest_cache.lock().expect("digest lock").as_ref()
+            && c == commit
+        {
+            return Ok(d.clone());
+        }
+        let engine_dir = self.engine_dir.clone();
+        let engine_type = self.scheduler.engine_kind().to_string();
+        let digest = tokio::task::spawn_blocking(move || {
+            let mut model_cfg: BTreeMap<String, Value> = BTreeMap::new();
+            model_cfg.insert(
+                "path".to_string(),
+                Value::String(engine_dir.display().to_string()),
+            );
+            build_target_digest(
+                &engine_dir,
+                &engine_type,
+                &model_cfg,
+                &IMMUTABLE_LAUNCH_KEYS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<String>>(),
+                "e2e",
+            )
+        })
+        .await
+        .map_err(|e| WorkflowError::Io(std::io::Error::other(e.to_string())))?;
+        *self.digest_cache.lock().expect("digest lock") =
+            Some((commit.to_string(), digest.clone()));
+        Ok(digest)
+    }
+
+    /// Upstream `_discover_seed_files` (M1: explicit mounts only — see module
+    /// doc). Dedup, preserve order, cap 8.
+    async fn discover_seed_files(&self) -> Result<Vec<String>, WorkflowError> {
+        let engine_dir = self.engine_dir.clone();
+        let files = self.explicit_files.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let mut out: Vec<String> = Vec::new();
+            for f in &files {
+                if engine_dir.join(f).is_file() && !out.iter().any(|x| x == f) {
+                    out.push(f.clone());
+                }
+            }
+            out.truncate(8);
+            out
+        })
+        .await
+        .map_err(|e| WorkflowError::Io(std::io::Error::other(e.to_string())))?;
+        Ok(found)
+    }
+
+    /// Upstream `evolver.get_agent_workflow_config(...)` with the runner-side
+    /// fallback dict when no evolver is wired.
+    fn workflow_config(&self, snap: &rsi_board::SharedBoard) -> AgentWorkflowConfig {
+        if let Some(ev) = &self.evolver {
+            return ev.get_agent_workflow_config(
+                &self.agent_id,
+                &self.role,
+                "parallel",
+                snap.gpu_lock.ready_queue_depth,
+                0.0,
+            );
+        }
+        AgentWorkflowConfig {
+            generation: 1,
+            execution_mode: "standard_6step".to_string(),
+            inv_soft_steps: 2,
+            inv_hard_steps: 3,
+            inv_soft_sec: 40.0,
+            inv_hard_sec: 80.0,
+            fuse_analyze_implement: false,
+            source_window_per_item: 6500,
+            source_window_total: 20000,
+            impl_temperature: 0.25,
+            dead_symbols: Vec::new(),
+            evolved_guardrails: Vec::new(),
+            synergy_clues: Vec::new(),
+        }
+    }
+
+    fn implement_system(&self) -> String {
+        format!(
+            "You are RedRSI-Serve Specialist `{}` (role=`{}`) executing Workflow Step 3/6: Implement. \
+             Output a single executable JSON object only.",
+            self.agent_id, self.role
+        )
+    }
+
+    /// Steps 2-3: analyze (standard) or fused synthesize (turbo), writing the
+    /// round's evidence artifacts. Returns the implement-stage output.
+    async fn propose(
+        &self,
+        wf: &AgentWorkflowConfig,
+        snap: &rsi_board::SharedBoard,
+        seeds: &[String],
+        r_dir: &Path,
+    ) -> Result<Value, WorkflowError> {
+        if wf.fuse_analyze_implement {
+            self.board.update_agent_status(
+                &self.agent_id,
+                &self.role,
+                "3/6_fused_synth",
+                &format!("Gen {} Turbo Analyze+Implement synthesis", wf.generation),
+                "",
+                None,
+                None,
+                Some(self.hot_plugged),
+            )?;
+            let user = self.build_fused_user(wf, snap, seeds);
+            let out = self
+                .llm
+                .chat_json(&self.implement_system(), &user, wf.impl_temperature)
+                .await?;
+            write_json(
+                &r_dir.join("analyze_output.json"),
+                &json!({
+                    "mode": "turbo_fused",
+                    "summary": out.get("summary").cloned().unwrap_or(Value::Null),
+                    "target_scope": out.get("target_scope").cloned().unwrap_or(Value::Null),
+                }),
+            )?;
+            write_json(&r_dir.join("implement_output.json"), &out)?;
+            return Ok(out);
+        }
+
+        self.board.update_agent_status(
+            &self.agent_id,
+            &self.role,
+            "2/6_analyze",
+            "Synthesizing Coarse-to-Fine hypothesis",
+            "",
+            None,
+            None,
+            Some(self.hot_plugged),
+        )?;
+        let analyze_sys = format!(
+            "You are RedRSI-Serve Specialist `{}` (role=`{}`) executing Workflow Step 2/6: Analyze. \
+             Output a single JSON object only.",
+            self.agent_id, self.role
+        );
+        let analyze_user = self.build_analyze_user(wf, snap, seeds);
+        let analyze_out = self
+            .llm
+            .chat_json(&analyze_sys, &analyze_user, ANALYZE_TEMPERATURE)
+            .await?;
+        write_json(&r_dir.join("analyze_output.json"), &analyze_out)?;
+
+        self.board.update_agent_status(
+            &self.agent_id,
+            &self.role,
+            "3/6_implement",
+            "Emitting executable patch",
+            "",
+            None,
+            None,
+            Some(self.hot_plugged),
+        )?;
+        let user = self.build_implement_user(wf, snap, seeds, &analyze_out);
+        let out = self
+            .llm
+            .chat_json(&self.implement_system(), &user, wf.impl_temperature)
+            .await?;
+        write_json(&r_dir.join("implement_output.json"), &out)?;
+        Ok(out)
+    }
+
+    /// Shared prompt context block (upstream `_runtime_context` subset).
+    fn overview_json(
+        &self,
+        wf: &AgentWorkflowConfig,
+        snap: &rsi_board::SharedBoard,
+        seeds: &[String],
+    ) -> Value {
+        let accepted: Vec<Value> = snap
+            .accepted_ledger
+            .iter()
+            .rev()
+            .take(8)
+            .map(|e| {
+                json!({
+                    "seq_id": e.seq_id,
+                    "target_scope": e.target_scope,
+                    "speedup_pct": e.speedup_pct,
+                    "after_tok_s": e.after_tok_s,
+                })
+            })
+            .collect();
+        let harmful: Vec<Value> = snap
+            .rejected_recent
+            .iter()
+            .rev()
+            .take(18)
+            .map(|e| json!({"seq_id": e.seq_id, "reject_reason": e.reject_reason}))
+            .collect();
+        json!({
+            "agent_id": self.agent_id,
+            "role": self.role,
+            "mission": self.mission,
+            "workflow_generation": wf.generation,
+            "execution_mode": wf.execution_mode,
+            "impl_temperature": wf.impl_temperature,
+            "model_name": snap.model_name,
+            "gpu_name": snap.gpu_name,
+            "baseline_tok_s": snap.baseline_tok_s,
+            "current_best_tok_s": snap.current_best_tok_s,
+            "hotspots": snap.hotspots,
+            "banned_dead_symbols": wf.dead_symbols,
+            "evolved_guardrails": wf.evolved_guardrails,
+            "synergy_clues": wf.synergy_clues,
+            "seed_source_files": seeds,
+            "in_flight_claims_by_peers": self.board.claims_snapshot(),
+            "accepted_optimizations": accepted,
+            "harmful_and_tested_ledger": harmful,
+            "last_feedback": self.last_feedback(),
+        })
+    }
+
+    fn guardrail_section(&self, wf: &AgentWorkflowConfig) -> String {
+        let mut s = String::from("## Evolved Guardrails\n");
+        if wf.evolved_guardrails.is_empty() {
+            s.push_str("  - (no evolved guardrails yet)\n");
+        } else {
+            for g in &wf.evolved_guardrails {
+                s.push_str(&format!("  - {g}\n"));
+            }
+        }
+        s
+    }
+
+    fn notes_section(&self, max_items: usize) -> String {
+        format!(
+            "## Shared Persistent Task Notes\n{}\n",
+            self.task_notes.render_markdown(max_items)
+        )
+    }
+
+    fn build_fused_user(
+        &self,
+        wf: &AgentWorkflowConfig,
+        snap: &rsi_board::SharedBoard,
+        seeds: &[String],
+    ) -> String {
+        let mut s = String::new();
+        s.push_str(&format!(
+            "## Coarse-to-Fine & Evolved Guardrails (Gen {})\n",
+            wf.generation
+        ));
+        s.push_str(&self.guardrail_section(wf));
+        s.push('\n');
+        s.push_str(&self.notes_section(6));
+        s.push('\n');
+        s.push_str("## Runtime & Profiler Context\n```json\n");
+        s.push_str(
+            &serde_json::to_string_pretty(&self.overview_json(wf, snap, seeds)).unwrap_or_default(),
+        );
+        s.push_str("\n```\n\n");
+        s.push_str(&format!(
+            "Synthesize ONE highest-ROI lossless optimization strictly inside your ACL fence \
+             (avoid `in_flight_claims_by_peers`, `harmful_and_tested_ledger`, and `banned_dead_symbols`) \
+             and emit the executable patch directly.\n\
+             Declare `\"eval_mode\"` (`hot_fast` | `hot_graph` | `cold_restart`); put delta launch flags \
+             in `launch_overrides` and env in `env_overrides`.\n\
+             Output strictly one JSON object:\n\
+             {{\"summary\": str, \"mechanism\": str, \"target_scope\": str, \"eval_mode\": str, \
+             \"launch_overrides\": {{}}, \"env_overrides\": {{}}, \
+             \"search_replace_blocks\": [{{\"file\": str, \"symbol\": str, \"search\": str, \"replace\": str}}], \
+             \"test_content\": str}}\n\
+             Your mission: {}\n",
+            self.mission
+        ));
+        s
+    }
+
+    fn build_analyze_user(
+        &self,
+        wf: &AgentWorkflowConfig,
+        snap: &rsi_board::SharedBoard,
+        seeds: &[String],
+    ) -> String {
+        let mut s = String::new();
+        s.push_str("## Workflow Step 2/6: Analyze (Coarse-to-Fine)\n");
+        s.push_str(&self.guardrail_section(wf));
+        s.push('\n');
+        s.push_str(&self.notes_section(8));
+        s.push('\n');
+        s.push_str("## Runtime & Profiler Context\n```json\n");
+        s.push_str(
+            &serde_json::to_string_pretty(&self.overview_json(wf, snap, seeds)).unwrap_or_default(),
+        );
+        s.push_str("\n```\n\n");
+        s.push_str(&format!(
+            "Identify the single highest-ROI lossless target for role `{}` inside your ACL fence. \
+             Output one JSON object: {{\"summary\": str, \"target_scope\": str, \
+             \"inspect_targets\": [str], \"fleet_actions\": []}}. Mission: {}\n",
+            self.role, self.mission
+        ));
+        s
+    }
+
+    fn build_implement_user(
+        &self,
+        wf: &AgentWorkflowConfig,
+        snap: &rsi_board::SharedBoard,
+        seeds: &[String],
+        analyze_out: &Value,
+    ) -> String {
+        let mut s = String::new();
+        s.push_str(&format!(
+            "## Analyze conclusion (step 2)\n{}\n\n",
+            serde_json::to_string(analyze_out).unwrap_or_default()
+        ));
+        s.push_str(&self.notes_section(8));
+        s.push('\n');
+        s.push_str("## Runtime & Profiler Context\n```json\n");
+        s.push_str(
+            &serde_json::to_string_pretty(&self.overview_json(wf, snap, seeds)).unwrap_or_default(),
+        );
+        s.push_str("\n```\n\n");
+        s.push_str(&format!(
+            "Emit the executable patch for the analyzed target. Output strictly one JSON object with \
+             summary/mechanism/target_scope/eval_mode/launch_overrides/env_overrides/\
+             search_replace_blocks/test_content. Mission: {}\n",
+            self.mission
+        ));
+        s
+    }
+
+    /// Upstream step-4 CPU validation: dead-symbol guardrail, role ACL fence,
+    /// duplicate fingerprint. `Err(String)` is the preflight reject reason.
+    fn validate_candidate(&self, req: &PatchRequest) -> Result<(), String> {
+        if let Some(ev) = &self.evolver
+            && let Some(err) = ev.check_dead_symbol_preflight(&req.all_edits())
+        {
+            return Err(err);
+        }
+        for e in req.all_edits() {
+            if let Err(v) = verify_write_acl(&self.role, &e.file_path, req) {
+                return Err(format!("CPU Preflight blocked (warm GPU preserved): {v}"));
+            }
+        }
+        if let Some(dup) = self.board.check_duplicate(req) {
+            return Err(format!(
+                "Duplicate preflight blocked (warm GPU preserved): candidate matches prior attempt ({dup}). \
+                 Propose a distinct evidence-backed candidate."
+            ));
+        }
+        Ok(())
+    }
+
+    /// Upstream abstain branch: no executable candidate → model waits for
+    /// evidence; no GPU activity.
+    fn abstain(&self, round: u64, req: &PatchRequest, imp_out: &Value) -> RoundOutcome {
+        if let Some(ev) = &self.evolver {
+            ev.record_abstain(&self.agent_id, &self.role);
+            self.sync_evolution();
+        }
+        self.set_feedback(
+            "MODEL_WAIT_COMPLETE: no executable candidate this round; waiting for fresh profiler evidence.".to_string(),
+        );
+        let _ = self.board.update_agent_status(
+            &self.agent_id,
+            &self.role,
+            "needs_evidence",
+            "no executable candidate; awaiting fresh evidence",
+            &req.target_scope,
+            None,
+            None,
+            Some(self.hot_plugged),
+        );
+        let _ = self.journal(round, RoundKind::Abstained, Some(imp_out), None, None);
+        RoundOutcome {
+            kind: RoundKind::Abstained,
+            round,
+            request: None,
+            verdict: None,
+        }
+    }
+
+    /// Mirror the evolver summary onto the board (upstream
+    /// `board.workflow_evolution = evolver.summary_dict()`).
+    fn sync_evolution(&self) {
+        if let Some(ev) = &self.evolver {
+            let summary = ev.summary_dict();
+            let generation = summary
+                .get("generation")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let dead: Vec<String> = summary
+                .get("dead_symbols")
+                .and_then(Value::as_object)
+                .map(|o| o.keys().cloned().collect())
+                .unwrap_or_default();
+            let _ = self.board.set_workflow_evolution(generation, dead);
+        }
+    }
+
+    fn journal(
+        &self,
+        round: u64,
+        kind: RoundKind,
+        proposal: Option<&Value>,
+        request: Option<&PatchRequest>,
+        verdict: Option<&rsi_governance::AttemptRecord>,
+    ) -> Result<(), WorkflowError> {
+        let line = json!({
+            "ts": now_unix_ts(),
+            "round": round,
+            "agent_id": self.agent_id,
+            "role": self.role,
+            "outcome": kind.as_str(),
+            "proposal": proposal,
+            "request": request,
+            "verdict": verdict,
+        });
+        self.board
+            .append_journal_line(&line)
+            .map_err(|e| WorkflowError::Io(std::io::Error::other(e.to_string())))
+    }
+}
+
+fn write_json(path: &Path, value: &Value) -> Result<(), WorkflowError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, serde_json::to_vec_pretty(value)?)?;
+    Ok(())
+}
+
+/// Upstream truthy content check: any edit, launch/env override, or native
+/// extension makes the request non-abstaining.
+fn has_content(req: &PatchRequest) -> bool {
+    !req.all_edits().is_empty()
+        || !req.launch_updates.is_empty()
+        || !req.env_updates.is_empty()
+        || !req.prefill_launch_updates.is_empty()
+        || !req.decode_launch_updates.is_empty()
+        || req.cuda_extension.is_some()
+}
+
+/// Python `repr` for the small JSON shapes the notes summary carries.
+fn py_repr(v: Option<&Value>) -> String {
+    match v {
+        None => "None".to_string(),
+        Some(Value::Null) => "None".to_string(),
+        Some(Value::Bool(b)) => if *b { "True" } else { "False" }.to_string(),
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(i) => format!("{i}"),
+            None => py_f64(n.as_f64().unwrap_or(0.0)),
+        },
+        Some(Value::String(s)) => format!("'{s}'"),
+        Some(Value::Array(a)) => format!(
+            "[{}]",
+            a.iter().map(py_repr_some).collect::<Vec<_>>().join(", ")
+        ),
+        Some(Value::Object(o)) => format!(
+            "{{{}}}",
+            o.iter()
+                .map(|(k, v)| format!("'{k}': {}", py_repr_some(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn py_repr_some(v: &Value) -> String {
+    py_repr(Some(v))
+}
+
+/// Upstream `_parse_proposal_to_patch_request` (nested_workflow.py): LLM
+/// proposal JSON → [`PatchRequest`], with alias fallbacks and scope
+/// derivation. Returns `(request, fleet_notes)`; fleet notes are only
+/// produced for the coordinator and are not applied in M1 (documented).
+pub fn parse_proposal_to_patch_request(
+    agent_id: &str,
+    role: &str,
+    round_num: u64,
+    imp_out: &Value,
+    cur_launch: &Map<String, Value>,
+    cur_env: &Map<String, Value>,
+) -> (PatchRequest, Vec<Value>) {
+    // Coordinator fleet actions (upstream applies them via the team manager;
+    // M1 records them for the journal only).
+    let mut fleet_notes: Vec<Value> = Vec::new();
+    if role == "global_coordinator"
+        && let Some(list) = imp_out.get("fleet_actions").and_then(Value::as_array)
+    {
+        fleet_notes = list.clone();
+    }
+
+    // Launch overrides (aliases: launch_overrides | launch_updates).
+    let mut launch_updates: Map<String, Value> = Map::new();
+    let raw_launch = imp_out
+        .get("launch_overrides")
+        .or_else(|| imp_out.get("launch_updates"))
+        .filter(|v| v.is_object())
+        .and_then(|v| v.as_object());
+    if let Some(obj) = raw_launch {
+        for (k, v) in obj {
+            // Skip no-op overrides (identical to current value).
+            if cur_launch.get(k) == Some(v) {
+                continue;
+            }
+            launch_updates.insert(k.clone(), v.clone());
+        }
+    }
+
+    // Env overrides (aliases: env_overrides | env_updates); values stringified
+    // like upstream's `str(v)` coercion.
+    let mut env_updates: Map<String, Value> = Map::new();
+    let raw_env = imp_out
+        .get("env_overrides")
+        .or_else(|| imp_out.get("env_updates"))
+        .filter(|v| v.is_object())
+        .and_then(|v| v.as_object());
+    if let Some(obj) = raw_env {
+        for (k, v) in obj {
+            let sv = if v.is_null() {
+                Value::Null
+            } else if let Some(s) = v.as_str() {
+                Value::String(s.to_string())
+            } else {
+                Value::String(serde_json::to_string(v).unwrap_or_default())
+            };
+            if cur_env.get(k) == Some(&sv) {
+                continue;
+            }
+            env_updates.insert(k.clone(), sv);
+        }
+    }
+
+    // Prefill/decode launch dicts (1P1D tiering; M1 passes them through).
+    let pick_dict = |key: &str| -> Map<String, Value> {
+        imp_out
+            .get(key)
+            .filter(|v| v.is_object())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    };
+    let prefill_launch_updates = pick_dict("prefill_launch_updates");
+    let decode_launch_updates = pick_dict("decode_launch_updates");
+
+    // Edits: search_replace_blocks (with per-block aliases), else the
+    // single-edit alias fields.
+    let mut edits = Vec::new();
+    if let Some(blocks) = imp_out
+        .get("search_replace_blocks")
+        .and_then(Value::as_array)
+    {
+        for b in blocks {
+            let pick = |keys: &[&str]| -> String {
+                keys.iter()
+                    .filter_map(|k| b.get(*k).and_then(Value::as_str))
+                    .find(|s| !s.is_empty())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let fp = pick(&["file", "file_path", "path"]);
+            let sc = pick(&["symbol", "symbol_name"]);
+            let search = pick(&["search", "search_code"]);
+            let replace = pick(&["replace", "replace_code"]);
+            if !fp.is_empty() && (!search.is_empty() || !replace.is_empty()) {
+                edits.push(rsi_governance::FileEdit {
+                    file_path: fp,
+                    symbol_name: sc,
+                    search_code: search,
+                    replace_code: replace,
+                });
+            }
+        }
+    }
+    if edits.is_empty() {
+        let pick = |keys: &[&str]| -> String {
+            keys.iter()
+                .filter_map(|k| imp_out.get(*k).and_then(Value::as_str))
+                .find(|s| !s.is_empty())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let fp = pick(&["file_path", "file", "path"]);
+        if !fp.is_empty() {
+            edits.push(rsi_governance::FileEdit {
+                file_path: fp,
+                symbol_name: pick(&["symbol_name", "symbol"]),
+                search_code: pick(&["search_code", "search"]),
+                replace_code: pick(&["replace_code", "replace"]),
+            });
+        }
+    }
+
+    // Native extension (cuda_extension | cuda): kept when any source present.
+    let raw_cuda = imp_out
+        .get("cuda_extension")
+        .or_else(|| imp_out.get("cuda"))
+        .filter(|v| v.is_object());
+    let cuda_extension = raw_cuda.and_then(|c| {
+        let cuda_source = c
+            .get("cuda_source")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let cpp_source = c
+            .get("cpp_source")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if cuda_source.is_empty() && cpp_source.is_empty() {
+            return None;
+        }
+        let ext_name = c
+            .get("ext_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let ext_name = if ext_name.is_empty() {
+            format!("orsi_{role}_{}", short_uuid())
+        } else {
+            ext_name
+        };
+        Some(rsi_governance::CudaExtensionSpec {
+            ext_name,
+            cuda_source,
+            cpp_source,
+            extra_cuda_cflags: Vec::new(),
+        })
+    });
+
+    // Summary / hypothesis.
+    let mut summary = imp_out
+        .get("summary")
+        .or_else(|| imp_out.get("hypothesis"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if summary.is_empty() {
+        summary = "Workflow candidate optimization".to_string();
+    }
+
+    // Test content / eval tier aliases.
+    let unit_test_code = imp_out
+        .get("test_content")
+        .or_else(|| imp_out.get("unit_test_code"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let declared_eval_tier = imp_out
+        .get("eval_mode")
+        .or_else(|| imp_out.get("declared_eval_tier"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    // Target scope: explicit, else derive (edits → launch → env → native).
+    let explicit_scope = imp_out
+        .get("target_scope")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let target_scope = if !explicit_scope.is_empty() {
+        explicit_scope
+    } else if !edits.is_empty() {
+        let mut files: Vec<String> = Vec::new();
+        for e in &edits {
+            if !files.contains(&e.file_path) {
+                files.push(e.file_path.clone());
+            }
+        }
+        let sym = edits
+            .iter()
+            .find(|e| !e.symbol_name.is_empty())
+            .map(|e| e.symbol_name.as_str())
+            .unwrap_or("edit");
+        let base = format!("{}::{}", files[0], sym);
+        if files.len() > 1 {
+            format!("{base}+{}more", files.len() - 1)
+        } else {
+            base
+        }
+    } else if !launch_updates.is_empty() {
+        let mut keys: Vec<&String> = launch_updates.keys().collect();
+        keys.sort();
+        format!(
+            "launch::{}",
+            keys.iter()
+                .map(|k| k.as_str())
+                .collect::<Vec<_>>()
+                .join("+")
+        )
+    } else if !env_updates.is_empty() {
+        let mut keys: Vec<&String> = env_updates.keys().collect();
+        keys.sort();
+        format!(
+            "env::{}",
+            keys.iter()
+                .map(|k| k.as_str())
+                .collect::<Vec<_>>()
+                .join("+")
+        )
+    } else if let Some(cuda) = &cuda_extension {
+        format!("native_ext::{}", cuda.ext_name)
+    } else {
+        String::new()
+    };
+
+    let req_id = format!(
+        "{}-r{:02}-{}",
+        truncate_chars(role, 4),
+        round_num,
+        short_uuid()
+    );
+
+    (
+        PatchRequest {
+            req_id,
+            agent_id: agent_id.to_string(),
+            role: role.to_string(),
+            target_scope,
+            hypothesis: summary,
+            file_path: String::new(),
+            symbol_name: String::new(),
+            search_code: String::new(),
+            replace_code: String::new(),
+            edits,
+            cuda_extension,
+            launch_updates,
+            env_updates,
+            prefill_launch_updates,
+            decode_launch_updates,
+            unit_test_code,
+            recapture_decode_graph: None,
+            declared_eval_tier,
+            resolved_eval_tier: String::new(),
+            created_ts: 0.0,
+        },
+        fleet_notes,
+    )
+}
+
+/// 5 hex chars of entropy for `req_id` / ext-name suffixes (upstream
+/// `uuid4().hex[:5]` / `[:4]`): counter ^ nanos, no new dependency.
+fn short_uuid() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let n = REQ_SEQ.fetch_add(1, Ordering::Relaxed) ^ nanos;
+    format!("{:05x}", n & 0xFF_FFF)
+}

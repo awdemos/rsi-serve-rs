@@ -1,0 +1,12 @@
+{
+  "gpu_model": "NVIDIA H800",
+  "tp_size": 8,
+  "bytes_per_weight": 2.0,
+  "active_params_b": 6.53,
+  "spec_accept_len": 1.0,
+  "prefill_sol_ms": 9.52,
+  "decode_sol_ms": 247.01,
+  "total_sol_ms": 256.54,
+  "sol_max_output_tok_s": 31932.99,
+  "dominant_bound": "Decode Memory Bandwidth (3350 GB/s/NVIDIA H800) & Step Latency"
+}

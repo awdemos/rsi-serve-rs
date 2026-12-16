@@ -1,0 +1,10 @@
+//! runtime — see docs/PORT_MAP.md
+
+mod envfile;
+mod hardware;
+
+pub use envfile::{load_redrsi_env, parse_env_file};
+pub use hardware::{
+    AcceleratorInfo, EngineInfo, accelerator_lock_path, detect_accelerators, detect_engines,
+    disk_free_gb,
+};

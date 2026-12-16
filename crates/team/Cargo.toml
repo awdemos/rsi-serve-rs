@@ -1,0 +1,14 @@
+[package]
+name = "rsi-team"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = { workspace = true }
+rsi-board = { path = "../board" }
+rsi-governance = { path = "../governance" }
+rsi-llm = { path = "../llm" }
+rsi-scheduler = { path = "../scheduler" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

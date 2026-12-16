@@ -1,0 +1,890 @@
+//! Task 6 tests: `ParallelNestedWorkflowRunner::run_round` (the 6-step
+//! nested-workflow loop) against `MockEngineAdapter` + `FixtureClient`, the
+//! `LiveBoard` mutation layer (serialized + atomic), and the evolver
+//! carry-forward fixes (insertion-ordered dead-symbol window, preflight-rule
+//! extraction parity).
+//!
+//! Determinism contract (plan review focus): identical requests get identical
+//! mock verdicts; concurrent board mutation never tears `shared_board.json`.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use rsi_board::{Hotspot, LiveBoard, read_board};
+use rsi_governance::PatchRequest;
+use rsi_llm::{FixtureClient, FixtureReply};
+use rsi_scheduler::{CentralScheduler, MockEngineAdapter, MockEvalScript, SchedulerConfig};
+use rsi_team::workflow::{ParallelNestedWorkflowRunner, RoundKind, RunnerCfg};
+use rsi_team::{
+    AgentTeamManager, DemandContext, ManagerConfig, ThreadSafeTaskNotes, TopologyContext,
+    WorkflowAndFleetEvolver, mock::MockScenario,
+};
+use serde_json::{Value, json};
+
+static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn temp_run_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "rsi-workflow-{tag}-{}-{}",
+        std::process::id(),
+        DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// One planned round: which specialist proposes which scripted patch.
+#[derive(Clone)]
+struct PlannedRound {
+    global_idx: usize,
+    agent_id: String,
+    role: String,
+    proposal: Value,
+    request: PatchRequest,
+}
+
+/// Harness: run dir + on-disk engine tree + mock engine + scheduler + live
+/// board + evolver + notes + team manager, wired exactly like
+/// `rsi-serve start --mock-engine`.
+struct Harness {
+    run_dir: PathBuf,
+    engine_dir: PathBuf,
+    scenario: MockScenario,
+    board: Arc<LiveBoard>,
+    evolver: Arc<WorkflowAndFleetEvolver>,
+    notes: Arc<ThreadSafeTaskNotes>,
+    scheduler: Arc<CentralScheduler>,
+    roster: Vec<(String, String)>,
+    plan: Vec<PlannedRound>,
+    running_best_tok_s: f64,
+}
+
+impl Harness {
+    fn new(tag: &str, turbo: bool) -> Self {
+        let run_dir = temp_run_dir(tag);
+        let scenario = MockScenario::new(8);
+        let engine_dir = run_dir.join("engine");
+        for (rel, content) in &scenario.tree {
+            let path = engine_dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+        }
+
+        let mgr = Arc::new(AgentTeamManager::with_evolver(
+            ManagerConfig::default(),
+            None,
+        ));
+        mgr.start_initial_team(&TopologyContext {
+            is_1p1d: false,
+            has_arch: false,
+            n_routed_experts: 0,
+        });
+        let roster: Vec<(String, String)> = mgr
+            .workers()
+            .into_iter()
+            .filter(|w| w.role != "global_coordinator")
+            .map(|w| (w.agent_id, w.role.to_string()))
+            .collect();
+
+        let board = Arc::new(LiveBoard::new(
+            run_dir.join("shared_board.json"),
+            rsi_team::mock::seed_board(&scenario),
+        ));
+        let evolver = Arc::new(WorkflowAndFleetEvolver::with_bounds(
+            run_dir.clone(),
+            3,
+            8,
+            turbo,
+        ));
+        let notes = Arc::new(ThreadSafeTaskNotes::new(run_dir.clone()));
+        let scheduler = Arc::new(CentralScheduler::new(
+            Arc::new(MockEngineAdapter::new(BTreeMap::new())),
+            SchedulerConfig::default(),
+        ));
+
+        Self {
+            run_dir,
+            engine_dir,
+            scenario,
+            board,
+            evolver,
+            notes,
+            scheduler,
+            roster,
+            plan: Vec::new(),
+            running_best_tok_s: 1000.0,
+        }
+    }
+
+    /// Plan `rounds` sequential round-robin rounds (CLI `start` shape) and
+    /// register every verdict fixture before the scheduler is built.
+    fn plan_sequential(&mut self, rounds: usize) {
+        let k = self.roster.len();
+        let mut per_agent: BTreeMap<usize, u64> = BTreeMap::new();
+        let mut adapter = MockEngineAdapter::new(self.scenario.tree.clone());
+        for g in 0..rounds {
+            let (agent_id, role) = &self.roster[g % k];
+            let n = per_agent.entry(g % k).or_insert(0);
+            *n += 1;
+            let per_agent_round = *n;
+            let proposal = self.scenario.proposal_for(role, g);
+            let (request, _fleet) = rsi_team::workflow::parse_proposal_to_patch_request(
+                agent_id,
+                role,
+                per_agent_round,
+                &proposal,
+                &Default::default(),
+                &Default::default(),
+            );
+            let verdict = self.scenario.verdict_for(g, self.running_best_tok_s);
+            if verdict.accepted
+                && let Some(after) = verdict.after_tok_s
+            {
+                self.running_best_tok_s = after;
+            }
+            adapter = adapter.with_fixture_for(&request, verdict);
+            self.plan.push(PlannedRound {
+                global_idx: g,
+                agent_id: agent_id.clone(),
+                role: role.clone(),
+                proposal,
+                request,
+            });
+        }
+        self.scheduler = Arc::new(CentralScheduler::new(
+            Arc::new(adapter),
+            SchedulerConfig::default(),
+        ));
+        self.scheduler.start();
+    }
+
+    /// Plan custom (global_idx, agent) assignments (concurrency test shape).
+    fn plan_custom(&mut self, assigns: &[(usize, usize)]) {
+        let mut adapter = MockEngineAdapter::new(self.scenario.tree.clone());
+        for &(g, r) in assigns {
+            let (agent_id, role) = &self.roster[r];
+            let proposal = self.scenario.proposal_for(role, g);
+            let (request, _fleet) = rsi_team::workflow::parse_proposal_to_patch_request(
+                agent_id,
+                role,
+                1,
+                &proposal,
+                &Default::default(),
+                &Default::default(),
+            );
+            let verdict = self.scenario.verdict_for(g, self.scenario.baseline_tok_s);
+            adapter = adapter.with_fixture_for(&request, verdict);
+            self.plan.push(PlannedRound {
+                global_idx: g,
+                agent_id: agent_id.clone(),
+                role: role.clone(),
+                proposal,
+                request,
+            });
+        }
+        self.scheduler = Arc::new(CentralScheduler::new(
+            Arc::new(adapter),
+            SchedulerConfig::default(),
+        ));
+        self.scheduler.start();
+    }
+
+    fn runner(
+        &self,
+        llm: Arc<FixtureClient>,
+        plan: &PlannedRound,
+        explicit_files: Vec<String>,
+    ) -> ParallelNestedWorkflowRunner<FixtureClient> {
+        ParallelNestedWorkflowRunner::new(RunnerCfg {
+            agent_id: plan.agent_id.clone(),
+            role: plan.role.clone(),
+            mission: format!("mock mission for {}", plan.role),
+            llm,
+            scheduler: self.scheduler.clone(),
+            board: self.board.clone(),
+            task_notes: self.notes.clone(),
+            evolver: Some(self.evolver.clone()),
+            engine_dir: self.engine_dir.clone(),
+            hot_plugged: false,
+            explicit_files,
+        })
+    }
+
+    fn journal_lines(&self) -> Vec<Value> {
+        let text = std::fs::read_to_string(self.run_dir.join("journal.jsonl")).unwrap_or_default();
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("journal line must be valid JSON"))
+            .collect()
+    }
+
+    fn board_json(&self) -> Value {
+        serde_json::to_value(self.board.snapshot()).unwrap()
+    }
+}
+
+fn llm_with(proposals: Vec<Value>) -> Arc<FixtureClient> {
+    Arc::new(FixtureClient::new(
+        proposals.into_iter().map(FixtureReply::Json).collect(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Step 6 happy path / rejection path
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn single_adopted_round_updates_board_notes_journal_and_evolver() {
+    let mut h = Harness::new("adopted", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let llm = llm_with(vec![plan.proposal.clone()]);
+    let runner = h.runner(
+        llm.clone(),
+        &plan,
+        vec![h.scenario.anchor_file(&plan.role).to_string()],
+    );
+
+    let outcome = runner.run_round().await.expect("round must succeed");
+    assert_eq!(outcome.kind, RoundKind::Adopted);
+    assert_eq!(outcome.round, 1);
+    let rec = outcome.verdict.clone().expect("adopted round has verdict");
+    assert_eq!(rec.seq_id, 1);
+    assert!(rec.accepted);
+    assert_eq!(rec.after_tok_s, Some(1100.0));
+    assert_eq!(rec.speedup_pct, 10.0);
+
+    // LLM seam: turbo-fused => exactly ONE call at the evolved temperature,
+    // prompt carries hotspot kernels + mission + guardrail section.
+    let calls = llm.calls();
+    assert_eq!(
+        calls.len(),
+        1,
+        "turbo_fused must issue a single proposal call"
+    );
+    assert!((calls[0].temperature - 0.22).abs() < 1e-9);
+    assert!(calls[0].user.contains("mock::rmsnorm_forward"));
+    assert!(calls[0].user.contains("mock::paged_attention"));
+    assert!(
+        calls[0]
+            .user
+            .contains(&format!("mock mission for {}", plan.role))
+    );
+    assert!(calls[0].user.contains("Evolved Guardrails"));
+    assert!(calls[0].system.contains("Step 3/6: Implement"));
+
+    // Board fold.
+    let board = h.board_json();
+    assert_eq!(board["status"], "running");
+    assert_eq!(board["accepted_count"], 1);
+    assert_eq!(board["rejected_count"], 0);
+    assert_eq!(board["current_best_tok_s"], 1100.0);
+    assert_eq!(board["cumulative_speedup_pct"], 10.0);
+    assert_eq!(board["current_commit"], "mockcommit0000");
+    assert_eq!(board["accepted_ledger"].as_array().unwrap().len(), 1);
+    assert_eq!(board["workflow_evolution"]["generation"], 2);
+    let agents = board["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0]["state"], "6/6_adopted");
+    assert_eq!(agents[0]["accepts"], 1);
+    assert_eq!(agents[0]["submissions"], 1);
+
+    // Notes + journal + evolver.
+    assert_eq!(h.journal_lines().len(), 1);
+    assert_eq!(h.journal_lines()[0]["outcome"], "adopted");
+    let notes: Value =
+        serde_json::from_str(&std::fs::read_to_string(h.run_dir.join("task_notes.json")).unwrap())
+            .unwrap();
+    assert!(
+        notes["confirmed_facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f.as_str().unwrap().contains("Adopted")),
+        "adopted fact must land in task notes"
+    );
+    assert_eq!(h.evolver.agent_stat(&plan.agent_id).accepts, 1);
+    assert!(runner.last_feedback().contains("STEP 6 ADOPTED #1"));
+
+    // Round artifacts (upstream evidence retention).
+    let rdir = h
+        .run_dir
+        .join("nested_workflows")
+        .join(&plan.agent_id)
+        .join("round_001");
+    assert!(rdir.join("implement_output.json").is_file());
+    assert!(rdir.join("analyze_output.json").is_file());
+}
+
+#[tokio::test]
+async fn rejected_round_counts_against_board_and_notes() {
+    let mut h = Harness::new("rejected", true);
+    h.plan_sequential(2); // round 0 accepted (fixture), we drive round 1 (reject)
+    let plan = h.plan[1].clone();
+    let llm = llm_with(vec![plan.proposal.clone()]);
+    let runner = h.runner(llm, &plan, vec![]);
+
+    let outcome = runner.run_round().await.expect("round must succeed");
+    assert_eq!(outcome.kind, RoundKind::Rejected);
+    let rec = outcome.verdict.expect("rejected round has verdict");
+    assert!(!rec.accepted);
+    assert!(rec.reject_reason.contains("no measurable throughput gain"));
+
+    let board = h.board_json();
+    assert_eq!(board["rejected_count"], 1);
+    assert_eq!(board["rejected_recent"].as_array().unwrap().len(), 1);
+    assert_eq!(board["current_best_tok_s"], 1000.0);
+    assert_eq!(board["consecutive_gpu_no_gain"], 1);
+    let agents = board["agents"].as_array().unwrap();
+    assert_eq!(agents[0]["state"], "6/6_rejected");
+
+    let notes: Value =
+        serde_json::from_str(&std::fs::read_to_string(h.run_dir.join("task_notes.json")).unwrap())
+            .unwrap();
+    assert!(
+        !notes["falsified_hypotheses"].as_array().unwrap().is_empty(),
+        "reject must falsify the hypothesis"
+    );
+    assert!(runner.last_feedback().contains("STEP 6 REJECTED"));
+    assert_eq!(h.evolver.agent_stat(&plan.agent_id).consecutive_rejects, 1);
+    assert_eq!(h.journal_lines().len(), 1);
+    assert_eq!(h.journal_lines()[0]["outcome"], "rejected");
+}
+
+// ---------------------------------------------------------------------------
+// Abstain / self-repair / preflight-block / duplicate / claim paths
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn empty_proposal_abstains_without_gpu_activity() {
+    let mut h = Harness::new("abstain", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let abstain = json!({"summary": "", "search_replace_blocks": []});
+    let llm = llm_with(vec![abstain]);
+    let runner = h.runner(llm, &plan, vec![]);
+
+    let outcome = runner.run_round().await.expect("abstain is not an error");
+    assert_eq!(outcome.kind, RoundKind::Abstained);
+    assert!(outcome.request.is_none());
+    assert!(outcome.verdict.is_none());
+    assert_eq!(h.scheduler.pending_count(), 0);
+    assert_eq!(h.evolver.agent_stat(&plan.agent_id).abstains, 1);
+    let board = h.board_json();
+    assert_eq!(board["agents"][0]["state"], "needs_evidence");
+    assert!(runner.last_feedback().contains("MODEL_WAIT_COMPLETE"));
+    let line = &h.journal_lines()[0];
+    assert_eq!(line["outcome"], "abstained");
+    assert!(line["verdict"].is_null());
+}
+
+#[tokio::test]
+async fn out_of_scope_edit_self_repairs_and_adopts() {
+    let mut h = Harness::new("repair", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    // First proposal violates the schedule role's file fence; the repair
+    // fixture is the in-scope scripted proposal.
+    let bad = json!({
+        "summary": "sneaky cross-layer edit",
+        "search_replace_blocks": [{
+            "file": "srt/models/qwen_mock.py",
+            "symbol": "forward",
+            "search": "    # rsi-mock-anchor-model_layer\n",
+            "replace": "    # rsi-mock-rev-bad\n"
+        }]
+    });
+    let llm = llm_with(vec![bad, plan.proposal.clone()]);
+    let runner = h.runner(llm.clone(), &plan, vec![]);
+
+    let outcome = runner.run_round().await.expect("repair succeeds");
+    assert_eq!(outcome.kind, RoundKind::Adopted);
+    assert_eq!(llm.calls().len(), 2);
+    assert!(
+        (llm.calls()[1].temperature - 0.2).abs() < 1e-9,
+        "repair temp 0.2"
+    );
+    assert!(llm.calls()[1].user.contains("CPU 快速预检阶段被拦截"));
+    assert_eq!(h.evolver.agent_stat(&plan.agent_id).preflight_blocks, 1);
+    let rdir = h
+        .run_dir
+        .join("nested_workflows")
+        .join(&plan.agent_id)
+        .join("round_001");
+    assert!(rdir.join("implement_repair_1.json").is_file());
+    assert_eq!(h.board_json()["accepted_count"], 1);
+}
+
+#[tokio::test]
+async fn preflight_blocked_after_max_repairs() {
+    let mut h = Harness::new("blocked", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let bad = || {
+        json!({
+            "summary": "sneaky cross-layer edit",
+            "search_replace_blocks": [{
+                "file": "srt/models/qwen_mock.py",
+                "symbol": "forward",
+                "search": "    # rsi-mock-anchor-model_layer\n",
+                "replace": "    # rsi-mock-rev-bad\n"
+            }]
+        })
+    };
+    let llm = llm_with(vec![bad(), bad(), bad()]);
+    let runner = h.runner(llm, &plan, vec![]);
+
+    let outcome = runner.run_round().await.expect("blocked is not an error");
+    assert_eq!(outcome.kind, RoundKind::PreflightBlocked);
+    assert!(outcome.verdict.is_none());
+    assert!(
+        runner
+            .last_feedback()
+            .starts_with("CPU Preflight rejected after 2 repair attempts:")
+    );
+    let board = h.board_json();
+    assert_eq!(board["agents"][0]["state"], "4/6_preflight_blocked");
+    assert_eq!(h.evolver.agent_stat(&plan.agent_id).preflight_blocks, 3);
+    assert_eq!(h.journal_lines()[0]["outcome"], "preflight_blocked");
+}
+
+#[tokio::test]
+async fn duplicate_fingerprint_blocked_then_repaired() {
+    let mut h = Harness::new("duplicate", true);
+    h.plan_sequential(2);
+    let p0 = h.plan[0].clone();
+    // A distinct in-scope proposal for the repair (distinct fingerprint).
+    let repair = h.scenario.proposal_for(&p0.role, 998);
+    let (repair_req, _) = rsi_team::workflow::parse_proposal_to_patch_request(
+        &p0.agent_id,
+        &p0.role,
+        2,
+        &repair,
+        &Default::default(),
+        &Default::default(),
+    );
+
+    // Dedicated scheduler: adopt p0's fingerprint, then adopt the repair.
+    let mut adapter = MockEngineAdapter::new(h.scenario.tree.clone());
+    adapter = adapter.with_fixture_for(&p0.request, h.scenario.verdict_for(0, 1000.0));
+    adapter = adapter.with_fixture_for(&repair_req, h.scenario.verdict_for(998, 1100.0));
+    let sched = Arc::new(CentralScheduler::new(
+        Arc::new(adapter),
+        SchedulerConfig::default(),
+    ));
+    sched.start();
+
+    // Round 1 adopts; round 2 replays the SAME edit (now a seen fingerprint)
+    // -> duplicate preflight -> repair -> adopt.
+    let llm = llm_with(vec![p0.proposal.clone(), p0.proposal.clone(), repair]);
+    let runner =
+        rsi_team::workflow::ParallelNestedWorkflowRunner::new(rsi_team::workflow::RunnerCfg {
+            agent_id: p0.agent_id.clone(),
+            role: p0.role.clone(),
+            mission: format!("mock mission for {}", p0.role),
+            llm,
+            scheduler: sched,
+            board: h.board.clone(),
+            task_notes: h.notes.clone(),
+            evolver: Some(h.evolver.clone()),
+            engine_dir: h.engine_dir.clone(),
+            hot_plugged: false,
+            explicit_files: vec![],
+        });
+
+    let r1 = runner.run_round().await.expect("round 1 adopts");
+    assert_eq!(r1.kind, RoundKind::Adopted);
+    let r2 = runner.run_round().await.expect("round 2 repairs + adopts");
+    assert_eq!(r2.kind, RoundKind::Adopted);
+    assert!(runner.last_feedback().contains("STEP 6 ADOPTED #2"));
+    let board = h.board_json();
+    assert_eq!(board["accepted_count"], 2);
+    assert_eq!(board["rejected_count"], 0);
+    assert_eq!(h.journal_lines().len(), 2);
+    // Repair evidence retained.
+    let rdir = h
+        .run_dir
+        .join("nested_workflows")
+        .join(&p0.agent_id)
+        .join("round_002");
+    assert!(rdir.join("implement_repair_1.json").is_file());
+}
+
+#[tokio::test]
+async fn claimed_scope_conflicts_without_gpu_activity() {
+    let mut h = Harness::new("claim", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let scope = plan.request.target_scope.clone();
+    assert!(
+        h.board
+            .try_claim("agent_rival", "schedule", &scope, "rival hypothesis")
+    );
+
+    let llm = llm_with(vec![plan.proposal.clone()]);
+    let runner = h.runner(llm, &plan, vec![]);
+    let outcome = runner
+        .run_round()
+        .await
+        .expect("claim conflict is not an error");
+    assert_eq!(outcome.kind, RoundKind::ClaimConflict);
+    assert!(
+        runner
+            .last_feedback()
+            .contains("claimed in-flight by a parallel workflow")
+    );
+    assert_eq!(h.scheduler.pending_count(), 0);
+    assert_eq!(h.journal_lines()[0]["outcome"], "claim_conflict");
+    h.board.release_claim("agent_rival", &scope);
+}
+
+// ---------------------------------------------------------------------------
+// Review-focus guarantees: atomic board + mock determinism
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn concurrent_rounds_keep_board_serialized_and_untorn() {
+    let mut h = Harness::new("concurrent", true);
+    // 4 distinct specialists x 2 rounds each = 8 global rounds, even accept.
+    let assigns: Vec<(usize, usize)> = (0..8).map(|g| (g, g % 4)).collect();
+    h.plan_custom(&assigns);
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let parse_errors = Arc::new(AtomicUsize::new(0));
+    let reader = {
+        let board_path = h.run_dir.join("shared_board.json");
+        let stop = stop.clone();
+        let parse_errors = parse_errors.clone();
+        tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(text) = std::fs::read_to_string(&board_path)
+                    && serde_json::from_str::<Value>(&text).is_err()
+                {
+                    parse_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+
+    let mut handles = Vec::new();
+    for r in 0..4 {
+        let g0 = (r * 2) as usize;
+        let g1 = (r * 2 + 1) as usize;
+        let p0 = h.plan.iter().find(|p| p.global_idx == g0).unwrap().clone();
+        let p1 = h.plan.iter().find(|p| p.global_idx == g1).unwrap().clone();
+        let llm = llm_with(vec![p0.proposal.clone(), p1.proposal.clone()]);
+        let runner = h.runner(llm.clone(), &p0, vec![]);
+        let runner1 = h.runner(llm, &p1, vec![]);
+        handles.push(tokio::spawn(async move {
+            runner.run_round().await.expect("round 1");
+            runner1.run_round().await.expect("round 2");
+        }));
+    }
+    for t in handles {
+        t.await.expect("task joins");
+    }
+    stop.store(true, Ordering::Relaxed);
+    reader.await.unwrap();
+
+    assert_eq!(
+        parse_errors.load(Ordering::Relaxed),
+        0,
+        "board must never tear"
+    );
+    let board = h.board_json();
+    assert_eq!(board["accepted_count"], 4);
+    assert_eq!(board["rejected_count"], 4);
+    assert_eq!(h.journal_lines().len(), 8);
+    let mut seqs: Vec<i64> = h
+        .journal_lines()
+        .iter()
+        .filter_map(|l| l["verdict"]["seq_id"].as_i64())
+        .collect();
+    seqs.sort_unstable();
+    seqs.dedup();
+    assert_eq!(seqs.len(), 8, "every verdict needs a unique seq");
+    // No tmp litter from atomic writes.
+    let tmp_litter: Vec<PathBuf> = walk(&h.run_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "tmp"))
+        .collect();
+    assert!(tmp_litter.is_empty(), "no *.tmp litter: {tmp_litter:?}");
+    // Re-read from disk matches the in-memory snapshot (single writer path).
+    let on_disk = read_board(&h.run_dir.join("shared_board.json")).expect("board parses");
+    assert_eq!(on_disk.accepted_count, 4);
+}
+
+#[tokio::test]
+async fn identical_requests_get_identical_mock_verdicts() {
+    let mut h = Harness::new("determinism", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let req = plan.request.clone();
+
+    let rx1 = h.scheduler.submit(&req);
+    let rec1 = rx1.await.expect("verdict 1");
+    let rx2 = h.scheduler.submit(&req);
+    let rec2 = rx2.await.expect("verdict 2");
+
+    assert!(rec1.accepted && rec2.accepted);
+    assert_eq!(rec1.after_tok_s, rec2.after_tok_s);
+    assert_eq!(rec1.speedup_pct, rec2.speedup_pct);
+    assert_eq!(rec1.apply_mode, rec2.apply_mode);
+    assert_eq!(rec1.fingerprint, rec2.fingerprint);
+    assert_ne!(rec1.seq_id, rec2.seq_id);
+}
+
+// ---------------------------------------------------------------------------
+// Carry-forward #2: get_agent_workflow_config; #3: dead-symbol window order;
+// minor m3: preflight rule extraction; hotspot wiring check.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn workflow_config_follows_upstream_states() {
+    let dir = temp_run_dir("wfcfg");
+    let evolver = WorkflowAndFleetEvolver::with_bounds(dir, 3, 8, true);
+
+    let cfg = evolver.get_agent_workflow_config("agent_a", "schedule", "parallel", 0, 0.0);
+    assert_eq!(cfg.execution_mode, "turbo_fused");
+    assert!(cfg.fuse_analyze_implement);
+    assert_eq!((cfg.inv_soft_steps, cfg.inv_hard_steps), (1, 2));
+    assert_eq!((cfg.inv_soft_sec, cfg.inv_hard_sec), (30.0, 65.0));
+    assert_eq!(
+        (cfg.source_window_per_item, cfg.source_window_total),
+        (6500, 20000)
+    );
+    assert!((cfg.impl_temperature - 0.22).abs() < 1e-9);
+    assert_eq!(cfg.generation, 1);
+
+    let serial = evolver.get_agent_workflow_config("agent_a", "schedule", "serial", 5, 0.0);
+    assert_eq!(serial.execution_mode, "standard_6step");
+    assert!(!serial.fuse_analyze_implement);
+    assert_eq!(serial.inv_hard_steps, 3);
+
+    let starving = evolver.get_agent_workflow_config("agent_a", "schedule", "serial", 0, 20.0);
+    assert_eq!(starving.execution_mode, "turbo_fused");
+
+    // Precision escalation after a verbatim-miss preflight block.
+    evolver.record_preflight_block(
+        "agent_a",
+        "schedule",
+        "boom: search not found verbatim in file",
+    );
+    let prec = evolver.get_agent_workflow_config("agent_a", "schedule", "parallel", 0, 0.0);
+    assert_eq!(prec.execution_mode, "precision_split");
+    assert!((prec.impl_temperature - 0.12).abs() < 1e-9);
+    assert_eq!((prec.inv_soft_steps, prec.inv_hard_steps), (1, 2));
+    assert_eq!((prec.inv_soft_sec, prec.inv_hard_sec), (35.0, 70.0));
+    assert_eq!(
+        (prec.source_window_per_item, prec.source_window_total),
+        (8500, 26000)
+    );
+}
+
+#[test]
+fn dead_symbol_window_preserves_insertion_order() {
+    let dir = temp_run_dir("deadorder");
+    let evolver = WorkflowAndFleetEvolver::new(dir);
+    // Insertion order deliberately != sorted order; harvest 21 dead symbols.
+    let names: Vec<String> = (0..21).map(|i| format!("dead{i}")).collect();
+    let mut order = names.clone();
+    order.rotate_left(7); // e.g. dead7..dead20,dead0..dead6
+    for name in &order {
+        evolver.record_attempt_outcome(&rsi_team::EvolverOutcome {
+            agent_id: "agent_x".into(),
+            role: "schedule".into(),
+            target_scope: format!("{name}.py::forward"),
+            accepted: false,
+            speedup_pct: 0.0,
+            after_tok_s: None,
+            reject_reason: "no gain".into(),
+            eval_telemetry: Some(json!({"rebound_call_counts": {format!("{name}:forward"): 0}})),
+            current_commit: String::new(),
+            stage_waterfall: None,
+        });
+    }
+    let summary = evolver.summary_dict();
+    let window: Vec<String> = summary["dead_symbols"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    let expected: Vec<String> = order[order.len() - 20..]
+        .iter()
+        .map(|n| format!("{n}:forward"))
+        .collect();
+    let mut expected_sorted = expected.clone();
+    expected_sorted.sort();
+    let mut window_sorted = window.clone();
+    window_sorted.sort();
+    assert_eq!(
+        window_sorted, expected_sorted,
+        "window must be the LAST 20 by insertion order"
+    );
+    let first = &order[0];
+    assert!(
+        !window.iter().any(|k| k.starts_with(&format!("{first}:"))),
+        "oldest inserted symbol must fall out of the window"
+    );
+    // Preflight still guards every blacklisted symbol.
+    let blocked = evolver.check_dead_symbol_preflight(&[rsi_governance::FileEdit {
+        file_path: format!("{first}.py"),
+        symbol_name: "forward".into(),
+        search_code: String::new(),
+        replace_code: String::new(),
+    }]);
+    assert!(blocked.is_some());
+}
+
+#[test]
+fn preflight_guardrail_rule_matches_upstream_extraction() {
+    let dir = temp_run_dir("guardrail");
+    let evolver = WorkflowAndFleetEvolver::new(dir);
+    // Upstream: error_text.strip().splitlines()[-1][:200] — trailing blank
+    // lines are stripped first, the last line is NOT re-trimmed.
+    evolver.record_preflight_block(
+        "agent_x",
+        "schedule",
+        "boot failed\nNative CPU configuration validation:\n  chunked_prefill_size=0 rejected\n\n",
+    );
+    let summary = evolver.summary_dict();
+    let guardrails: Vec<String> = summary["evolved_guardrails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        guardrails
+            .iter()
+            .any(|g| g == " Coupled/Native Config Guard:   chunked_prefill_size=0 rejected"),
+        "guardrail must keep the raw last line: {guardrails:?}"
+    );
+}
+
+#[test]
+fn hotspot_share_fallback_and_prompt_wiring() {
+    // Demand scoring keeps the 5.0 default when share is unknown (the only
+    // fallback the typed Hotspot schema can express).
+    let dir = temp_run_dir("hotspots");
+    let evolver = WorkflowAndFleetEvolver::new(dir);
+    let hs = vec![Hotspot {
+        kernel: "nccl_all_reduce".into(),
+        share_pct: 0.0,
+        self_ms: 0.0,
+    }];
+    let demand = evolver.compute_bottleneck_role_demand(&DemandContext {
+        is_1p1d: false,
+        n_routed_experts: None,
+        hotspots: &hs,
+        stage_waterfall: None,
+        live_python_hotpaths: false,
+    });
+    assert!(
+        demand
+            .iter()
+            .any(|(_, _, reason)| reason.contains("collective hotspot") && reason.contains("5.0%")),
+        "share-0 hotspot must score with the 5.0 default: {demand:?}"
+    );
+}
+
+#[tokio::test]
+async fn standard_mode_uses_two_calls_and_eight_item_notes() {
+    let mut h = Harness::new("standard", false); // turbo fusion disabled
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let llm = llm_with(vec![
+        json!({"summary": "analyze: raise batch depth", "target_scope": plan.request.target_scope.clone(), "inspect_targets": [], "fleet_actions": []}),
+        plan.proposal.clone(),
+    ]);
+    let runner = h.runner(llm.clone(), &plan, vec![]);
+    let outcome = runner.run_round().await.expect("round succeeds");
+    assert_eq!(outcome.kind, RoundKind::Adopted);
+    let calls = llm.calls();
+    assert_eq!(calls.len(), 2, "standard_6step: analyze then implement");
+    assert!((calls[0].temperature - 0.25).abs() < 1e-9);
+    assert!((calls[1].temperature - 0.22).abs() < 1e-9);
+    assert!(calls[0].user.contains("Step 2/6: Analyze"));
+    let rdir = h
+        .run_dir
+        .join("nested_workflows")
+        .join(&plan.agent_id)
+        .join("round_001");
+    assert!(rdir.join("analyze_output.json").is_file());
+    assert!(rdir.join("implement_output.json").is_file());
+}
+
+#[tokio::test]
+async fn launch_only_proposal_targets_launch_scope() {
+    let mut h = Harness::new("launch", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let launch_proposal = json!({
+        "summary": "raise running batch depth",
+        "target_scope": "",
+        "launch_overrides": {"max_running_requests": 512},
+        "search_replace_blocks": []
+    });
+    // Register a fixture for the launch-only request.
+    let (req, _fleet) = rsi_team::workflow::parse_proposal_to_patch_request(
+        &plan.agent_id,
+        &plan.role,
+        1,
+        &launch_proposal,
+        &Default::default(),
+        &Default::default(),
+    );
+    assert_eq!(req.target_scope, "launch::max_running_requests");
+    assert!(req.edits.is_empty());
+
+    let llm = llm_with(vec![launch_proposal]);
+    let runner = rsi_team::workflow::ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: plan.agent_id.clone(),
+        role: plan.role.clone(),
+        mission: "m".into(),
+        llm,
+        scheduler: h.scheduler.clone(),
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+    // No fixture registered for this fingerprint -> mock default verdict is a
+    // reject; the point is the request shape + non-abstain path.
+    let outcome = runner.run_round().await.expect("round succeeds");
+    assert_eq!(outcome.kind, RoundKind::Rejected);
+    let req_seen = outcome.request.expect("request recorded");
+    assert_eq!(req_seen.target_scope, "launch::max_running_requests");
+    assert_eq!(
+        req_seen.launch_updates.get("max_running_requests"),
+        Some(&json!(512))
+    );
+    let _ = req;
+}
+
+fn walk(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            out.extend(walk(&path)?);
+        } else {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
+/// Keep `Mutex` import honest even if a test above is adjusted.
+#[allow(dead_code)]
+fn _assert_send_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Mutex<MockEvalScript>>();
+}

@@ -1,0 +1,847 @@
+//! `LiveBoard` — the serialized, atomic mutation layer over [`SharedBoard`]
+//! (Task 6; upstream `redrsi_serve/board.py`'s lock-protected board object).
+//!
+//! Every mutator holds one mutex, applies the upstream mutation verbatim, and
+//! persists through the M0 writer ([`crate::write_atomic`]: tmp + fsync +
+//! rename), so concurrent specialist rounds can never tear
+//! `shared_board.json` (plan review focus, Task 6).
+//!
+//! Documented deviations from upstream `board.py`:
+//! - `seq` is owned by the scheduler (T3), not the board: [`record_attempt`]
+//!   consumes `AttemptRecord::seq_id` as given.
+//! - `speedup_pct` is taken from the verdict record (the port's scheduler is
+//!   the measurement authority) instead of being recomputed off
+//!   `current_best_*`; the mock lifecycle keeps the two identical.
+//! - In-flight claims and seen-fingerprint dedup live in memory only: the
+//!   golden 35-key schema has no `in_flight_claims` key, so they are not
+//!   persisted (upstream persisted them inside `full_dict`).
+//! - `agent_live` fields absent from the golden `AgentEntry` schema
+//!   (`gpu_evals`, `consecutive_rejects`, `dead_path_hits`, `win_rate_pct`,
+//!   think-count averages) are tracked by the team evolver instead.
+//! - Roofline auto-stop is skipped: the golden `Roofline` has no
+//!   `total_sol_ms` field; the converged stop (`max_consecutive_no_gain`) is
+//!   ported. `gpu_busy_ratio_pct` uses the stored busy total (no live
+//!   `since_ts` field in the typed schema).
+//! - `attempts.jsonl` is superseded by the runner-written `journal.jsonl`
+//!   (design improvement #5: proposal + request + verdict per round).
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use anyhow::{Context, Result};
+use rsi_governance::{ActiveClaim, AttemptRecord, PatchRequest, now_unix_ts};
+use serde_json::{Value, json};
+
+use crate::types::{AgentEntry, LedgerEntry, RejectedEntry, SharedBoard, WorkflowEvolution};
+use crate::{read_board, write_atomic};
+
+/// `round(x, 2)` — format-and-reparse (half-to-even, matching CPython for
+/// the magnitudes used here). Same pattern as the rest of the workspace.
+fn round2(x: f64) -> f64 {
+    format!("{x:.2}").parse().unwrap_or(x)
+}
+
+fn round1(x: f64) -> f64 {
+    format!("{x:.1}").parse().unwrap_or(x)
+}
+
+/// Python `s[:n]` — slice by characters, not bytes.
+fn truncate_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// Upstream `governance/roofline.py::_clean_hypothesis_text` (called from
+/// `board.record_attempt`): collapse whitespace, truncate at a word boundary
+/// without dangling backticks.
+fn clean_hypothesis_text(text: &str, max_chars: usize) -> String {
+    let s: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s = s;
+    if s.chars().count() > max_chars {
+        let cut: String = s.chars().take(max_chars).collect();
+        let sp = cut.rfind(' ');
+        let cut = match sp {
+            Some(sp) if sp >= (max_chars as f64 * 0.7) as usize => cut.chars().take(sp).collect(),
+            _ => cut,
+        };
+        s = format!("{}...", cut.trim_end_matches(|c: char| " ,;:-".contains(c)));
+    }
+    if s.matches('`').count() % 2 == 1 {
+        s.push('`');
+    }
+    s
+}
+
+struct Inner {
+    board: SharedBoard,
+    seen_fingerprints: BTreeMap<String, String>,
+    claims: BTreeMap<String, ActiveClaim>,
+    shutdown_complete: bool,
+}
+
+/// Thread-safe live board: [`SharedBoard`] + upstream mutation semantics,
+/// serialized through one mutex and persisted atomically on every mutation.
+pub struct LiveBoard {
+    path: PathBuf,
+    inner: Mutex<Inner>,
+    /// Upstream `sol_stop_ratio` (0 disables the roofline stop; the typed
+    /// schema carries no `total_sol_ms`, so the stop can never fire in M1).
+    sol_stop_ratio: f64,
+    /// Upstream `max_consecutive_no_gain` (0 disables the converged stop).
+    max_consecutive_no_gain: u64,
+}
+
+impl LiveBoard {
+    /// Wrap `board` (as read from or seeded at `path`). `path` must live in
+    /// the run dir; `journal.jsonl` and `runs/latest` sit beside it.
+    pub fn new(path: PathBuf, board: SharedBoard) -> Self {
+        Self {
+            path,
+            inner: Mutex::new(Inner {
+                board,
+                seen_fingerprints: BTreeMap::new(),
+                claims: BTreeMap::new(),
+                shutdown_complete: false,
+            }),
+            sol_stop_ratio: 0.0,
+            max_consecutive_no_gain: 0,
+        }
+    }
+
+    /// Stopping-criteria config (upstream board constructor kwargs).
+    pub fn with_stopping(mut self, sol_stop_ratio: f64, max_consecutive_no_gain: u64) -> Self {
+        self.sol_stop_ratio = sol_stop_ratio;
+        self.max_consecutive_no_gain = max_consecutive_no_gain;
+        self
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn run_dir(&self) -> PathBuf {
+        self.path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Refresh derived read-time fields (upstream `full_dict` recomputes
+    /// these on every read/persist).
+    fn refresh_derived(board: &mut SharedBoard) {
+        let now = round2(now_unix_ts());
+        board.updated_ts = now;
+        board.wall_sec = round2((now - board.started_ts).max(0.0));
+        if board.baseline_tok_s > 0.0 {
+            board.cumulative_speedup_pct = round2(
+                ((board.current_best_tok_s - board.baseline_tok_s) / board.baseline_tok_s) * 100.0,
+            );
+        }
+        let wall = board.wall_sec;
+        board.gpu_lock.gpu_busy_ratio_pct = if wall > 0.0 {
+            round2((board.gpu_lock.gpu_busy_total_s / wall * 100.0).min(100.0))
+        } else {
+            0.0
+        };
+    }
+
+    /// Current board state (derived fields refreshed; not persisted).
+    pub fn snapshot(&self) -> SharedBoard {
+        let inner = self.lock();
+        let mut board = inner.board.clone();
+        Self::refresh_derived(&mut board);
+        board
+    }
+
+    /// Read the board back from disk (post-run verification).
+    pub fn read_back(&self) -> Result<SharedBoard> {
+        read_board(&self.path)
+    }
+
+    // -- agent status --------------------------------------------------------
+
+    /// Upstream `update_agent_status`: upsert the agent entry; after
+    /// `finalize_shutdown` every late reply is forced to `stopped`.
+    // Upstream `board.update_agent(...)` takes the same kwargs positionally;
+    // the argument list is the parity contract.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_agent_status(
+        &self,
+        agent_id: &str,
+        role: &str,
+        state: &str,
+        detail: &str,
+        target: &str,
+        llm_tok_s: Option<f64>,
+        think_sec: Option<f64>,
+        hot_plugged: Option<bool>,
+    ) -> Result<()> {
+        let mut inner = self.lock();
+        if inner.shutdown_complete {
+            let reason = if inner.board.stop_reason.is_empty() {
+                "Controller shutdown completed".to_string()
+            } else {
+                inner.board.stop_reason.clone()
+            };
+            update_entry(
+                &mut inner.board.agents,
+                agent_id,
+                role,
+                "stopped",
+                &reason,
+                "",
+                None,
+                None,
+                None,
+            );
+        } else {
+            update_entry(
+                &mut inner.board.agents,
+                agent_id,
+                role,
+                state,
+                detail,
+                target,
+                llm_tok_s,
+                think_sec,
+                hot_plugged,
+            );
+        }
+        self.persist(&mut inner)
+    }
+
+    // -- claims / dedup (in-memory: absent from the golden schema) -----------
+
+    /// Upstream `try_claim` (TTL 240s): `false` when another agent holds the
+    /// scope. Not persisted — claims are not part of the 35-key schema.
+    pub fn try_claim(
+        &self,
+        agent_id: &str,
+        role: &str,
+        target_scope: &str,
+        hypothesis: &str,
+    ) -> bool {
+        let mut inner = self.lock();
+        let now = now_unix_ts();
+        let expired: Vec<String> = inner
+            .claims
+            .iter()
+            .filter(|(_, c)| c.expires_at <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in expired {
+            inner.claims.remove(&k);
+        }
+        if let Some(existing) = inner.claims.get(target_scope)
+            && existing.agent_id != agent_id
+        {
+            return false;
+        }
+        inner.claims.insert(
+            target_scope.to_string(),
+            ActiveClaim {
+                agent_id: agent_id.to_string(),
+                role: role.to_string(),
+                target_scope: target_scope.to_string(),
+                hypothesis: truncate_chars(hypothesis, 140),
+                claimed_at: now,
+                expires_at: now + 240.0,
+            },
+        );
+        true
+    }
+
+    /// Upstream `release_claim` (owner-checked).
+    pub fn release_claim(&self, agent_id: &str, target_scope: &str) {
+        let mut inner = self.lock();
+        let owned = inner
+            .claims
+            .get(target_scope)
+            .is_some_and(|cur| cur.agent_id == agent_id);
+        if owned {
+            inner.claims.remove(target_scope);
+        }
+    }
+
+    /// Peer claims for the workflow prompt (upstream
+    /// `snapshot_for_agent(...)["in_flight_claims"]`).
+    pub fn claims_snapshot(&self) -> Vec<Value> {
+        let inner = self.lock();
+        let now = now_unix_ts();
+        inner
+            .claims
+            .values()
+            .filter(|c| c.expires_at > now)
+            .map(|c| {
+                json!({
+                    "agent_id": c.agent_id,
+                    "role": c.role,
+                    "target_scope": c.target_scope,
+                    "hypothesis": c.hypothesis,
+                    "expires_at": round2(c.expires_at),
+                })
+            })
+            .collect()
+    }
+
+    /// Upstream `check_duplicate`: prior-attempt note for this fingerprint.
+    pub fn check_duplicate(&self, req: &PatchRequest) -> Option<String> {
+        let inner = self.lock();
+        inner
+            .seen_fingerprints
+            .get(&req.normalized_fingerprint())
+            .cloned()
+    }
+
+    // -- verdict fold ----------------------------------------------------------
+
+    /// Upstream `board.record_attempt`: fold one [`AttemptRecord`] into the
+    /// board (ledger, counts, best, seen fingerprints, agent stats, stopping
+    /// criteria) and persist atomically.
+    pub fn record_attempt(&self, req: &PatchRequest, rec: &AttemptRecord) -> Result<()> {
+        let mut inner = self.lock();
+        let now = round2(now_unix_ts());
+        let fp = req.normalized_fingerprint();
+
+        let is_transient = !rec.accepted
+            && ([
+                "Cold-restart rate gate",
+                "unrecognized arguments: ----",
+                "System stopped:",
+                "Scheduler error:",
+            ]
+            .iter()
+            .any(|tok| rec.reject_reason.contains(tok))
+                || (rec.apply_mode == "precheck_reject"
+                    && ["Connection refused", "timed out"]
+                        .iter()
+                        .any(|tok| rec.reject_reason.contains(tok))));
+
+        if !is_transient {
+            ensure_entry(&mut inner.board.agents, &rec.agent_id, &rec.role).submissions += 1;
+        }
+
+        let accepted_with_metrics =
+            rec.accepted && rec.after_ms.is_some() && rec.after_tok_s.is_some();
+        if accepted_with_metrics {
+            let after_ms = rec.after_ms.unwrap_or(0.0);
+            let after_tok = rec.after_tok_s.unwrap_or(0.0);
+            inner.board.current_best_ms = round2(after_ms);
+            inner.board.current_best_tok_s = round2(after_tok);
+            if !rec.git_commit.is_empty() {
+                inner.board.current_commit = rec.git_commit.clone();
+            }
+            inner.board.accepted_ledger.push(LedgerEntry {
+                seq_id: rec.seq_id.max(0) as u64,
+                git_commit: rec.git_commit.clone(),
+                agent_id: rec.agent_id.clone(),
+                role: rec.role.clone(),
+                apply_mode: rec.apply_mode.clone(),
+                gpu_eval_sec: round2(rec.gpu_eval_sec),
+                after_tok_s: round2(after_tok),
+                speedup_pct: round2(rec.speedup_pct),
+                target_scope: rec.target_scope.clone(),
+                hypothesis: clean_hypothesis_text(&rec.hypothesis, 1200),
+                finished_ts: now,
+            });
+            inner.board.accepted_count += 1;
+            inner
+                .seen_fingerprints
+                .insert(fp, format!("already accepted in #{}", rec.seq_id));
+            inner.board.consecutive_gpu_no_gain = 0;
+            ensure_entry(&mut inner.board.agents, &rec.agent_id, &rec.role).accepts += 1;
+        } else {
+            inner.board.rejected_recent.push(RejectedEntry {
+                seq_id: rec.seq_id.max(0) as u64,
+                agent_id: rec.agent_id.clone(),
+                role: rec.role.clone(),
+                apply_mode: rec.apply_mode.clone(),
+                gpu_eval_sec: round2(rec.gpu_eval_sec),
+                reject_reason: truncate_chars(&rec.reject_reason, 260),
+            });
+            // Upstream keeps every reject but exposes the last 30 (TUI window).
+            if inner.board.rejected_recent.len() > 30 {
+                let drop = inner.board.rejected_recent.len() - 30;
+                inner.board.rejected_recent.drain(..drop);
+            }
+            inner.board.rejected_count += 1;
+            if !is_transient {
+                inner.seen_fingerprints.insert(
+                    fp,
+                    format!(
+                        "already rejected in #{}: {}",
+                        rec.seq_id,
+                        truncate_chars(&rec.reject_reason, 80)
+                    ),
+                );
+                if rec.apply_mode != "precheck_reject" {
+                    inner.board.consecutive_gpu_no_gain += 1;
+                }
+            }
+        }
+
+        self.evaluate_stopping(&mut inner);
+        self.persist(&mut inner)
+    }
+
+    /// Upstream `_evaluate_stopping_unlocked` (converged branch only — the
+    /// roofline branch needs `roofline.total_sol_ms`, absent from the golden
+    /// schema; `sol_stop_ratio` therefore never fires in M1).
+    fn evaluate_stopping(&self, inner: &mut Inner) {
+        if inner.board.status != "running" {
+            return;
+        }
+        // Upstream roofline branch: `sol_stop_ratio > 0.0 &&
+        // consecutive_gpu_no_gain >= 1 && best_total_sol_ms() >=
+        // sol_stop_ratio * total_sol_ms` — unreachable in M1 because the
+        // golden `Roofline` schema has no `total_sol_ms` field, so the
+        // configured ratio is intentionally inert here.
+        let _roofline_stop_inert = self.sol_stop_ratio;
+        if self.max_consecutive_no_gain > 0
+            && inner.board.consecutive_gpu_no_gain >= self.max_consecutive_no_gain
+        {
+            inner.board.status = "stopped_converged".to_string();
+            inner.board.stop_reason = format!(
+                "Marginal gain converged across all specialized layers after {} consecutive accelerator evaluations (SOL=0.0%)",
+                inner.board.consecutive_gpu_no_gain
+            );
+        }
+    }
+
+    // -- GPU lock / scheduler telemetry --------------------------------------
+
+    /// Upstream `set_gpu_lock_state` (minus `since_ts`, absent from the typed
+    /// schema).
+    pub fn set_gpu_lock_state(
+        &self,
+        locked: bool,
+        holder: &str,
+        stage: &str,
+        target_scope: &str,
+        ready_queue_depth: Option<u64>,
+        add_busy_s: f64,
+    ) -> Result<()> {
+        let mut inner = self.lock();
+        let gl = &mut inner.board.gpu_lock;
+        gl.locked = locked;
+        gl.holder = holder.to_string();
+        gl.stage = stage.to_string();
+        gl.target_scope = target_scope.to_string();
+        if let Some(depth) = ready_queue_depth {
+            gl.ready_queue_depth = depth;
+        }
+        if add_busy_s > 0.0 {
+            gl.gpu_busy_total_s = round2(gl.gpu_busy_total_s + add_busy_s);
+        }
+        self.persist(&mut inner)
+    }
+
+    /// Upstream `update_scheduler_state` (queue telemetry subset exposed by
+    /// the port's scheduler accessors).
+    pub fn refresh_scheduler_telemetry(&self, pending: u64, ready_depth: u64) -> Result<()> {
+        let mut inner = self.lock();
+        inner.board.gpu_lock.scheduler.pending_requests = pending;
+        inner.board.gpu_lock.ready_queue_depth = ready_depth;
+        self.persist(&mut inner)
+    }
+
+    // -- workflow evolution mirror -------------------------------------------
+
+    /// Upstream fleet-event log (`board.fleet_events`), mirrored from the
+    /// team manager at shutdown.
+    pub fn set_fleet_events(&self, events: Vec<crate::types::FleetEvent>) -> Result<()> {
+        let mut inner = self.lock();
+        inner.board.fleet_events = events;
+        self.persist(&mut inner)
+    }
+
+    /// Upstream `board.workflow_evolution = evolver.summary_dict()` — the
+    /// typed schema mirrors generation + dead-symbol window (default_mode is
+    /// demo-fixture state; left untouched here).
+    pub fn set_workflow_evolution(&self, generation: u64, dead_symbols: Vec<String>) -> Result<()> {
+        let mut inner = self.lock();
+        inner.board.workflow_evolution = WorkflowEvolution {
+            generation,
+            default_mode: std::mem::take(&mut inner.board.workflow_evolution.default_mode),
+            dead_symbols,
+        };
+        self.persist(&mut inner)
+    }
+
+    // -- stopping / shutdown ---------------------------------------------------
+
+    /// Upstream `should_stop`.
+    pub fn should_stop(&self) -> (bool, String) {
+        let inner = self.lock();
+        if inner.board.status.starts_with("stopped_") {
+            (true, inner.board.stop_reason.clone())
+        } else {
+            (false, String::new())
+        }
+    }
+
+    /// Upstream `request_manual_stop`.
+    pub fn request_manual_stop(&self, reason: &str) -> Result<()> {
+        let mut inner = self.lock();
+        inner.board.status = "stopped_manual".to_string();
+        inner.board.stop_reason = reason.to_string();
+        self.persist(&mut inner)
+    }
+
+    /// Upstream `request_failure`.
+    pub fn request_failure(&self, reason: &str) -> Result<()> {
+        let mut inner = self.lock();
+        inner.board.status = "stopped_error".to_string();
+        inner.board.stop_reason = reason.to_string();
+        self.persist(&mut inner)
+    }
+
+    /// Upstream `finalize_shutdown`: late agent replies must not make a
+    /// stopped controller look active.
+    pub fn finalize_shutdown(&self) -> Result<()> {
+        let mut inner = self.lock();
+        inner.shutdown_complete = true;
+        let reason = if inner.board.stop_reason.is_empty() {
+            "Controller shutdown completed".to_string()
+        } else {
+            inner.board.stop_reason.clone()
+        };
+        for agent in &mut inner.board.agents {
+            agent.state = "stopped".to_string();
+            agent.detail = reason.clone();
+            agent.target = String::new();
+        }
+        self.persist(&mut inner)
+    }
+
+    // -- journal ---------------------------------------------------------------
+
+    /// Append one `journal.jsonl` line (design improvement #5: every round's
+    /// proposal + request + verdict). Serialized through the board mutex, so
+    /// concurrent rounds cannot interleave partial lines.
+    pub fn append_journal_line(&self, line: &Value) -> Result<()> {
+        let _inner = self.lock();
+        let path = self.run_dir().join("journal.jsonl");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        let text = serde_json::to_string(line).context("journal line serialization")?;
+        writeln!(file, "{text}").context("journal append")?;
+        file.flush().ok();
+        Ok(())
+    }
+
+    fn persist(&self, inner: &mut Inner) -> Result<()> {
+        Self::refresh_derived(&mut inner.board);
+        write_atomic(&inner.board, &self.path)
+    }
+}
+
+/// Ensure the agent entry exists, then hand back a mutable reference (the
+/// push must not happen inside a borrow of `agents`).
+fn ensure_entry<'a>(
+    agents: &'a mut Vec<AgentEntry>,
+    agent_id: &str,
+    role: &str,
+) -> &'a mut AgentEntry {
+    if !agents.iter().any(|a| a.agent_id == agent_id) {
+        agents.push(AgentEntry {
+            agent_id: agent_id.to_string(),
+            role: role.to_string(),
+            ..AgentEntry::default()
+        });
+    }
+    agents
+        .iter_mut()
+        .find(|a| a.agent_id == agent_id)
+        .expect("entry just ensured")
+}
+
+// Upstream `board.update_agent(...)` kwargs parity (see update_agent_status).
+#[allow(clippy::too_many_arguments)]
+fn update_entry(
+    agents: &mut Vec<AgentEntry>,
+    agent_id: &str,
+    role: &str,
+    state: &str,
+    detail: &str,
+    target: &str,
+    llm_tok_s: Option<f64>,
+    think_sec: Option<f64>,
+    hot_plugged: Option<bool>,
+) {
+    let entry = ensure_entry(agents, agent_id, role);
+    entry.role = role.to_string();
+    entry.state = state.to_string();
+    entry.detail = truncate_chars(detail, 160);
+    entry.target = target.to_string();
+    if let Some(v) = llm_tok_s {
+        entry.llm_tok_s = round1(v);
+    }
+    if let Some(v) = think_sec {
+        entry.last_think_sec = round2(v);
+    }
+    if let Some(v) = hot_plugged {
+        entry.hot_plugged = v;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsi_governance::{AttemptRecord, PatchRequest};
+    use std::sync::Arc;
+
+    fn temp_pair(tag: &str) -> (PathBuf, SharedBoard) {
+        let dir = std::env::temp_dir().join(format!(
+            "rsi-live-{tag}-{}-{}",
+            std::process::id(),
+            now_unix_ts().to_bits()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let board = SharedBoard {
+            status: "running".to_string(),
+            baseline_ms: 12.5,
+            baseline_tok_s: 1000.0,
+            current_best_ms: 12.5,
+            current_best_tok_s: 1000.0,
+            ..Default::default()
+        };
+        (dir.join("shared_board.json"), board)
+    }
+
+    fn rec(seq: i64, accepted: bool, after: Option<f64>) -> AttemptRecord {
+        AttemptRecord {
+            seq_id: seq,
+            req_id: format!("req{seq}"),
+            agent_id: "agent_schedule".into(),
+            role: "schedule".into(),
+            target_scope: "srt/managers/schedule_policy.py::forward".into(),
+            fingerprint: format!("fp{seq}"),
+            hypothesis: "raise batch depth".into(),
+            accepted,
+            apply_mode: "hot_code_reload".into(),
+            before_ms: 12.5,
+            after_ms: after.map(|t| 12500.0 / t),
+            before_tok_s: 1000.0,
+            after_tok_s: after,
+            speedup_pct: after.map(|t| (t - 1000.0) / 10.0).unwrap_or(0.0),
+            byte_exact_passed: true,
+            unit_test_passed: true,
+            gpu_eval_sec: 1.5,
+            reject_reason: if accepted {
+                String::new()
+            } else {
+                "no gain".into()
+            },
+            git_commit: if accepted {
+                format!("mockcommit{seq:04}")
+            } else {
+                String::new()
+            },
+            eval_telemetry: Default::default(),
+            finished_ts: 0.0,
+        }
+    }
+
+    fn req(scope: &str) -> PatchRequest {
+        PatchRequest {
+            req_id: "r1".into(),
+            agent_id: "agent_schedule".into(),
+            role: "schedule".into(),
+            target_scope: scope.into(),
+            hypothesis: "raise batch depth".into(),
+            ..PatchRequest::default()
+        }
+    }
+
+    #[test]
+    fn accept_folds_best_ledger_and_cumulative() {
+        let (path, board) = temp_pair("accept");
+        let board = LiveBoard::new(path.clone(), board);
+        let r = rec(1, true, Some(1100.0));
+        board.record_attempt(&req("scope"), &r).unwrap();
+        let snap = board.snapshot();
+        assert_eq!(snap.current_best_tok_s, 1100.0);
+        assert_eq!(snap.current_commit, "mockcommit0001");
+        assert_eq!(snap.accepted_count, 1);
+        assert_eq!(snap.accepted_ledger.len(), 1);
+        assert_eq!(snap.cumulative_speedup_pct, 10.0);
+        assert_eq!(snap.consecutive_gpu_no_gain, 0);
+        assert_eq!(snap.agents[0].accepts, 1);
+        assert_eq!(snap.agents[0].submissions, 1);
+        // On-disk file matches (atomic writer).
+        let on_disk = board.read_back().unwrap();
+        assert_eq!(on_disk.accepted_count, 1);
+        assert!(
+            board
+                .check_duplicate(&req("scope"))
+                .unwrap()
+                .contains("already accepted in #1")
+        );
+    }
+
+    #[test]
+    fn transient_and_precheck_rejects_do_not_burn_the_streak() {
+        let (path, board) = temp_pair("transient");
+        let board = LiveBoard::new(path.clone(), board);
+        let mut t = rec(1, false, None);
+        t.reject_reason = "Scheduler error: boom".into();
+        board.record_attempt(&req("a"), &t).unwrap();
+        assert_eq!(board.snapshot().consecutive_gpu_no_gain, 0);
+        assert!(
+            board.check_duplicate(&req("a")).is_none(),
+            "transient not seen"
+        );
+
+        let mut p = rec(2, false, None);
+        p.apply_mode = "precheck_reject".into();
+        p.reject_reason = "CPU Preflight blocked".into();
+        board.record_attempt(&req("b"), &p).unwrap();
+        let snap = board.snapshot();
+        assert_eq!(
+            snap.consecutive_gpu_no_gain, 0,
+            "precheck rejects skip the streak"
+        );
+        assert_eq!(snap.rejected_count, 2);
+        assert_eq!(snap.rejected_recent.len(), 2);
+
+        let g = rec(3, false, None);
+        board.record_attempt(&req("c"), &g).unwrap();
+        assert_eq!(board.snapshot().consecutive_gpu_no_gain, 1);
+    }
+
+    #[test]
+    fn converged_stop_fires_on_budget() {
+        let (path, board) = temp_pair("converged");
+        let board = LiveBoard::new(path, board).with_stopping(0.0, 2);
+        for seq in 1..=2 {
+            board
+                .record_attempt(&req(&format!("s{seq}")), &rec(seq, false, None))
+                .unwrap();
+        }
+        let snap = board.snapshot();
+        assert_eq!(snap.status, "stopped_converged");
+        assert!(snap.stop_reason.contains("Marginal gain converged"));
+        let (stop, reason) = board.should_stop();
+        assert!(stop && reason.contains("Marginal gain"));
+    }
+
+    #[test]
+    fn claims_expire_and_block_rivals() {
+        let (path, board) = temp_pair("claims");
+        let board = LiveBoard::new(path, board);
+        assert!(board.try_claim("agent_a", "schedule", "scope", "hyp"));
+        assert!(
+            !board.try_claim("agent_b", "schedule", "scope", "hyp"),
+            "rival blocked"
+        );
+        assert!(
+            board.try_claim("agent_a", "schedule", "scope", "hyp"),
+            "owner refresh"
+        );
+        assert_eq!(board.claims_snapshot().len(), 1);
+        board.release_claim("agent_b", "scope");
+        assert_eq!(
+            board.claims_snapshot().len(),
+            1,
+            "non-owner release ignored"
+        );
+        board.release_claim("agent_a", "scope");
+        assert!(board.claims_snapshot().is_empty());
+    }
+
+    #[test]
+    fn status_truncates_and_finalize_forces_stopped() {
+        let (path, board) = temp_pair("finalize");
+        let board = LiveBoard::new(path, board);
+        board
+            .update_agent_status(
+                "agent_x",
+                "schedule",
+                "5/6_queued_gpu",
+                &"d".repeat(300),
+                "t",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(board.snapshot().agents[0].detail.chars().count(), 160);
+        board.request_manual_stop("Reached rounds=1").unwrap();
+        board.finalize_shutdown().unwrap();
+        board
+            .update_agent_status(
+                "agent_x",
+                "schedule",
+                "6/6_adopted",
+                "late",
+                "t",
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let snap = board.snapshot();
+        assert_eq!(snap.agents[0].state, "stopped");
+        assert_eq!(snap.agents[0].detail, "Reached rounds=1");
+        assert!(snap.stop_reason.contains("rounds=1"));
+    }
+
+    #[test]
+    fn concurrent_records_serialize_and_never_tear() {
+        let (path, board) = temp_pair("concurrent");
+        let board = Arc::new(LiveBoard::new(path.clone(), board));
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let board = board.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10 {
+                    let seq = t * 10 + i + 1;
+                    let accepted = seq % 2 == 0;
+                    let after = accepted.then_some(1000.0 + seq as f64);
+                    board
+                        .record_attempt(&req(&format!("s{seq}")), &rec(seq, accepted, after))
+                        .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let snap = board.snapshot();
+        assert_eq!(snap.accepted_count + snap.rejected_count, 40);
+        assert_eq!(snap.accepted_count, 20);
+        let on_disk = board.read_back().unwrap();
+        assert_eq!(on_disk.accepted_count, 20);
+        let litter: Vec<PathBuf> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().is_some_and(|x| x == "tmp"))
+            .collect();
+        assert!(litter.is_empty(), "no tmp litter: {litter:?}");
+    }
+
+    #[test]
+    fn journal_lines_append_in_order() {
+        let (path, board) = temp_pair("journal");
+        let board = LiveBoard::new(path, board);
+        for i in 0..5 {
+            board.append_journal_line(&json!({"round": i})).unwrap();
+        }
+        let text = std::fs::read_to_string(board.run_dir().join("journal.jsonl")).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[4]["round"], 4);
+    }
+}
