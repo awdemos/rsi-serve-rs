@@ -106,10 +106,20 @@ pub fn run_cpu_precheck(req: &PatchRequest) -> PrecheckDecision {
     }
 
     // 2. Protected environment keys (upstream `sandbox.py:636-640`).
+    //    Upstream: `str(ek).strip() in forbidden_env or str(ek).startswith("OPEN_RSI_")`
+    //    — the strip closes a whitespace-padding bypass on the forbidden set.
+    //    Parity judgment: upstream's prefix test runs on the RAW key (so
+    //    " OPEN_RSI_X" slips past upstream); we trim before the prefix check
+    //    too — the T3 review's suggested fix trims both, and a padded key in
+    //    the controller's own OPEN_RSI_ namespace is exactly what the gate
+    //    exists to stop. The message renders the RAW key (upstream `{ek!r}`),
+    //    via [`py_repr`] for CPython repr fidelity.
     for key in req.env_updates.keys() {
-        if FORBIDDEN_ENV.contains(&key.as_str()) || key.starts_with("OPEN_RSI_") {
+        let k = key.trim();
+        if FORBIDDEN_ENV.contains(&k) || k.starts_with("OPEN_RSI_") {
             return PrecheckDecision::Reject(format!(
-                "Environment variable {key:?} is protected and cannot be modified"
+                "Environment variable {} is protected and cannot be modified",
+                py_repr(key)
             ));
         }
     }
@@ -154,4 +164,48 @@ pub fn run_cpu_precheck(req: &PatchRequest) -> PrecheckDecision {
             resolved_tier: "hot_fast",
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream parity helpers
+// ---------------------------------------------------------------------------
+
+/// CPython `repr()` for str, as rendered by upstream's `{ek!r}` in the
+/// protected-env message (`sandbox.py:640`). Rules mirrored:
+/// - quote choice: `"` when the string contains `'` but no `"`, else `'`;
+/// - escapes: `\\`, the active quote, `\n`, `\r`, `\t`;
+/// - C0/C1 controls and DEL as `\xNN`.
+///
+/// Accepted limit (documented parity judgment): non-ASCII printable chars
+/// pass through as-is — identical to CPython — but non-ASCII *non-printable*
+/// chars would be `\u`-escaped upstream and are not here. Env-var keys are
+/// ASCII in practice; the task-3 report's "message verbatim" claim holds for
+/// that domain (it previously overclaimed via Rust's `{key:?}`, which always
+/// double-quotes and escapes differently).
+fn py_repr(s: &str) -> String {
+    let quote = if s.contains('\'') && !s.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || c as u32 == 0x7f || (0x80..=0x9f).contains(&(c as u32)) => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
 }
