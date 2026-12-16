@@ -108,12 +108,23 @@ pub struct LlmConfig {
 impl fmt::Debug for LlmConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LlmConfig")
-            .field("api_base", &self.api_base)
+            .field("api_base", &redacted_base(&self.api_base))
             .field("api_key", &"<redacted>")
             .field("model", &self.model)
             .field("concurrency", &self.concurrency)
             .finish()
     }
+}
+
+/// Keep only `scheme://host[:port]` — never userinfo, path, or query — so a
+/// base URL carrying `http://user:***@host` credentials cannot leak via Debug.
+fn redacted_base(base: &str) -> String {
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return "<redacted>".to_string();
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    format!("{scheme}://{host}")
 }
 
 /// First non-empty lookup across the `chain`, honoring upstream
@@ -206,6 +217,8 @@ pub fn resolve_config(
     }
     // Upstream :114 — max(2, ORSI_LLM_CONCURRENCY default 6); an unparseable
     // value degrades to the default here instead of raising (deviation).
+    // Signed negatives are part of that deviation: "-5" fails usize parse →
+    // default 6, where upstream max(2, int("-5")) would yield 2.
     let concurrency = process
         .get("ORSI_LLM_CONCURRENCY")
         .or_else(|| file.get("ORSI_LLM_CONCURRENCY"))
