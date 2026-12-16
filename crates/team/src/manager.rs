@@ -483,6 +483,10 @@ impl AgentTeamManager {
             ));
         }
         let worker = st.workers.remove(target_id).expect("just checked");
+        // Upstream `team.py` drops the agent from both registries; keep the
+        // live-telemetry map in sync so a respawn restarts from zero
+        // (task-5 minor m6).
+        st.live.remove(target_id);
         let role = worker.role;
         let active_team_size = st.workers.len();
         Self::record_event(&mut st, "remove", target_id, role, reason);

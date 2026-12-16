@@ -246,6 +246,12 @@ impl CentralScheduler {
         self.inner.lock_state().ready.len()
     }
 
+    /// Engine kind label (upstream `scheduler.engine.engine_kind`) — the
+    /// nested-workflow runner types its AST digest with this.
+    pub fn engine_kind(&self) -> &str {
+        self.inner.adapter.engine_kind()
+    }
+
     /// In-flight (pending) fingerprints — dedupe/capacity accounting.
     pub fn pending_count(&self) -> usize {
         self.inner.lock_state().pending.len()

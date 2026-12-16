@@ -1,13 +1,14 @@
 //! Subcommand implementations.
 //!
-//! M0: `doctor` and `demo` are implemented (Task 5); every other subcommand
-//! is a stub that prints "<cmd>: not implemented in M0" to stderr and exits
-//! with code 2.
+//! M0: `doctor` and `demo` are implemented (Task 5); M1 Task 6 adds `start`
+//! (offline `--mock-engine` lifecycle). Every other subcommand is a stub
+//! that prints "<cmd>: not implemented in M0" to stderr and exits with code 2.
 
 use std::process::ExitCode;
 
 pub mod demo;
 pub mod doctor;
+pub mod start;
 
 const NOT_IMPLEMENTED_EXIT_CODE: u8 = 2;
 
@@ -22,10 +23,6 @@ pub fn tui() -> ExitCode {
 
 pub fn web() -> ExitCode {
     not_implemented("web")
-}
-
-pub fn start() -> ExitCode {
-    not_implemented("start")
 }
 
 pub fn stop() -> ExitCode {
