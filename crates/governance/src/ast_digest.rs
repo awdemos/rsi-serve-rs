@@ -1049,8 +1049,8 @@ impl std::fmt::Display for FenceViolation {
 impl std::error::Error for FenceViolation {}
 
 /// Top-level function/async-function/class symbols of one Python source, in
-/// source order. Decorated definitions are excluded (upstream reads
-/// `ast.parse(...).body` directly — see module docs).
+/// source order. Decorated definitions are included (CPython keeps them in
+/// `module.body`; the decorator is part of the dumped node — see module docs).
 pub fn extract_symbol_fences(src: &str) -> Vec<SymbolFence> {
     let Some(tree) = parse_python(src) else {
         return Vec::new();
