@@ -13,6 +13,10 @@
 //! - **`ast.dump` parity (symbol fences):** [`structural_dump`] is a
 //!   position- and comment-insensitive canonical node serialization. Only
 //!   equality semantics are required by the fence, and those are preserved.
+//!   String leaves are emitted as their *decoded* content and numeric leaves
+//!   in canonical form, so surface-equivalent literals (`'x'` vs `"x"`,
+//!   `1e3` vs `1000.0`, `1_000` vs `1000`) compare equal like `ast.dump`
+//!   values do, while int vs float stays distinct.
 //! - **Glob ordering:** upstream `Path.glob` order is filesystem-dependent;
 //!   candidates are sorted for determinism (digest stability requirement).
 //! - **Candidate cap:** upstream argparse path takes `sorted(candidates)[:16]`
@@ -25,10 +29,18 @@
 //! - **Syntax-error line splitting:** `splitlines()` universal-newline edge
 //!   cases (`\x0b`, `\u2028`, …) collapse to `\n` splits.
 //!
-//! Decorated top-level definitions are *not* symbol fences: upstream reads
-//! `ast.parse(...).body` and filters `isinstance(n, (FunctionDef,
-//! AsyncFunctionDef, ClassDef))`, and a decorated def parses as
-//! `decorated_definition`. Mirrored via direct module-child filtering.
+//! Decorated top-level definitions ARE symbol fences: CPython keeps them in
+//! `ast.parse(...).body` as plain `FunctionDef`/`AsyncFunctionDef`/`ClassDef`
+//! nodes (with `decorator_list`), so upstream fences them. tree-sitter wraps
+//! them in `decorated_definition`; the wrapper is unwrapped for name/kind/line
+//! (line = the `def`/`class` keyword line, matching CPython `n.lineno`) while
+//! the dump covers the whole wrapper so decorator edits are detected.
+//!
+//! Catalog key order: `groups`/`source_hashes`/`structural_traits` etc. are
+//! `BTreeMap`-sorted, where upstream dicts preserve insertion order. JSON
+//! object equality is order-insensitive and no consumer hashes a catalog
+//! byte-wise, so this is parity-neutral unless someone byte-hashes these
+//! records (noted here explicitly).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -266,6 +278,11 @@ pub fn extract_quant_factory_branches(engine_dir: &Path, quant_method: &str) -> 
         let Some(tree) = parse_python(&text) else {
             continue;
         };
+        // Upstream: `try: ast.parse ... except SyntaxError: continue` — a
+        // broken file contributes nothing (no branches); never error-recover.
+        if tree.root_node().has_error() {
+            continue;
+        }
         for node in walk_bfs(tree.root_node()) {
             if node.kind() != "function_definition" {
                 continue;
@@ -494,10 +511,24 @@ fn extract_sglang_arg_groups(engine_dir: &Path, folder: &Path) -> EngineCatalog 
         let Some(tree) = parse_python(&text) else {
             continue;
         };
-        for cls in named_kids(tree.root_node()) {
-            if cls.kind() != "class_definition" {
-                continue;
-            }
+        // Unparseable files are skipped (upstream would raise; see module
+        // deviations). Error-recovered partial trees are skipped too — the
+        // hash above is recorded before the skip, mirroring the documented
+        // "hash first, skip after" order.
+        if tree.root_node().has_error() {
+            continue;
+        }
+        for top in named_kids(tree.root_node()) {
+            // CPython keeps decorated classes in `module.body` as plain
+            // ClassDef nodes, so they contribute rows too.
+            let cls = match top.kind() {
+                "class_definition" => top,
+                "decorated_definition" => match top.child_by_field_name("definition") {
+                    Some(inner) if inner.kind() == "class_definition" => inner,
+                    _ => continue,
+                },
+                _ => continue,
+            };
             let Some(body) = cls.child_by_field_name("body") else {
                 continue;
             };
@@ -691,6 +722,12 @@ fn extract_argparse_or_dataclass_options(engine_dir: &Path) -> EngineCatalog {
         let Some(tree) = parse_python(&text) else {
             continue;
         };
+        // Upstream: `try: ast.parse ... except SyntaxError: continue` — a
+        // broken file contributes 0 rows AND 0 source hash; never
+        // error-recover (the hash is recorded only for parsed files).
+        if tree.root_node().has_error() {
+            continue;
+        }
         let rel = rel_path(&path, engine_dir);
         source_hashes.insert(rel.clone(), sha256_hex(text.as_bytes()));
         for node in walk_bfs(tree.root_node()) {
@@ -1024,28 +1061,46 @@ pub fn extract_symbol_fences(src: &str) -> Vec<SymbolFence> {
 fn top_level_defs(root: Node, src: &str) -> Vec<SymbolFence> {
     let mut out = Vec::new();
     for node in named_kids(root) {
-        let kind = match node.kind() {
+        // CPython keeps decorated defs in `module.body` (plain FunctionDef/
+        // ClassDef with a `decorator_list`), so they are top-level symbols.
+        // Unwrap `decorated_definition` for name/kind/line (line = the
+        // def/class keyword line, matching CPython `n.lineno`); dump the
+        // whole wrapper so decorator edits change the dump (ast.dump
+        // includes decorator_list).
+        let (dump_node, def) = match node.kind() {
+            "decorated_definition" => match node.child_by_field_name("definition") {
+                Some(inner)
+                    if matches!(inner.kind(), "function_definition" | "class_definition") =>
+                {
+                    (node, inner)
+                }
+                _ => continue,
+            },
+            "function_definition" | "class_definition" => (node, node),
+            _ => continue,
+        };
+        let kind = match def.kind() {
             "function_definition" => {
                 // This grammar folds `async def` into `function_definition`
                 // with an `async` token child.
-                if has_async_token(node) {
+                if has_async_token(def) {
                     SymbolKind::AsyncFunction
                 } else {
                     SymbolKind::Function
                 }
             }
             "class_definition" => SymbolKind::Class,
-            _ => continue,
+            _ => unreachable!("filtered above"),
         };
         out.push(SymbolFence {
-            name: node
+            name: def
                 .child_by_field_name("name")
                 .and_then(|n| n.utf8_text(src.as_bytes()).ok())
                 .unwrap_or_default()
                 .to_string(),
             kind,
-            line: node.start_position().row + 1,
-            structural_dump: structural_dump(node, src),
+            line: def.start_position().row + 1,
+            structural_dump: structural_dump(dump_node, src),
         });
     }
     out
@@ -1177,10 +1232,29 @@ fn dump_into(node: Node, src: &str, out: &mut String) {
     }
     out.push_str(node.kind());
     out.push('(');
-    if node.child_count() == 0 {
-        // Leaf token: verbatim text (multi-line string bodies included).
+    if node.kind() == "string" {
+        // Canonicalize string literals to decoded content so quote-style
+        // and escape-form differences ('x' vs "x") compare equal, like
+        // `ast.dump` comparing values. F-strings fall back to raw text
+        // (interpolation is real code).
+        match string_literal_value(node, src) {
+            Some(decoded) => out.push_str(&decoded),
+            None => {
+                if let Ok(t) = node.utf8_text(src.as_bytes()) {
+                    out.push_str(t);
+                }
+            }
+        }
+    } else if node.child_count() == 0 {
+        // Leaf token: verbatim text, except numerics which are canonicalized
+        // (`1e3` == `1000.0`, `0xFF` == `255`, `1_000` == `1000`). int vs
+        // float stays distinct via the differing node kinds.
         if let Ok(t) = node.utf8_text(src.as_bytes()) {
-            out.push_str(t);
+            match node.kind() {
+                "integer" => out.push_str(&canonical_int(t)),
+                "float" => out.push_str(&canonical_float(t)),
+                _ => out.push_str(t),
+            }
         }
     } else {
         for i in 0..node.child_count() {
@@ -1195,6 +1269,47 @@ fn dump_into(node: Node, src: &str, out: &mut String) {
         }
     }
     out.push(')');
+}
+
+/// CPython-value canonical form of an integer literal (handles `_`, sign,
+/// 0x/0o/0b prefixes). Unparseable overflow falls back to verbatim text.
+fn canonical_int(text: &str) -> String {
+    let cleaned: String = text.chars().filter(|&c| c != '_').collect();
+    let (sign, digits) = match cleaned.strip_prefix('-') {
+        Some(rest) => (-1i64, rest),
+        None => (1i64, cleaned.strip_prefix('+').unwrap_or(&cleaned)),
+    };
+    let parsed = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        i64::from_str_radix(hex, 16).ok()
+    } else if let Some(oct) = digits
+        .strip_prefix("0o")
+        .or_else(|| digits.strip_prefix("0O"))
+    {
+        i64::from_str_radix(oct, 8).ok()
+    } else if let Some(bin) = digits
+        .strip_prefix("0b")
+        .or_else(|| digits.strip_prefix("0B"))
+    {
+        i64::from_str_radix(bin, 2).ok()
+    } else {
+        digits.parse::<i64>().ok()
+    };
+    parsed
+        .map(|v| (sign * v).to_string())
+        .unwrap_or_else(|| text.to_string())
+}
+
+/// CPython-value canonical form of a float literal (`1e3`/`1_000.0`/`1000.0`
+/// all normalize to the same Rust `f64` Display).
+fn canonical_float(text: &str) -> String {
+    let cleaned: String = text.chars().filter(|&c| c != '_').collect();
+    cleaned
+        .parse::<f64>()
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| text.to_string())
 }
 
 // ---------------------------------------------------------------------------
