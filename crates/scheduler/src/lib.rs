@@ -1,1 +1,19 @@
-//! scheduler — see docs/PORT_MAP.md
+//! scheduler — duration-aware SJF dispatch with linear aging, bounded CPU
+//! precheck, fingerprint dedupe, and the mock engine seam.
+//!
+//! Port of upstream `redrsi_serve/orchestration/scheduler.py`
+//! (`CentralGPUScheduler`) for M1; the engine seam (`engine.py`, M2) is
+//! fronted by [`EngineAdapter`] + [`MockEngineAdapter`] so the inner loop
+//! runs with zero GPUs. Deviations from upstream are recorded in
+//! `.superpowers/sdd/2026-12-14-m1-inner-loop/task-3-report.md`.
+
+pub mod adapter;
+pub mod precheck;
+pub mod scheduler;
+
+pub use adapter::{
+    ApplyError, ApplyOutcome, EngineAdapter, EvalError, EvalOutcome, MockEngineAdapter,
+    MockEvalScript,
+};
+pub use precheck::{CostClass, PrecheckDecision, run_cpu_precheck};
+pub use scheduler::{CentralScheduler, SchedulerConfig};
