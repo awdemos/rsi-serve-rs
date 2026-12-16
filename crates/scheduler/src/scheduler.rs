@@ -255,6 +255,17 @@ impl CentralScheduler {
     pub fn current_best_ms(&self) -> f64 {
         self.inner.lock_state().current_best_ms
     }
+
+    /// Per-class observed service-time EMA (upstream board's
+    /// `observed_service_sec`, scheduler.py:141). `None` until the class
+    /// has completed a dispatch.
+    pub fn observed_service_sec(&self, cost_class: CostClass) -> Option<f64> {
+        self.inner
+            .lock_state()
+            .service_costs
+            .get(&cost_class)
+            .copied()
+    }
 }
 
 impl Inner {
@@ -417,6 +428,11 @@ impl Inner {
     /// settle waiters, fold the observed service time into the EMA.
     fn dispatch(&self, item: &QueuedItem) {
         let queue_wait_sec = item.queued_at.elapsed().as_secs_f64();
+        // Upstream records `dispatch_started = time.monotonic()` when the item
+        // goes active (scheduler.py:650) and `_completed_dispatch` measures
+        // `wall_duration = now - dispatch_started` (scheduler.py:150). The EMA
+        // fallback must learn THIS wall time, not queue residency.
+        let dispatch_started = Instant::now();
         let req = &item.req;
 
         // Upstream scheduler.py:784 — any engine exception becomes a
@@ -443,11 +459,14 @@ impl Inner {
         };
         let record = self.build_record(item, &outcome, queue_wait_sec);
 
-        // Observed service time → per-class EMA (upstream `_completed_dispatch`).
+        // Observed service time → per-class EMA (upstream `_completed_dispatch`,
+        // scheduler.py:149-153): measured eval seconds when positive, else the
+        // dispatch WALL time (`now - dispatch_started`). Queue wait is telemetry
+        // only — folding it in here would corrupt the cost model under load.
         let measured = if outcome.gpu_eval_sec > 0.0 {
             outcome.gpu_eval_sec
         } else {
-            queue_wait_sec
+            dispatch_started.elapsed().as_secs_f64()
         };
         {
             let mut st = self.lock_state();

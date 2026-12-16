@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use rsi_governance::{AttemptRecord, FileEdit, PatchRequest};
 use rsi_scheduler::{
-    CentralScheduler, EngineAdapter, EvalError, EvalOutcome, MockEngineAdapter, MockEvalScript,
-    SchedulerConfig,
+    CentralScheduler, CostClass, EngineAdapter, EvalError, EvalOutcome, MockEngineAdapter,
+    MockEvalScript, PrecheckDecision, SchedulerConfig, run_cpu_precheck,
 };
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -435,6 +435,47 @@ async fn verdict_record_fields_are_complete() {
 }
 
 // ---------------------------------------------------------------------------
+// T3 carry-forward #1: EMA fallback learns dispatch WALL time, not queue wait
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "current_thread")]
+async fn ema_fallback_learns_dispatch_wall_time_not_queue_wait() {
+    // Upstream `_completed_dispatch` (scheduler.py:149-153): with no measured
+    // eval seconds, the EMA learns `wall_duration = now - dispatch_started`
+    // (dispatch_started set when the item goes active, scheduler.py:650) —
+    // queue residency is telemetry only. The default mock fixture reports
+    // gpu_eval_sec == 0.0, so this exercises exactly the fallback path.
+    let req = cold_req("wall-1"); // env_updates ⇒ cold class
+    let adapter = mock(&[(&req, default_script())]);
+    let sched = CentralScheduler::new(adapter, cfg());
+    let rx = sched.submit(&req);
+    wait_ready(&sched, 1).await;
+    // Park the item in the ready queue so queue-wait clearly exceeds the
+    // (instant) mock dispatch wall time.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    sched.start();
+    let rec = recv_within(rx, 2000).await;
+
+    let queue_wait = rec.eval_telemetry["queue_wait_sec"]
+        .as_f64()
+        .expect("queue_wait_sec telemetry");
+    assert!(
+        queue_wait > 0.1,
+        "fixture must create a real queue-wait gap for discrimination, got {queue_wait}s"
+    );
+    let learned = sched
+        .observed_service_sec(CostClass::Cold)
+        .expect("cold class must be learned after dispatch");
+    // Mock dispatch is sub-millisecond; anything near the ~0.15s queue wait
+    // means the fallback folded queue residency into the cost model.
+    assert!(
+        learned < 0.05,
+        "EMA fallback must learn dispatch wall time (~0s here), not the \
+         {queue_wait}s queue wait; learned {learned}s"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // CPU precheck gates (upstream `_validate_on_cpu_and_enqueue` M1 subset)
 // ---------------------------------------------------------------------------
 
@@ -475,6 +516,78 @@ async fn precheck_rejects_protected_env_vars() {
             rec.reject_reason
         );
     }
+}
+
+#[test]
+fn precheck_protected_env_gate_strips_and_renders_upstream_repr() {
+    // T3 carry-forward #2: upstream sandbox.py:638-640 checks
+    // `str(ek).strip() in forbidden_env` — whitespace-padded keys cannot
+    // bypass the gate — while the `OPEN_RSI_` prefix test runs on the RAW
+    // key, and the message renders the raw key with CPython `{ek!r}`.
+    // Expected strings below were generated with CPython repr (ground truth).
+    let env_req = |key: &str| {
+        let mut req = edit_req(
+            "env-pad",
+            "schedule",
+            "conservativeness = 1",
+            "conservativeness = 2",
+        );
+        let mut m = serde_json::Map::new();
+        m.insert(key.to_string(), json!("/tmp/evil"));
+        req.env_updates = m;
+        req
+    };
+    let reject = |req: PatchRequest| match run_cpu_precheck(&req) {
+        PrecheckDecision::Reject(reason) => reason,
+        other => panic!("expected Reject, got {other:?}"),
+    };
+
+    // (a) whitespace padding no longer bypasses the forbidden set.
+    for key in [
+        " LD_PRELOAD",
+        "PATH\t",
+        "\nPYTHONPATH ",
+        "  HIP_VISIBLE_DEVICES",
+    ] {
+        let reason = reject(env_req(key));
+        assert!(
+            reason.contains("protected"),
+            "padded key {key:?} must be rejected, got: {reason}"
+        );
+    }
+    // Parity judgment (documented in precheck.rs): upstream runs the
+    // OPEN_RSI_ prefix test on the RAW key, so ` OPEN_RSI_X` slips past
+    // upstream. We trim before the prefix check too — a deliberate, safe
+    // tightening over upstream's whitespace quirk in the controller
+    // namespace (T3 review's suggested fix trims both).
+    assert!(matches!(
+        run_cpu_precheck(&env_req(" OPEN_RSI_X")),
+        PrecheckDecision::Reject(_)
+    ));
+    // A clean OPEN_RSI key is still rejected (prefix path).
+    assert!(matches!(
+        run_cpu_precheck(&env_req("OPEN_RSI_X")),
+        PrecheckDecision::Reject(_)
+    ));
+
+    // (b) message rendering matches CPython `{ek!r}` exactly (quote
+    // selection, tab escape, padded spaces kept inside the quotes).
+    assert_eq!(
+        reject(env_req("PATH")),
+        "Environment variable 'PATH' is protected and cannot be modified"
+    );
+    assert_eq!(
+        reject(env_req(" LD_PRELOAD")),
+        "Environment variable ' LD_PRELOAD' is protected and cannot be modified"
+    );
+    assert_eq!(
+        reject(env_req("OPEN_RSI_a'b")),
+        "Environment variable \"OPEN_RSI_a'b\" is protected and cannot be modified"
+    );
+    assert_eq!(
+        reject(env_req("OPEN_RSI_x\ty")),
+        "Environment variable 'OPEN_RSI_x\\ty' is protected and cannot be modified"
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
