@@ -896,6 +896,12 @@ dependencies = [
 [[package]]
 name = "rsi-team"
 version = "0.1.0"
+dependencies = [
+ "rsi-board",
+ "rsi-governance",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "rsi-tui"
