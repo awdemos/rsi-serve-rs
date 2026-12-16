@@ -13,39 +13,42 @@ Module list derived with `find /var/home/a/code/RedRSI-Serve/redrsi_serve -name 
 | Value | Meaning |
 |---|---|
 | `M0 done` | Implemented on branch `m0-foundation` (gates green, 43/43 tests) |
-| `M1`–`M4` | Planned milestone per the spec's *Milestones* section; crate is a stub today |
+| `M1 done` | Implemented on branch `m1-inner-loop` (Tasks 1–6; gates green, 207/207 workspace tests) |
+| `M1`–`M4` | Planned milestone per the spec's *Milestones* section; not done yet (remaining M1 rows are explicitly deferred or pinned for M2) |
 | `stays Python` | Vendored/referenced verbatim, never ported (builder-check resolution 2) |
 | `dissolved` | Python facade re-export with no Rust counterpart; replaced by the cargo workspace |
 
 Rows marked *(candidate)* are best-guess crate placements for modules the spec does not
-name explicitly; pin them in the corresponding milestone plan.
+name explicitly; pin them in the corresponding milestone plan. The M1-candidate modules
+outside the spec's M1 scope (marked *(deferred — pin in M2 planning)*) were deliberately
+left out of `m1-inner-loop` per the Task 7 brief.
 
 ## 1. `redrsi_serve/` top level (40 files)
 
 | Upstream module | Rust target | Status | Notes |
 |---|---|---|---|
 | `__init__.py` | — | dissolved | Package facade; cargo workspace + per-crate `lib.rs` replace it |
-| `agent_session_bench.py` | `rsi-team::agent_session` | M1 *(candidate)* | Synthetic multi-turn tool-calling evaluator + numerical gate |
-| `ast_digest.py` | `rsi-governance::ast_digest` | M1 | Tree-sitter-python replaces CPython `ast` for symbol fences (spec risk note) |
+| `agent_session_bench.py` | `rsi-team::agent_session` | M1 *(candidate — deferred; pin in M2)* | Synthetic multi-turn tool-calling evaluator + numerical gate |
+| `ast_digest.py` | `rsi-governance::ast_digest` | **M1 done** | Tree-sitter-python replaces CPython `ast` for symbol fences (spec risk note); parity cross-checked vs a CPython run (T2, 16/16 tests) |
 | `async_benchmark.py` | `rsi-runtime::evaluation` | M2 *(candidate)* | Bounded HTTP inference concurrency |
-| `board.py` | `rsi-board` (`types`, `store`) | **M0 done** | Typed `SharedBoard` (35 golden keys), atomic tmp+rename writes, `runs/latest` symlink |
-| `bootstrap.py` | `rsi-team` | M1 *(candidate)* | Bounded evidence-driven bring-up recovery arm |
+| `board.py` | `rsi-board` (`types`, `store`) | **M0 done** | Typed `SharedBoard` (35 golden keys), atomic tmp+rename writes, `runs/latest` symlink; M1 adds `live.rs` `LiveBoard` (mutex-serialized claims/journal/finalize, T6) |
+| `bootstrap.py` | `rsi-team` | M1 *(candidate — deferred; pin in M2)* | Bounded evidence-driven bring-up recovery arm |
 | `compare.py` | `rsi-evolution` | M3 *(candidate)* | Matched-budget Latin-square search-arm comparison |
 | `deliverable.py` | `rsi-runtime::deliverable` | M2 *(candidate)* | Self-contained deployable artifact export (`engine.patch` etc.) |
 | `demo.py` | `rsi-serve` (cli) `::demo` | **M0 done** | 0-GPU synthetic board; strict schema parity vs `fixtures/board_golden.json` |
 | `device_observer.py` | `rsi-runtime::observer` | M2 | External hardware sampling (JSONL) |
-| `diagnostics.py` | `rsi-team::diagnostics` | M1 *(candidate)* | Compact causal error evidence |
-| `direct_goal.py` | `rsi-team::direct_goal` | M1 | Zero-leakage control arm (ablation) |
+| `diagnostics.py` | `rsi-team::diagnostics` | M1 *(candidate — deferred; pin in M2)* | Compact causal error evidence |
+| `direct_goal.py` | `rsi-team::direct_goal` | M1 *(candidate — deferred; pin in M2)* | Zero-leakage control arm (ablation) |
 | `doctor.py` | `rsi-serve` (cli) `::doctor` + `rsi-runtime` probes | **M0 done** | Golden-schema parity vs `fixtures/doctor_golden.json` (14 keys). **Tracked divergence — see §6.1** |
 | `engine.py` | `rsi-runtime` `trait EngineAdapter` | M2 | Mixin facade dissolves into one adapter trait (improvement #4) |
 | `engine_taxonomy.py` | `rsi-runtime::taxonomy` | M2 | Tier-1/2/3 classification + hot-reload patcher (spec: "via engine_taxonomy port") |
-| `fast_screen.py` | `rsi-scheduler::screen` | M1 *(candidate)* | ROI topic selection + fast screening |
+| `fast_screen.py` | `rsi-scheduler::screen` | M1 *(candidate — deferred; pin in M2)* | ROI topic selection + fast screening |
 | `gui.py` | `rsi-tui` | M3 | ratatui kanban; fixture-diffable `--once` frames, not pixel-identical (resolution 5) |
-| `investigator.py` | `rsi-team` | M1 | Bounded investigative coding agent |
-| `launch_preflight.py` | `rsi-scheduler::precheck` | M1 *(candidate)* | CPU rejection filter (spec: "CPU precheck pool") |
+| `investigator.py` | `rsi-team` | M1 *(deferred; pin in M2)* | Bounded investigative coding agent; the step-2 ReAct investigate loop it implies is an M2 prerequisite (§6.3) |
+| `launch_preflight.py` | `rsi-scheduler::precheck` | M1 *(candidate — deferred; pin in M2)* | CPU rejection filter (spec: "CPU precheck pool") |
 | `measurement.py` | `rsi-runtime::evaluation::measurement` | M2 | Completeness gate before baseline/win claims |
 | `native_environment.py` | `rsi-runtime::native_env` | M2 | Ascend library recovery; M0 covers only `.redrsi.env` discovery (`envfile`) |
-| `nested_workflow.py` | `rsi-team::nested_workflow` | M1 | 6-step runner as tokio tasks (improvement #2) |
+| `nested_workflow.py` | `rsi-team::workflow` | **M1 done** | 6-step runner, one tokio task **per specialist** — the six steps are sequential `await` points inside each task (improvement #2; T6). Known M1-inert gaps → §6.3 |
 | `operator_probe.py` | `rsi-runtime::evaluation` | M2 *(candidate)* | Resident operator comparisons |
 | `outer_evolution.py` | `rsi-evolution` | M3 | Trajectory auditor + monotonic Pareto rollback; powers `evolve` |
 | `process_ownership.py` | `rsi-runtime::lifecycle` | M2 | Process identity checks for isolated engine runs |
@@ -53,36 +56,36 @@ name explicitly; pin them in the corresponding milestone plan.
 | `quality_retest.py` | `rsi-runtime::evaluation` | M2 *(candidate)* | Matched full-dataset text-task checks |
 | `reference_pack.py` | `rsi-runtime::evaluation::reference_pack` | M2 | Content-addressed numerical screening reference |
 | `retest.py` | `rsi-runtime::evaluation::retest` | M2 | Independent cold-start replay of accepted engines |
-| `run.py` | `rsi-serve` (cli) | M1–M2 | `start` + daemonize (fork+setsid) + TUI attach; `doctor`/`demo` already carved out in M0 |
+| `run.py` | `rsi-serve` (cli) | M1 partial / M2 | Offline `start --mock-engine --rounds N` lifecycle **done** (T6, `crates/cli/src/commands/start.rs`); daemonize (fork+setsid), TUI attach, live-engine start → M2; `doctor`/`demo` carved out in M0 |
 | `scheduler_and_agents.py` | — | dissolved | Backward-compat facade → direct `rsi-scheduler`/`rsi-llm`/`rsi-team` paths |
 | `sglang_hot_hook.py` | — | stays Python | Vendored verbatim under `py-hooks/` (lands M2 with `EngineAdapter`); runs inside SGLang workers |
 | `skills_kb.py` | `rsi-evolution::kb` | M3 | Hardware-scoped Markdown experience store |
 | `source_control.py` | `rsi-runtime::workspace` | M2 | Independent source snapshots (git worktree basis) |
-| `stagnation_doctor.py` | `rsi-team` | M1 *(candidate)* | LLM stagnation diagnosis on no-gain rounds |
+| `stagnation_doctor.py` | `rsi-team` | M1 *(candidate — deferred; pin in M2)* | LLM stagnation diagnosis on no-gain rounds; the adapter seam waits for the M2 profiler (`workflow.rs` module doc) |
 | `vllm_entrypoint.py` | — | stays Python | Vendored under `py-hooks/` (M2) |
 | `vllm_worker_extension.py` | — | stays Python | Vendored under `py-hooks/` (M2) |
 | `web_dashboard.py` | `rsi-web` | M3 | axum + vendored observatory HTML + JSON API over the board |
-| `workflow_evolution.py` | `rsi-team::autoscaler` | M1 | Inner-loop fleet co-evolution (+Add/−Prune); outer-loop counterpart is `outer_evolution.py` → `rsi-evolution` M3 |
+| `workflow_evolution.py` | `rsi-team::autoscale` | **M1 done** | Inner-loop fleet co-evolution (+Add/−Prune) (T5; `get_agent_workflow_config` verbatim, dead-symbol last-20 insertion-order window fixed in T6); outer-loop counterpart is `outer_evolution.py` → `rsi-evolution` M3 |
 | `workload_observation.py` | `rsi-runtime::profiling` | M2 *(candidate)* | Passive sampled worker evidence from engine logs |
 
 ## 2. `redrsi_serve/governance/` (4 files)
 
 | Upstream module | Rust target | Status | Notes |
 |---|---|---|---|
-| `governance/__init__.py` | `rsi-governance` (`lib.rs`) | M1 | Facade re-exports → crate root |
-| `governance/contracts.py` | `rsi-governance::contracts` | M1 | `FileEdit`, `PatchRequest`, `AttemptRecord`, `ActiveClaim` as typed serde structs |
-| `governance/roofline.py` | `rsi-governance::roofline` | M1 | Heterogeneous accelerator speed-of-light model |
-| `governance/sandbox.py` | `rsi-governance::sandbox` | M1 | Zero-trust write ACLs + AST symbol fences |
+| `governance/__init__.py` | `rsi-governance` (`lib.rs`) | **M1 done** | Facade re-exports → crate root (T1) |
+| `governance/contracts.py` | `rsi-governance::contracts` | **M1 done** | `FileEdit`, `PatchRequest`, `AttemptRecord`, `ActiveClaim` as typed serde structs; sha256 fingerprint byte-parity vs CPython (T1) |
+| `governance/roofline.py` | `rsi-governance::roofline` | **M1 done** | Heterogeneous accelerator speed-of-light model; 17-spec table, `round(x, 2)` half-to-even parity (T1) |
+| `governance/sandbox.py` | `rsi-governance::sandbox` | **M1 done** | Zero-trust write ACLs + AST symbol fences; 109 role globs transcribed verbatim (T1) |
 
 ## 3. `redrsi_serve/orchestration/` (5 files)
 
 | Upstream module | Rust target | Status | Notes |
 |---|---|---|---|
 | `orchestration/__init__.py` | — | dissolved | Facade → three crates below |
-| `orchestration/llm_client.py` | `rsi-llm` | M1 | OpenAI-compatible client (reqwest), JSON proposal extractor w/ repair, `.redrsi.env` values consumed here |
-| `orchestration/scheduler.py` | `rsi-scheduler` | M1 | Duration-aware SJF + linear aging + CPU precheck pool + tier priors |
-| `orchestration/team.py` | `rsi-team` | M1 | Specialist prompts, fleet lifecycle |
-| `orchestration/workflow_helpers.py` | `rsi-team::workflow_helpers` | M1 | Shared policy/diagnostics, thread-safe → `Send` notes |
+| `orchestration/llm_client.py` | `rsi-llm` | **M1 done** | OpenAI-compatible client (reqwest), JSON proposal extractor w/ repair — 30/30 extractor differential parity vs upstream, machine-verified (T4) |
+| `orchestration/scheduler.py` | `rsi-scheduler` | **M1 done** | Duration-aware SJF + linear aging + CPU precheck pool + tier priors (T3); EMA learns dispatch wall time + protected-env strip/quoting parity fixed in carry-forward `4e16575` |
+| `orchestration/team.py` | `rsi-team` | **M1 done** | Specialist prompts, fleet lifecycle — 42 golden prompts byte-equal vs upstream (T5) |
+| `orchestration/workflow_helpers.py` | `rsi-team::workflow_helpers` | deferred (D6) | Shared policy/diagnostics, thread-safe → `Send` notes — **not ported in M1 by design** (T6 deviation D6: no M1 consumer); revisit in M2 alongside `engine_taxonomy` |
 
 ## 4. `redrsi_serve/runtime/` (7 files)
 
@@ -123,8 +126,9 @@ level via `od -An -tx1` and each verified with `grep -c` = 1). Rust
 `sk-replace-with-your-api-key` are dropped (the `""` case is subsumed by the separate
 empty-key check). Consequence: an `OPENAI_API_KEY` literally equal to `sk-your-api-key` or
 `sk-replace-with-your-api-key` counts as *configured* in Rust doctor but not upstream.
-Edge-case only; revisit when `rsi-llm` lands (M1) — also fix the stale `doctor.rs:30-31`
-comment ("mojibake redaction markers", artifact of the view below) then.
+Edge-case only; `rsi-llm` landed in M1 with the set unchanged (still 3 keys) — revisit
+the set **and** the stale `doctor.rs:30-31` comment ("mojibake redaction markers",
+artifact of the view below) in M2.
 
 > **Root-cause note (fix round 1):** this host's tool-output text layer redacts
 > sk-style strings. Round 0's *grep text view* of these lines displayed the two markers
@@ -143,9 +147,68 @@ comment ("mojibake redaction markers", artifact of the view below) then.
 1. `doctor.repo_root` anchors on the invocation cwd (binary carries no embedded source root).
 2. `accelerator_lock.held` = lock-file existence (no controller holds an `flock` yet); fails safe.
 3. Env discovery reads `OPENAI_*` names only (upstream surface is the same for the solver).
-4. `doctor --check-api` never fabricates a probe: `reachable` stays `null`, detail
-   "http probe lands in M1" (no reqwest yet — pinned by plan).
+4. `doctor --check-api` never fabricates a probe: `reachable` stays `null`. reqwest
+   landed in M1 (`rsi-llm`), but the doctor HTTP probe itself is still deferred to M2 —
+   the detail string "http probe lands in M1" is now stale (see §6.4).
 5. Ablation recommendation is the upstream Python harness until the M4 `ablation` subcommand.
+
+### 6.3 M2 prerequisites carried from the M1 review — **NOT done** (Task 6 review, approved)
+
+All items below are M1-inert on the mock/fixture path (they only bite once a real LLM
+and live profiler are wired) and were explicitly **not** fixed in `m1-inner-loop`.
+Line refs verified at `acbba2b`. Source of truth:
+`.superpowers/sdd/2026-12-14-m1-inner-loop/task-6-review.md` §7.
+
+1. **`edits` container alias** — `crates/team/src/workflow.rs:1098`: upstream accepts
+   `search_replace_blocks or edits` (`nested_workflow.py:204`); the port reads only
+   `search_replace_blocks`, so a proposal carrying top-level `edits` abstains here but
+   parses upstream. Fix before M2 LLM wiring.
+2. **Transient-reject token set diverges, undeclared** — `crates/team/src/workflow.rs:426-438`
+   (duplicated `crates/board/src/live.rs:311-323`): upstream (`nested_workflow.py:970-973`)
+   treats "Connection refused"/"timed out" as transient unconditionally; the port scopes
+   them to `precheck_reject` and adds "System stopped:"/"Scheduler error:". Changes
+   notes/skip semantics for real rejects; not among declared deviations D1–D8.
+3. **Step-2 ReAct investigate loop absent; invocation budgets inert** —
+   `crates/team/src/workflow.rs:607-632`: upstream `NativeReActInvestigator`
+   (`nested_workflow.py:563-642`) is not ported; `inv_soft/hard_steps` and `inv_*_sec`
+   are fetched from the workflow config but consumed by no loop or prompt.
+4. **Tier / topology preflight gates** — `crates/team/src/workflow.rs:883` lacks the
+   tier-contract, fast-eval role-boundary, and topology-memory-coupling gates
+   (`nested_workflow.py:322-372`); needs the `engine_taxonomy` port (§1, M2 row).
+5. **Hotspot name/share fallback chains** — `crates/board/src/types.rs:201` +
+   `crates/team/src/autoscale.rs:575`: the `name|kernel` and
+   `share|cuda_time_pct|device_time_pct|5.0` fallbacks exist but cannot fire in M1
+   (nothing builds a `DemandContext`; board hotspots stay fixture-default). Restore
+   upstream parity (`workflow_evolution.py:340-341`) when live profiler hotspots are
+   wired into the autoscaler.
+6. **Fused-synth prompt re-verification** — the step-3 fused prompt was structurally
+   reconstructed in M1 (no golden LLM transcript exists offline); M2 must re-verify it
+   against a real transcript (Task 6 review §2).
+
+Already fixed during M1 (no action): `dead_symbols` last-20 window now preserves
+insertion order (`EvolverState.dead_order` + regression test, ≡ upstream
+`list(items())[-20:]`); residual on-disk `BTreeMap` key order is cosmetic.
+
+Also pin in M2 planning: the M1-candidate modules outside the spec's M1 scope
+(`agent_session_bench`, `bootstrap`, `diagnostics`, `direct_goal`, `fast_screen`,
+`investigator`, `launch_preflight`, `stagnation_doctor` — §1) and deferred
+`workflow_helpers` (D6, §3).
+
+### 6.4 M1 report-accuracy corrections (code correct; wording only — Task 7)
+
+Task 6 review flagged two report inaccuracies; the code matches upstream in both
+cases. Recorded here so future readers do not "fix" correct code:
+
+1. Claim TTL is **240s** (`crates/board/src/live.rs:253`, ≡ `board.py:348`), not
+   1800s as the Task 6 report text said. Code doc comments were already correct.
+2. "6 steps as tokio tasks" overstates: the six steps are **sequential `await` points
+   inside one runner task per specialist** (only digest/seed use `spawn_blocking`);
+   parallelism comes from per-agent tasks + scheduler workers. The §1
+   `nested_workflow.py` row is corrected; `workflow.rs`'s module doc already says
+   "tokio task per specialist".
+3. Stale output string: `doctor --check-api` still prints "http probe lands in M1"
+   after M1 (probe deferred to M2 — §6.2 item 4). Left untouched: runtime string,
+   out of scope for a docs task.
 
 ## 7. Upstream tests (appendix — all 24)
 
