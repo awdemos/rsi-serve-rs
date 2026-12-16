@@ -434,6 +434,30 @@ fn config_debug_redacts_api_key() {
     );
 }
 
+#[test]
+fn config_debug_redacts_api_base_userinfo_and_path() {
+    let cfg = resolve_config(
+        None,
+        Some("probe-value-7f3a9c"),
+        None,
+        &env_map(&[(
+            "OPENAI_BASE_URL",
+            "http://user:***@base.invalid:8080/v1?secret=1",
+        )]),
+        &BTreeMap::new(),
+    )
+    .expect("resolve");
+    let dbg = format!("{cfg:?}");
+    assert!(
+        !dbg.contains("probe-secret") && !dbg.contains("/v1") && !dbg.contains("secret=1"),
+        "api_base userinfo/path/query leaked into Debug: {dbg}"
+    );
+    assert!(
+        dbg.contains("http://base.invalid:8080"),
+        "scheme+host+port should survive redaction: {dbg}"
+    );
+}
+
 #[tokio::test]
 async fn http_errors_never_carry_env_values() {
     let sentinel_key = "probe-value-7f3a9c".to_string();
