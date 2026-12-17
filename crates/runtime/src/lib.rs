@@ -10,6 +10,8 @@ pub mod launch_cfg;
 pub mod lifecycle;
 mod measurement;
 mod ownership;
+pub mod quality_retest;
+pub mod retest;
 pub mod seam;
 pub mod spawner;
 pub mod taxonomy;
@@ -54,6 +56,18 @@ pub use measurement::{
 pub use ownership::{
     KillSignal, TerminationReport, enable_child_subreaper, os_kill, owned_processes,
     reap_zombie_children, terminate_owned,
+};
+pub use quality_retest::{
+    INSTRUCTION, PairedCycle, QualityConfig, QualityEngine, QualityEngineFactory, QualityError,
+    QualityInference, QualityOutput, QualityRow, QualityRunScore, QualityScorecard, QualitySource,
+    QuestionEncoder, ScoredResponse, ScoredRow, encode_question, evaluate, numeric_answer,
+    paired_scores, parse_dataset, quality_prompt, run_quality_retest, score_response,
+};
+pub use retest::{
+    AcceptedCandidate, Arm, CyclePerformance, LedgerCheck, RETEST_DEFAULT_LEDGER_TOL_PCT,
+    RETEST_MANIFEST_SCOPE, RETEST_ORDER, RETEST_SUMMARY_SCOPE, ReplayEngine, ReplayFactory,
+    RetestConfig, RetestError, RetestFailure, RetestOutput, RetestRow, RetestSource, RetestSummary,
+    run_replay, summarize,
 };
 pub use seam::{
     HttpSeam, InferBatch, InferResult, InferenceSeam, SeamError, build_sglang_payload,
