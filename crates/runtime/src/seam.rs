@@ -518,6 +518,13 @@ fn io_err(e: std::io::Error) -> SeamError {
     }
 }
 
+/// Total response ceiling (headers + body, pre- and post-chunk-decode).
+/// Engine responses here are small JSON documents; anything past this is a
+/// hostile or compromised peer — reject instead of growing memory without
+/// bound (adversarial review MEDIUM-3: `read_to_end` + chunk accumulation
+/// had no cap while the read timeout was per-read and dribble-evadable).
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
 fn http_post(
     port: u16,
     path: &str,
@@ -544,8 +551,14 @@ fn http_post(
     stream.write_all(&req).map_err(io_err)?;
     stream.flush().map_err(io_err)?;
 
+    // Bounded read: one byte over the cap is enough to detect overflow
+    // without ever buffering more than the cap.
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(io_err)?;
+    let mut capped = (&mut stream).take(MAX_RESPONSE_BYTES as u64 + 1);
+    capped.read_to_end(&mut raw).map_err(io_err)?;
+    if raw.len() > MAX_RESPONSE_BYTES {
+        return Err(SeamError::new("response too large"));
+    }
 
     let split = raw
         .windows(4)
@@ -590,10 +603,24 @@ fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, SeamError> {
         if size == 0 {
             return Ok(out);
         }
-        if body.len() < size + 2 {
+        // Hostile chunk headers (adversarial review MEDIUM-2): `size` is
+        // attacker-controlled, so `size + 2` must not overflow (a debug
+        // panic / release wrap that then slices out of range) and the
+        // accumulated body must stay under the total cap (MEDIUM-3 OOM).
+        if size > MAX_RESPONSE_BYTES {
+            return Err(SeamError::new("chunked response too large"));
+        }
+        let chunk_end = match size.checked_add(2) {
+            Some(v) => v,
+            None => return Err(SeamError::new("malformed chunked response")),
+        };
+        if body.len() < chunk_end {
             return Err(SeamError::new("malformed chunked response"));
         }
+        if out.len().saturating_add(size) > MAX_RESPONSE_BYTES {
+            return Err(SeamError::new("chunked response too large"));
+        }
         out.extend_from_slice(&body[..size]);
-        body = &body[size + 2..]; // skip trailing CRLF
+        body = &body[chunk_end..]; // skip trailing CRLF
     }
 }
