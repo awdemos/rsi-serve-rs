@@ -14,7 +14,7 @@
 
 ## Global Constraints
 
-- Upstream `/var/home/a/code/RedRSI-Serve` is READ-ONLY. Parity wins over elegance; every deviation documented in the task report.
+- Upstream `<UPSTREAM>` is READ-ONLY. Parity wins over elegance; every deviation documented in the task report.
 - `./scripts/check.sh` (fmt + clippy `-D warnings` + workspace tests) must pass before every commit.
 - **Every internal git invocation passes `-c core.hooksPath=` (empty)** — this host has a global core.hooksPath; upstream's omission is a known hazard (RD-2 §2). `--no-verify` alone is insufficient.
 - No secrets/keys/env values in errors, logs, or Debug output (T4 redaction contract).

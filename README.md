@@ -1,6 +1,6 @@
 # rsi-serve-rs
 
-A Rust port of [RedRSI-Serve](/var/home/a/code/RedRSI-Serve) — the trustworthy,
+A Rust port of RedRSI-Serve — the trustworthy,
 self-evolving multi-agent system for production LLM-serving optimization — rebuilt as a
 single static binary control plane: faster to start, typed contracts instead of
 dict-plumbing, crash-safe atomic board writes, and no `python3` requirement on the
