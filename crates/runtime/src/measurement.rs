@@ -11,6 +11,10 @@
 //!   accepted dict (plan §Task 4 interface); callers keep their sample.
 //! - Upstream's `label` argument (default `'measurement'`) is fixed to
 //!   `"measurement"` in messages; no caller upstream ever passed another.
+//!   (T4-review carry-forward, M2 Task 11: workspace.py:541-544 DOES pass
+//!   per-sample labels — the additive [`require_complete_measurement_labeled`]
+//!   sibling + [`LabeledIncompleteMeasurement`] carry them; the fixed-label
+//!   API and its output are unchanged.)
 //! - "Missing key" is expressed as `None` on the typed fields.
 
 use std::fmt;
@@ -57,22 +61,49 @@ pub enum IncompleteMeasurement {
 
 impl fmt::Display for IncompleteMeasurement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Upstream default label is 'measurement' (measurement.py:5).
+        f.write_str(&self.message_with_label("measurement"))
+    }
+}
+
+impl std::error::Error for IncompleteMeasurement {}
+
+impl IncompleteMeasurement {
+    /// Upstream `f'{label}: ...'` message (measurement.py:7-13) for an
+    /// arbitrary label — workspace.py:541-544 passes per-sample labels
+    /// ('untimed_warmup', 'full_1', ...) through its `sample()` closure.
+    fn message_with_label(&self, label: &str) -> String {
         match self {
             Self::MissingEvidence => {
-                write!(f, "measurement: missing required performance evidence")
+                format!("{label}: missing required performance evidence")
             }
-            Self::RequestFailures => write!(
-                f,
-                "measurement: request failures cannot define a performance reference"
-            ),
+            Self::RequestFailures => {
+                format!("{label}: request failures cannot define a performance reference")
+            }
             Self::InvalidValue { key, value } => {
-                write!(f, "measurement: invalid {key}={}", py_float(*value))
+                format!("{label}: invalid {key}={}", py_float(*value))
             }
         }
     }
 }
 
-impl std::error::Error for IncompleteMeasurement {}
+/// A completeness reject carrying its sample's label — upstream
+/// `require_complete_measurement(result, label)` (measurement.py:5) as called
+/// from workspace.py:544 with per-sample labels. Display reproduces
+/// `f'{label}: ...'` byte-for-byte; the kind is the fixed-label check result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LabeledIncompleteMeasurement {
+    pub label: String,
+    pub kind: IncompleteMeasurement,
+}
+
+impl fmt::Display for LabeledIncompleteMeasurement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.kind.message_with_label(&self.label))
+    }
+}
+
+impl std::error::Error for LabeledIncompleteMeasurement {}
 
 /// Python `repr` of a float, for message parity with measurement.py:13's
 /// f-string (`nan`, `inf`, `-inf`, and integral floats printed `0.0` style).
@@ -120,4 +151,19 @@ pub fn require_complete_measurement(m: &SpeedSample) -> Result<(), IncompleteMea
         }
     }
     Ok(())
+}
+
+/// Same gate, but the reject carries `label` into its message — upstream
+/// measurement.py:5's `label` argument as workspace.py:544 passes it per
+/// calibration sample (T4-review carry-forward, M2 Task 11). Check order and
+/// messages are identical to [`require_complete_measurement`]; only the
+/// message prefix differs.
+pub fn require_complete_measurement_labeled(
+    m: &SpeedSample,
+    label: &str,
+) -> Result<(), LabeledIncompleteMeasurement> {
+    require_complete_measurement(m).map_err(|kind| LabeledIncompleteMeasurement {
+        label: label.to_string(),
+        kind,
+    })
 }
