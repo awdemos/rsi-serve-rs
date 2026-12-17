@@ -21,7 +21,7 @@ use rsi_team::{
     AgentTeamManager, DemandContext, ManagerConfig, ThreadSafeTaskNotes, TopologyContext,
     WorkflowAndFleetEvolver, mock::MockScenario,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -63,6 +63,14 @@ struct Harness {
 
 impl Harness {
     fn new(tag: &str, turbo: bool) -> Self {
+        Self::new_with_tp(tag, turbo, 0)
+    }
+
+    /// Same as [`Harness::new`] but seeds the board with an explicit
+    /// `tp_size` (`0` keeps the scenario default). M2 Task 12: the
+    /// topology-memory-coupling gate needs a multi-rank baseline to
+    /// exercise TP-reduction detection.
+    fn new_with_tp(tag: &str, turbo: bool, tp_size: u64) -> Self {
         let run_dir = temp_run_dir(tag);
         let scenario = MockScenario::new(8);
         let engine_dir = run_dir.join("engine");
@@ -88,10 +96,11 @@ impl Harness {
             .map(|w| (w.agent_id, w.role.to_string()))
             .collect();
 
-        let board = Arc::new(LiveBoard::new(
-            run_dir.join("shared_board.json"),
-            rsi_team::mock::seed_board(&scenario),
-        ));
+        let mut seed = rsi_team::mock::seed_board(&scenario);
+        if tp_size > 0 {
+            seed.tp_size = tp_size;
+        }
+        let board = Arc::new(LiveBoard::new(run_dir.join("shared_board.json"), seed));
         let evolver = Arc::new(WorkflowAndFleetEvolver::with_bounds(
             run_dir.clone(),
             3,
@@ -1107,6 +1116,259 @@ async fn launch_only_proposal_targets_launch_scope() {
         Some(&json!(512))
     );
     let _ = req;
+}
+
+// ---------------------------------------------------------------------------
+// M2 Task 12: tier/topology preflight gates (nested_workflow.py:322-372)
+// ---------------------------------------------------------------------------
+
+/// Small `serde_json::Map` constructor for the topology-gate unit tests.
+fn jmap(pairs: &[(&str, Value)]) -> Map<String, Value> {
+    let mut m = Map::new();
+    for (k, v) in pairs {
+        m.insert((*k).to_owned(), v.clone());
+    }
+    m
+}
+
+#[tokio::test]
+async fn declared_hot_but_cold_edit_rejected_by_tier_contract_gate() {
+    let mut h = Harness::new("tier-contract", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    // Declares `hot_fast` but carries an env override — env vars are read at
+    // worker process startup, so static classification proves `cold_restart`
+    // and the contract gate must block at 0s GPU cost.
+    let bad = json!({
+        "summary": "sneaky cold change under a hot claim",
+        "eval_mode": "hot_fast",
+        "env_overrides": {"MOCK_COLD_FLAG": "1"}
+    });
+    let llm = llm_with(vec![bad.clone(), bad.clone(), bad]);
+    let runner = h.runner(llm, &plan, vec![]);
+
+    let outcome = runner.run_round().await.expect("blocked is not an error");
+    assert_eq!(outcome.kind, RoundKind::PreflightBlocked);
+    assert!(outcome.verdict.is_none(), "no GPU time consumed");
+    let req = outcome.request.expect("request recorded");
+    assert_eq!(req.declared_eval_tier, "hot_fast");
+    let fb = runner.last_feedback();
+    assert!(
+        fb.starts_with("CPU Preflight rejected after 2 repair attempts: Engine Tier Mismatch Blocked on CPU (0s GPU cost): You declared `eval_mode='hot_fast'`"),
+        "{fb}"
+    );
+    assert!(
+        fb.contains("REQUIRES `cold_restart`"),
+        "reason must cite the proven cold tier: {fb}"
+    );
+    assert_eq!(h.evolver.agent_stat(&plan.agent_id).preflight_blocks, 3);
+    let board = h.board_json();
+    assert_eq!(board["agents"][0]["state"], "4/6_preflight_blocked");
+    assert_eq!(h.journal_lines()[0]["outcome"], "preflight_blocked");
+}
+
+#[tokio::test]
+async fn fast_eval_role_boundary_rejects_cold_proposal() {
+    let mut h = Harness::new("role-boundary", true);
+    h.plan_sequential(1);
+    // kernel_attn is a fast-eval (hot-only) role: an env-carrying proposal
+    // classifies cold, so the tier contract itself passes (nothing declared)
+    // but the role-boundary gate must still reject.
+    let bad = || {
+        json!({
+            "summary": "cold flag via env from a fast-eval role",
+            "search_replace_blocks": [{
+                "file": "srt/layers/attention/flash_decode.py",
+                "symbol": "forward",
+                "search": "    # rsi-mock-anchor-kernel_attn\n",
+                "replace": "    # rsi-mock-rev-cold\n"
+            }],
+            "env_overrides": {"MOCK_KV": "1"}
+        })
+    };
+    let llm = llm_with(vec![bad(), bad(), bad()]);
+    let runner = rsi_team::workflow::ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: "agent_kernel_attn".to_string(),
+        role: "kernel_attn".to_string(),
+        mission: "mock mission for kernel_attn".to_string(),
+        llm,
+        scheduler: h.scheduler.clone(),
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("blocked is not an error");
+    assert_eq!(outcome.kind, RoundKind::PreflightBlocked);
+    let req = outcome.request.expect("request recorded");
+    // Upstream :342-343 — an undeclared tier is backfilled from the
+    // classification BEFORE the boundary gate; `resolved_eval_tier` is only
+    // locked after the gate passes (:355), so it stays empty on rejection.
+    assert_eq!(req.declared_eval_tier, "cold_restart");
+    assert_eq!(req.resolved_eval_tier, "");
+    let expected = "Fast-Eval Role Boundary: Role `kernel_attn` MUST submit `hot_fast` or `hot_graph` weight-resident patches (<35s); this proposal requires `cold_restart` (env `MOCK_KV` is read at worker process startup / C++ static init).";
+    assert_eq!(
+        runner.last_feedback(),
+        format!("CPU Preflight rejected after 2 repair attempts: {expected}")
+    );
+}
+
+#[tokio::test]
+async fn topology_memory_coupling_rejected_at_preflight() {
+    // 4-rank baseline; the proposal cuts TP to 2 without raising the static
+    // memory fraction — upstream's classic KV-starvation regression
+    // (fast_screen.py:159-175, nested_workflow.py:363-372).
+    let mut h = Harness::new_with_tp("topology", true, 4);
+    h.plan_sequential(1);
+    let bad = json!({
+        "summary": "cut TP to save ranks without memory-fraction repair",
+        "launch_overrides": {"tp_size": 2, "mem_fraction_static": 0.5}
+    });
+    let llm = llm_with(vec![bad.clone(), bad.clone(), bad]);
+    // Explicit non-fast-eval role: the tier gate must pass (nothing declared)
+    // so the topology gate is the one that fires.
+    let runner = rsi_team::workflow::ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: "agent_schedule".to_string(),
+        role: "schedule".to_string(),
+        mission: "mock mission for schedule".to_string(),
+        llm,
+        scheduler: h.scheduler.clone(),
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("blocked is not an error");
+    assert_eq!(outcome.kind, RoundKind::PreflightBlocked);
+    let req = outcome.request.expect("request recorded");
+    assert_eq!(req.declared_eval_tier, "cold_restart");
+    let expected = "Topology preflight blocked (warm GPU preserved): TP reduced (4 -> 2) while static memory fraction=0.50 < 0.75; per-rank model weights double so KV cache pool will starve unless memory fraction is raised.";
+    assert_eq!(
+        runner.last_feedback(),
+        format!("CPU Preflight rejected after 2 repair attempts: {expected}")
+    );
+    assert_eq!(h.journal_lines()[0]["outcome"], "preflight_blocked");
+}
+
+#[test]
+fn topology_memory_coupling_pure_function_parity() {
+    use rsi_team::workflow::validate_topology_memory_coupling;
+
+    let prev8 = jmap(&[("tp_size", json!(8))]);
+
+    // TP cut without memory repair -> reject, verbatim upstream message.
+    let cand = jmap(&[("tp_size", json!(4)), ("mem_fraction_static", json!(0.5))]);
+    let (ok, msg) = validate_topology_memory_coupling(&cand, &prev8);
+    assert!(!ok);
+    assert_eq!(
+        msg,
+        "TP reduced (8 -> 4) while static memory fraction=0.50 < 0.75; per-rank model weights double so KV cache pool will starve unless memory fraction is raised."
+    );
+
+    // Memory fraction repaired (>= 0.75) -> pass.
+    let repaired = jmap(&[("tp_size", json!(4)), ("mem_fraction_static", json!(0.8))]);
+    let (ok, msg) = validate_topology_memory_coupling(&repaired, &prev8);
+    assert!(ok, "{msg}");
+    assert_eq!(msg, "ok");
+
+    // Exactly 0.75 -> pass (strict `<` upstream).
+    let edge = jmap(&[("tp_size", json!(4)), ("mem_fraction_static", json!(0.75))]);
+    assert!(validate_topology_memory_coupling(&edge, &prev8).0);
+
+    // Missing mem fraction (0.0) -> pass (upstream `0.0 < mem_frac`).
+    let no_mem = jmap(&[("tp_size", json!(4))]);
+    assert!(validate_topology_memory_coupling(&no_mem, &prev8).0);
+
+    // No reduction / growth / single rank -> pass.
+    let same = jmap(&[("tp_size", json!(8))]);
+    assert!(validate_topology_memory_coupling(&same, &prev8).0);
+    let grown = jmap(&[("tp_size", json!(16)), ("mem_fraction_static", json!(0.1))]);
+    assert!(validate_topology_memory_coupling(&grown, &prev8).0);
+    let one = jmap(&[]);
+    assert!(validate_topology_memory_coupling(&one, &jmap(&[])).0);
+
+    // vLLM aliases on both sides (`tensor_parallel_size`,
+    // `gpu_memory_utilization`).
+    let prev_v = jmap(&[("tensor_parallel_size", json!(8))]);
+    let cand_v = jmap(&[
+        ("tensor_parallel_size", json!(2)),
+        ("gpu_memory_utilization", json!(0.4)),
+    ]);
+    let (ok, msg) = validate_topology_memory_coupling(&cand_v, &prev_v);
+    assert!(!ok);
+    assert!(msg.contains("TP reduced (8 -> 2)"), "{msg}");
+    assert!(msg.contains("memory fraction=0.40 < 0.75"), "{msg}");
+
+    // Numeric-string values coerce like upstream `int()` / `float()`.
+    let cand_s = jmap(&[
+        ("tp_size", json!("4")),
+        ("mem_fraction_static", json!("0.5")),
+    ]);
+    let (ok, msg) = validate_topology_memory_coupling(&cand_s, &prev8);
+    assert!(!ok);
+    assert!(msg.contains("TP reduced (8 -> 4)"), "{msg}");
+}
+
+#[tokio::test]
+async fn pessimistic_cold_declaration_on_hot_change_is_not_blocked() {
+    // Upstream engine_taxonomy.py:741-743 — a `cold_restart` declaration for
+    // a change the engine can run hot must NOT be rejected (the contract
+    // gate only firewalls hot-declared-cold).
+    let mut h = Harness::new("auto-upgrade", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let mut proposal = plan.proposal.clone();
+    proposal["eval_mode"] = json!("cold_restart");
+    let (req, _fleet) = rsi_team::workflow::parse_proposal_to_patch_request(
+        &plan.agent_id,
+        &plan.role,
+        1,
+        &proposal,
+        &Default::default(),
+        &Default::default(),
+    );
+    // Dedicated scheduler adopting the mutated request's fingerprint.
+    let adapter = MockEngineAdapter::new(h.scenario.tree.clone())
+        .with_fixture_for(&req, h.scenario.verdict_for(0, 1000.0));
+    let sched = Arc::new(CentralScheduler::new(
+        Arc::new(adapter),
+        SchedulerConfig::default(),
+    ));
+    sched.start();
+    let llm = llm_with(vec![proposal]);
+    let runner = rsi_team::workflow::ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: plan.agent_id.clone(),
+        role: plan.role.clone(),
+        mission: format!("mock mission for {}", plan.role),
+        llm,
+        scheduler: sched,
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("round succeeds");
+    assert_eq!(
+        outcome.kind,
+        RoundKind::Adopted,
+        "pessimistic declaration on a hot change must pass preflight"
+    );
+    let seen = outcome.request.expect("request recorded");
+    assert_eq!(seen.declared_eval_tier, "cold_restart");
+    assert!(
+        matches!(seen.resolved_eval_tier.as_str(), "hot_fast" | "hot_graph"),
+        "resolved tier auto-upgrades to the hot tier: {}",
+        seen.resolved_eval_tier
+    );
 }
 
 fn walk(dir: &Path) -> std::io::Result<Vec<PathBuf>> {

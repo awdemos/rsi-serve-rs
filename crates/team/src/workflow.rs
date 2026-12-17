@@ -9,8 +9,9 @@
 //!    call (skipped when the config fuses analyze+implement).
 //! 3. `3/6_implement` (or `3/6_fused_synth`) — the proposal call.
 //! 4. `4/6_self_repair_N` / `4/6_preflight_blocked` — CPU validation
-//!    (dead-symbol guardrail → role ACL → duplicate fingerprint) with a
-//!    bounded repair loop (`MAX_REPAIRS = 2`, upstream parity).
+//!    (dead-symbol guardrail → role ACL → engine-tier contract → fast-eval
+//!    role boundary → duplicate fingerprint → topology-memory coupling) with
+//!    a bounded repair loop (`MAX_REPAIRS = 2`, upstream parity).
 //! 5. `5/6_queued_gpu` / `5/6_claim_conflict` — scope claim, then scheduler
 //!    submit and await the verdict record.
 //! 6. `6/6_adopted` / `6/6_rejected` — notes, evolver, board fold, journal.
@@ -48,6 +49,10 @@ use crate::{EvolverOutcome, py_f64, truncate_chars};
 
 /// Upstream `MAX_REPAIRS` (step 4 bounded self-repair loop).
 const MAX_REPAIRS: u32 = 2;
+
+/// Fast-eval role set (upstream `nested_workflow.py:348`): in parallel agent
+/// mode these roles may only submit weight-resident hot patches.
+const FAST_EVAL_ROLES: [&str; 4] = ["kernel_attn", "kernel_moe", "kernel_norm", "model_layer"];
 
 /// Upstream analyze-call temperature (`nested_workflow.py` step 2).
 const ANALYZE_TEMPERATURE: f64 = 0.25;
@@ -273,7 +278,7 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
         // -- Step 4/6: CPU validation + bounded self-repair -------------------
         let mut repair_idx: u32 = 0;
         loop {
-            match self.validate_candidate(&req) {
+            match self.validate_candidate(&mut req) {
                 Ok(()) => break,
                 Err(err) => {
                     if let Some(ev) = &self.evolver {
@@ -880,9 +885,11 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
         s
     }
 
-    /// Upstream step-4 CPU validation: dead-symbol guardrail, role ACL fence,
-    /// duplicate fingerprint. `Err(String)` is the preflight reject reason.
-    fn validate_candidate(&self, req: &PatchRequest) -> Result<(), String> {
+    /// Upstream step-4 CPU validation (`_validate_candidate_on_cpu`):
+    /// dead-symbol guardrail, role ACL fence, engine-tier contract, fast-eval
+    /// role boundary, duplicate fingerprint, topology-memory coupling.
+    /// `Err(String)` is the preflight reject reason.
+    fn validate_candidate(&self, req: &mut PatchRequest) -> Result<(), String> {
         if let Some(ev) = &self.evolver
             && let Some(err) = ev.check_dead_symbol_preflight(&req.all_edits())
         {
@@ -893,13 +900,98 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
                 return Err(format!("CPU Preflight blocked (warm GPU preserved): {v}"));
             }
         }
+
+        // --- Engine-tier contract (upstream :322-343) -----------------------
+        // `hot_active` mirrors upstream `getattr(eng, "_hook_supported",
+        // True) or getattr(eng, "_vllm_control_enabled", False)`: the port's
+        // `EngineAdapter` does not expose hook-support introspection yet
+        // (it arrives with the transaction trait), so the Python default —
+        // channel active — applies. Wire the adapter flag here when it lands.
+        // `runtime_context`/`candidate_sources` stay `None` until the board
+        // carries runtime caps and the ACL hygiene step returns sanitized
+        // sources; classification then rests on the deterministic
+        // path/launch/env tables (still sufficient for every cold signal).
+        let cls = rsi_runtime::taxonomy::classify_engine_modification(
+            req,
+            &self.engine_dir,
+            self.scheduler.engine_kind(),
+            None,
+            None,
+            true,
+        );
+        let (ok_tier, tier_err) =
+            rsi_runtime::taxonomy::verify_submission_eval_tier_contract(req, &cls, false);
+        if !ok_tier {
+            return Err(tier_err);
+        }
+        if req.declared_eval_tier.is_empty() {
+            req.declared_eval_tier = cls.tier.as_str().to_owned();
+        }
+
+        // --- Fast-eval role boundary (upstream :344-354) ---------------------
+        // The ported runner IS the parallel nested workflow (upstream
+        // `agent_mode` defaults to `"parallel"`), so the mode term always
+        // holds here.
+        if cls.tier == rsi_runtime::taxonomy::Tier::ColdRestart
+            && FAST_EVAL_ROLES.contains(&self.role.as_str())
+        {
+            let blockers = cls
+                .cold_blockers
+                .iter()
+                .take(2)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!(
+                "Fast-Eval Role Boundary: Role `{}` MUST submit `hot_fast` or `hot_graph` weight-resident patches (<35s); this proposal requires `cold_restart` ({blockers}).",
+                self.role
+            ));
+        }
+        req.resolved_eval_tier = cls.tier.as_str().to_owned();
+        if req.recapture_decode_graph.is_none() && cls.is_hot() {
+            req.recapture_decode_graph = Some(cls.recapture_decode_graph);
+        }
+
         if let Some(dup) = self.board.check_duplicate(req) {
             return Err(format!(
                 "Duplicate preflight blocked (warm GPU preserved): candidate matches prior attempt ({dup}). \
                  Propose a distinct evidence-backed candidate."
             ));
         }
+
+        // --- Topology-memory coupling (upstream :363-372) --------------------
+        if !req.launch_updates.is_empty() {
+            let prev = self.current_launch_map();
+            let mut prospective = prev.clone();
+            for (k, v) in &req.launch_updates {
+                if v.is_null() {
+                    prospective.remove(k);
+                } else {
+                    prospective.insert(k.clone(), v.clone());
+                }
+            }
+            let (topo_ok, topo_msg) = validate_topology_memory_coupling(&prospective, &prev);
+            if !topo_ok {
+                return Err(format!(
+                    "Topology preflight blocked (warm GPU preserved): {topo_msg}"
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// The port's stand-in for upstream `board.current_launch`: the board
+    /// tracks the deployed topology width directly (`SharedBoard.tp_size`);
+    /// a full launch dict arrives with the launch-cfg work. The topology gate
+    /// reads only the TP width plus the memory fraction off the prospective
+    /// merge, so this single-key projection preserves its semantics.
+    fn current_launch_map(&self) -> Map<String, Value> {
+        let snap = self.board.snapshot();
+        let mut m = Map::new();
+        if snap.tp_size > 0 {
+            m.insert("tp_size".to_owned(), json!(snap.tp_size));
+        }
+        m
     }
 
     /// Upstream abstain branch: no executable candidate → model waits for
@@ -1032,6 +1124,76 @@ fn py_truthy(v: &Value) -> bool {
         Value::Array(a) => !a.is_empty(),
         Value::Object(o) => !o.is_empty(),
     }
+}
+
+/// Upstream `int(m.get(a) or m.get(b) or 0)` over a key alias chain: the
+/// first *truthy* raw value wins (falsy/absent keys fall through), then
+/// CPython-style coercion — numbers truncate, numeric strings parse.
+/// Unparseable winners coerce to 0 rather than raising (launch dicts in the
+/// port are JSON; upstream would have raised on garbage).
+fn py_int_or(m: &Map<String, Value>, keys: &[&str]) -> Option<i64> {
+    for k in keys {
+        let Some(v) = m.get(*k) else { continue };
+        if !py_truthy(v) {
+            continue;
+        }
+        return Some(match v {
+            Value::Number(n) => n
+                .as_i64()
+                .unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64),
+            Value::Bool(b) => *b as i64,
+            Value::String(s) => s.trim().parse::<i64>().unwrap_or(0),
+            _ => 0,
+        });
+    }
+    None
+}
+
+/// Same alias-chain + truthy semantics as [`py_int_or`], for upstream's
+/// `float(...)` memory-fraction reads.
+fn py_float_or(m: &Map<String, Value>, keys: &[&str]) -> Option<f64> {
+    for k in keys {
+        let Some(v) = m.get(*k) else { continue };
+        if !py_truthy(v) {
+            continue;
+        }
+        return Some(match v {
+            Value::Number(n) => n.as_f64().unwrap_or(0.0),
+            Value::Bool(b) => *b as u8 as f64,
+            Value::String(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+            _ => 0.0,
+        });
+    }
+    None
+}
+
+/// Upstream `fast_screen.validate_topology_memory_coupling`
+/// (fast_screen.py:159-175): catch classic TP-reduction without KV memory
+/// watermark adjustment (e.g. Gen-2 `a32d` regression). `launch_cfg` and
+/// `prev_launch` are launch dicts (upstream JSON objects); returns
+/// `(ok, reason)` with the verbatim upstream reject message.
+pub fn validate_topology_memory_coupling(
+    launch_cfg: &Map<String, Value>,
+    prev_launch: &Map<String, Value>,
+) -> (bool, String) {
+    let prev_tp = py_int_or(prev_launch, &["tp_size", "tensor_parallel_size"]).unwrap_or(0);
+    let new_tp = py_int_or(launch_cfg, &["tp_size", "tensor_parallel_size"]).unwrap_or(prev_tp);
+    if prev_tp > 0 && 0 < new_tp && new_tp < prev_tp {
+        let mem_frac = py_float_or(
+            launch_cfg,
+            &["mem_fraction_static", "gpu_memory_utilization"],
+        )
+        .unwrap_or(0.0);
+        if 0.0 < mem_frac && mem_frac < 0.75 {
+            return (
+                false,
+                format!(
+                    "TP reduced ({prev_tp} -> {new_tp}) while static memory fraction={mem_frac:.2} < 0.75; per-rank model weights double so KV cache pool will starve unless memory fraction is raised."
+                ),
+            );
+        }
+    }
+    (true, "ok".to_owned())
 }
 
 /// Upstream `_parse_proposal_to_patch_request` (nested_workflow.py): LLM

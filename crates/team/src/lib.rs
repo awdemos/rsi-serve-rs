@@ -29,6 +29,7 @@ pub use notes::ThreadSafeTaskNotes;
 pub use prompts::{
     AGENT_TEAM_SPECS, AgentSpec, PromptContext, build_system_prompt_for_role, online_agent_presets,
 };
+pub use workflow::validate_topology_memory_coupling;
 
 // ---------------------------------------------------------------------------
 // Python-parity helpers (shared by manager/autoscale)
