@@ -2,7 +2,7 @@
 //! `runs/latest` symlink management.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -19,10 +19,66 @@ pub fn read_board(path: &Path) -> Result<SharedBoard> {
     Ok(board)
 }
 
+/// Refuse to write through a symlink at `path` (adv-review MEDIUM: a
+/// shared run dir lets an attacker plant `shared_board.json.tmp` (or the
+/// board itself) as a symlink and have the atomic write truncate/redirect
+/// into an arbitrary victim file). `symlink_metadata` does NOT follow the
+/// link, so a planted symlink is detectable before any open. Regular
+/// files and absent paths pass through unchanged; a dangling symlink is
+/// refused too (it can only be an attack or a bug).
+fn refuse_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!("refusing to write {}: path is a symlink", path.display())
+        }
+        Ok(_) => Ok(()),
+        // ENOENT and friends: nothing to refuse — the caller's create
+        // semantics decide the outcome.
+        Err(_) => Ok(()),
+    }
+}
+
+/// Open the atomic-write tmp file with `O_CREAT|O_EXCL` semantics
+/// (`create_new`): an existing entry at the tmp path — including a
+/// planted symlink — is never opened for writing. Stale residue (a regular
+/// file left by a crashed run, or an attacker-planted link) is unlinked
+/// once (`remove_file` never follows links) and the exclusive create is
+/// retried a single time; a re-planted symlink can only make the retry
+/// fail with `EEXIST`, never redirect the write. Behavior for regular
+/// files is identical to the old truncate-and-reuse path.
+fn create_tmp_exclusive(tmp: &Path) -> Result<fs::File> {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+    {
+        Ok(file) => Ok(file),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            if fs::symlink_metadata(tmp).is_ok() {
+                fs::remove_file(tmp)
+                    .with_context(|| format!("failed to clear stale tmp file {}", tmp.display()))?;
+            }
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(tmp)
+                .with_context(|| format!("failed to create tmp file {}", tmp.display()))
+        }
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to create tmp file {}", tmp.display()))
+        }
+    }
+}
+
 /// Serialize `board` and write it to `path` atomically:
 /// serialize to `path.with_extension("json.tmp")` in the same directory,
 /// `fsync` the file, `rename` over `path`, then `fsync` the parent directory.
 /// On any failure the tmp file is removed and `path` is left untouched.
+///
+/// The tmp file is created exclusively (`O_EXCL`) and a symlink planted at
+/// the tmp or target path is refused, so a hostile shared run dir can
+/// never turn the write into an arbitrary-file truncate (adv-review
+/// MEDIUM); regular-file behavior is unchanged.
 pub fn write_atomic(board: &SharedBoard, path: &Path) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     let data =
@@ -31,8 +87,8 @@ pub fn write_atomic(board: &SharedBoard, path: &Path) -> Result<()> {
     // style), and byte-identity with the golden is the parity contract.
 
     let result = (|| -> Result<()> {
-        let mut file = fs::File::create(&tmp)
-            .with_context(|| format!("failed to create tmp file {}", tmp.display()))?;
+        refuse_symlink(path)?;
+        let mut file = create_tmp_exclusive(&tmp)?;
         file.write_all(&data)
             .with_context(|| format!("failed to write {}", tmp.display()))?;
         file.sync_all().context("failed to fsync tmp file")?;
@@ -51,7 +107,8 @@ pub fn write_atomic(board: &SharedBoard, path: &Path) -> Result<()> {
     })();
 
     if result.is_err() {
-        // Never leave residue behind on failure.
+        // Never leave residue behind on failure. `remove_file` unlinks a
+        // planted symlink instead of following it — safe by construction.
         let _ = fs::remove_file(&tmp);
     }
     result

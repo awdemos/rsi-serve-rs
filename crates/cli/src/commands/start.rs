@@ -241,8 +241,21 @@ fn spawn_detached(args: &StartArgs) -> Result<()> {
     ensure_latest_link(&runs_root)?;
 
     // daemon.log (upstream :399/:405): append mode; child stdout + stderr
-    // merged into it.
+    // merged into it. A symlink here would redirect the whole controller
+    // log into an arbitrary victim file (hostile shared run dir —
+    // adv-review MEDIUM), so a planted link is refused before any open.
+    // Regular files append exactly as before; the check-then-open window
+    // is negligible and the attacker would already need run-dir write
+    // access (which the board-path symlink guard covers structurally).
     let daemon_log = run_dir.join("daemon.log");
+    if let Ok(meta) = std::fs::symlink_metadata(&daemon_log)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!(
+            "refusing to use {} as daemon.log: it is a symlink",
+            daemon_log.display()
+        );
+    }
     let log = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
