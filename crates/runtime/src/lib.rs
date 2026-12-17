@@ -1,6 +1,8 @@
 //! runtime — see docs/PORT_MAP.md
 
 pub mod ablation;
+pub mod deliverable;
+pub mod device_observer;
 mod envfile;
 pub mod golden;
 mod hardware;
@@ -9,6 +11,7 @@ pub mod hotswap;
 pub mod launch_cfg;
 pub mod lifecycle;
 mod measurement;
+pub mod operator_probe;
 mod ownership;
 pub mod quality_retest;
 pub mod retest;
@@ -22,6 +25,15 @@ pub use ablation::{
     AblationError, AccuracySection, BaselineCalibration, BaselineError, BenchmarkSection,
     CalibrationSample, GateResult, GateVerdict, GoldenMode, VERIFY_TIMEOUT, VerifyLosslessOptions,
     VerifyLosslessOutput, assemble_baseline, evaluate_gate, run_verify_lossless,
+};
+pub use deliverable::{
+    AcceptedOptimization, DeliverableBoard, DeliverableEngine, DeliverableError, GitDiffSeam,
+    RealGitDiff, export_out_of_the_box_deliverable, py_list_repr, shlex_quote,
+    should_export_deliverable,
+};
+pub use device_observer::{
+    DeviceSample, IDLE_THRESHOLD_PCT, MEASUREMENT_SCOPE, ObserverConfig, ObserverStats,
+    RealNvidiaSmi, SmiSource, owner_alive, owner_birth, parse_smi_csv, run_observer, sample_once,
 };
 pub use envfile::{EnvSource, load_redrsi_env, load_redrsi_env_with_provenance, parse_env_file};
 pub use golden::{
@@ -56,6 +68,12 @@ pub use lifecycle::{
 pub use measurement::{
     IncompleteMeasurement, LabeledIncompleteMeasurement, SpeedSample, require_complete_measurement,
     require_complete_measurement_labeled,
+};
+pub use operator_probe::{
+    ALLOWED_PROBE_PREFIXES, ControllerStop, FATAL_ERROR_TOKENS, PROBE_MAX_INPUT_BYTES,
+    PROBE_MAX_SOURCE_CHARS, PROBE_RESULT_POLL, ProbeError, ProbeHandle, ProbeIdentity,
+    ProbeScheduler, ProbeSnapshot, ProbeWait, classify_probe_error, matches_allowed_namespace,
+    probe_failure_record, probe_prewarm, queued_probe_callback, validate_spec,
 };
 pub use ownership::{
     KillSignal, TerminationReport, enable_child_subreaper, os_kill, owned_processes,
