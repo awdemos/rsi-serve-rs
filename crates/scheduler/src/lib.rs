@@ -12,8 +12,8 @@ pub mod precheck;
 pub mod scheduler;
 
 pub use adapter::{
-    ApplyError, ApplyOutcome, EngineAdapter, EvalError, EvalOutcome, MockEngineAdapter,
-    MockEvalScript,
+    ApplyError, ApplyOutcome, EngineAdapter, EvalError, EvalOutcome, FakeWorktreeEngineAdapter,
+    MockEngineAdapter, MockEvalScript,
 };
 pub use precheck::{CostClass, PrecheckDecision, run_cpu_precheck};
 pub use scheduler::{CentralScheduler, SchedulerConfig};

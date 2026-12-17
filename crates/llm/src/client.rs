@@ -277,6 +277,108 @@ pub fn is_private_or_local_url(url: &str) -> bool {
         || host.ends_with(".local")
 }
 
+/// Default `--check-api` probe timeout (upstream `doctor.py:116`,
+/// `timeout=8`). Parameterized through [`probe_api_reachability`] so tests
+/// can shrink it.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Upstream `doctor.py:105-124` `_probe_api_reachability`: `GET
+/// {api_base}/models` (base used as-is when it already ends with
+/// `/models`); `Authorization: Bearer` only when the key is non-empty and
+/// not the literal `"EMPTY"`; proxying disabled for private/local bases
+/// (upstream's direct opener). Tri-state result semantics: 2xx-3xx →
+/// `(Some(true), "HTTP {code}")`; 404/405 → `(Some(true), "HTTP {code}
+/// (endpoint reachable; /models not exposed)")` — some OpenAI-compatible
+/// gateways hide `/models` while `/chat/completions` works; any other HTTP
+/// status → `(Some(false), "HTTP {code}")`; transport failure →
+/// `(Some(false), "Transport: {class}")` with the class sanitized exactly
+/// like [`LlmError::Transport`] — reqwest's `Display` embeds the URL, so it
+/// is never surfaced. The caller keeps `reachable` null unless the probe was
+/// requested AND the endpoint is configured (upstream `doctor.py:168-171`).
+pub async fn probe_api_reachability(
+    api_base: &str,
+    api_key: &str,
+    is_local: bool,
+    timeout: Duration,
+) -> (Option<bool>, String) {
+    let probe_url = if api_base.ends_with("/models") {
+        api_base.to_string()
+    } else {
+        format!("{api_base}/models")
+    };
+    // Same build pattern as `ReqwestClient::from_config`: local bases bypass
+    // proxy configuration, everything else rides the system proxy settings.
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    if is_local {
+        builder = builder.no_proxy();
+    }
+    let Ok(client) = builder.build() else {
+        // Builder failure carries no env value; sanitize like a transport fault.
+        return (Some(false), "Transport: connection failed".to_string());
+    };
+    let mut request = client.get(&probe_url);
+    if !api_key.is_empty() && api_key != "EMPTY" {
+        request = request.bearer_auth(api_key);
+    }
+    let response = match request.send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            // Sanitize: reqwest's Display embeds the URL — never surface it
+            // (same classification as `LlmError::Transport`).
+            let class = if err.is_timeout() {
+                "request timed out"
+            } else {
+                "connection failed"
+            };
+            return (Some(false), format!("Transport: {class}"));
+        }
+    };
+    let code = response.status().as_u16();
+    if (200..400).contains(&code) {
+        (Some(true), format!("HTTP {code}"))
+    } else if code == 404 || code == 405 {
+        (
+            Some(true),
+            format!("HTTP {code} (endpoint reachable; /models not exposed)"),
+        )
+    } else {
+        (Some(false), format!("HTTP {code}"))
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// A server that accepts, reads the request, then stalls past the client
+    /// timeout — exercises the timeout classification hermetically (no real
+    /// network; 127.0.0.1 only).
+    #[tokio::test]
+    async fn probe_timeout_is_sanitized() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                std::thread::sleep(Duration::from_millis(1500));
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+            }
+        });
+        let base = format!("http://{addr}/v1");
+        let (reachable, detail) =
+            probe_api_reachability(&base, "test-key", true, Duration::from_millis(300)).await;
+        assert_eq!(reachable, Some(false));
+        assert_eq!(detail, "Transport: request timed out");
+        assert!(
+            !detail.contains(&base),
+            "sanitized detail must not embed the URL"
+        );
+    }
+}
+
 /// Solver client seam consumed by the M1 workflow (T6). RPITIT with an
 /// explicit `Send` bound (instead of bare `async fn` in trait) so futures
 /// can cross `tokio::spawn` boundaries in the workflow runner; call syntax

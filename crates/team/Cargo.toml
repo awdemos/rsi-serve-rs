@@ -8,6 +8,7 @@ anyhow = { workspace = true }
 rsi-board = { path = "../board" }
 rsi-governance = { path = "../governance" }
 rsi-llm = { path = "../llm" }
+rsi-runtime = { path = "../runtime" }
 rsi-scheduler = { path = "../scheduler" }
 serde = { workspace = true }
 serde_json = { workspace = true }

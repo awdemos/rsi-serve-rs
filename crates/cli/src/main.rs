@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
 mod commands;
 mod doctor_report;
 
-use commands::{demo::DemoArgs, doctor::DoctorArgs, start::StartArgs};
+use commands::{StopArgs, TuiArgs, demo::DemoArgs, doctor::DoctorArgs, start::StartArgs};
 
 #[derive(Parser)]
 #[command(
@@ -26,14 +26,14 @@ enum Command {
     Doctor(DoctorArgs),
     /// Render the 0-GPU demo board
     Demo(DemoArgs),
-    /// Interactive terminal UI
-    Tui,
+    /// Attach the Terminal Kanban TUI (pure board reader over runs/latest)
+    Tui(TuiArgs),
     /// Web dashboard
     Web,
     /// Start the autonomous optimization controller (M1: `--mock-engine`)
     Start(StartArgs),
     /// Stop the running controller
-    Stop,
+    Stop(StopArgs),
     /// Run outer-loop distillation on a finished run
     Evolve,
     /// Snapshot and prepare the serving engine
@@ -49,10 +49,10 @@ fn main() -> ExitCode {
     match cli.command {
         Command::Doctor(args) => commands::doctor::run(args),
         Command::Demo(args) => commands::demo::run(args),
-        Command::Tui => commands::tui(),
+        Command::Tui(args) => commands::tui(args),
         Command::Web => commands::web(),
         Command::Start(args) => commands::start::run(args),
-        Command::Stop => commands::stop(),
+        Command::Stop(args) => commands::stop(args),
         Command::Evolve => commands::evolve(),
         Command::PrepareEngine => commands::prepare_engine(),
         Command::AddAgent => commands::add_agent(),
