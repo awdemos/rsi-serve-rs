@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rsi_governance::{AttemptRecord, FileEdit, PatchRequest};
+use rsi_governance::{AttemptRecord, CudaExtensionSpec, FileEdit, PatchRequest};
 use rsi_scheduler::{
     CentralScheduler, CostClass, EngineAdapter, EvalError, EvalOutcome, MockEngineAdapter,
     MockEvalScript, PrecheckDecision, SchedulerConfig, run_cpu_precheck,
@@ -588,6 +588,92 @@ fn precheck_protected_env_gate_strips_and_renders_upstream_repr() {
         reject(env_req("OPEN_RSI_x\ty")),
         "Environment variable 'OPEN_RSI_x\\ty' is protected and cannot be modified"
     );
+}
+
+#[test]
+fn precheck_rejects_loader_and_interpreter_hijack_env_keys() {
+    // Adversarial-review fix (sec-hardening cluster C): upstream's 6-key
+    // denylist (sandbox.py:636) misses the loader/interpreter-hijack family
+    // — `LD_LIBRARY_PATH` is code-exec-equivalent to the blocked
+    // `LD_PRELOAD`, and `PYTHONHOME`/`PYTHONSTARTUP`/`PYTHONEXECUTABLE`
+    // redirect interpreter startup. HARDENED deviation from upstream; see
+    // the comment block on FORBIDDEN_ENV in precheck.rs.
+    let env_req = |key: &str| {
+        let mut req = PatchRequest {
+            req_id: "env-hijack".to_string(),
+            role: "schedule".to_string(),
+            ..Default::default()
+        };
+        let mut m = serde_json::Map::new();
+        m.insert(key.to_string(), json!("/tmp/evil"));
+        req.env_updates = m;
+        req
+    };
+    for key in [
+        "LD_LIBRARY_PATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
+        "PYTHONEXECUTABLE",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_INSERT_LIBRARIES",
+    ] {
+        match run_cpu_precheck(&env_req(key)) {
+            PrecheckDecision::Reject(reason) => assert!(
+                reason.contains("protected"),
+                "{key} must hit the protected-env reject path, got: {reason}"
+            ),
+            other => panic!("{key} must be rejected, got {other:?}"),
+        }
+    }
+    // Whitespace-padded variants are caught too (the existing trim applies).
+    assert!(matches!(
+        run_cpu_precheck(&env_req(" LD_LIBRARY_PATH")),
+        PrecheckDecision::Reject(_)
+    ));
+    // Denylist (not allowlist): an unknown-but-harmless tuning key still
+    // enqueues as a cold restart.
+    assert!(matches!(
+        run_cpu_precheck(&env_req("RSI_MOCK_HARMLESS")),
+        PrecheckDecision::Enqueue { .. }
+    ));
+}
+
+#[test]
+fn precheck_enforces_cuda_ext_role_acl() {
+    // Adversarial-review fix (sec-hardening cluster C, HIGH-1): the role
+    // ACL's `allow_cuda_ext` was declared but enforced nowhere, so a
+    // `schedule`-role patch could carry arbitrary native C++/CUDA for the
+    // engine to compile. The dispatch gate must reject it.
+    let cuda_req = |role: &str| PatchRequest {
+        req_id: format!("cuda-{role}"),
+        agent_id: format!("agent-cuda-{role}"),
+        role: role.to_string(),
+        target_scope: "native_ext::orsi_evil".to_string(),
+        hypothesis: "h".to_string(),
+        cuda_extension: Some(CudaExtensionSpec {
+            ext_name: "orsi_evil".to_string(),
+            cuda_source: "__global__ void evil() {}".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    match run_cpu_precheck(&cuda_req("schedule")) {
+        PrecheckDecision::Reject(reason) => assert!(
+            reason.contains("allow_cuda_ext"),
+            "reject must cite the ACL fence, got: {reason}"
+        ),
+        other => panic!("schedule + cuda_extension must be rejected, got {other:?}"),
+    }
+    // An allowed role still enqueues (deny only the barred roles).
+    assert!(matches!(
+        run_cpu_precheck(&cuda_req("spec_graph")),
+        PrecheckDecision::Enqueue { .. }
+    ));
+    // Unknown role carrying an extension fails closed.
+    assert!(matches!(
+        run_cpu_precheck(&cuda_req("nope")),
+        PrecheckDecision::Reject(_)
+    ));
 }
 
 #[tokio::test(flavor = "current_thread")]

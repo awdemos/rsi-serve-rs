@@ -105,11 +105,11 @@ pub fn stop(args: StopArgs) -> ExitCode {
 /// EPERM (another user's process) alive. Upstream returns `False` on an
 /// unreadable stat entry; a missing entry falls through to kill(0), which
 /// reports ESRCH — the same verdict under normal Linux semantics.
-fn pid_is_alive(pid: u32) -> bool {
+fn pid_is_alive(proc_root: &Path, pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+    match std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")) {
         Ok(text) => {
             // rsplit at the LAST ')': comm may contain spaces/parens
             // (upstream :453).
@@ -135,11 +135,49 @@ fn pid_is_alive(pid: u32) -> bool {
     }
 }
 
+/// Recycle-safe identity proof for a pidfile PID BEFORE any signal is
+/// delivered (adv-review HIGH): the process must be alive AND its
+/// `/proc/<pid>/cmdline` must reference this controller — the `rsi-serve`
+/// binary name or the run directory path (the daemon worker is spawned
+/// with `--run-dir <run_dir>`, so both needles are checked). A pid that
+/// was recycled onto an innocent process fails the check and is treated
+/// as stale: the pidfile is removed and NOTHING is signalled.
+///
+/// `proc_root` is injectable for tests (same seam style as
+/// `rsi_runtime::ownership`, which stays read-only here).
+fn pid_is_our_controller(proc_root: &Path, pid: u32, run_dir: &Path) -> bool {
+    let Ok(cmdline) = std::fs::read(proc_root.join(pid.to_string()).join("cmdline")) else {
+        return false;
+    };
+    // A "." run dir would match any argv containing a dot — the needle is
+    // only meaningful for a real directory path.
+    let run_dir_text = run_dir.display().to_string();
+    let run_needle: Option<String> = if run_dir_text.is_empty() || run_dir_text == "." {
+        None
+    } else {
+        Some(run_dir_text)
+    };
+    cmdline
+        .split(|b| *b == 0)
+        .filter(|arg| !arg.is_empty())
+        .any(|arg| {
+            let arg = String::from_utf8_lossy(arg);
+            arg.contains("rsi-serve")
+                || run_needle
+                    .as_deref()
+                    .is_some_and(|needle| arg.contains(needle))
+        })
+}
+
 /// Graceful stop (upstream cmd_stop :467-518): locate the run via the
 /// board, SIGTERM `daemon.pid` (+ `web.pid` when present), wait up to 30s
 /// for exit while cleaning pidfiles, then verify the accelerator lease is
 /// released (try-flock loop, 15s) so an immediate restart never races.
 fn stop_execute(args: &StopArgs) -> Result<()> {
+    stop_execute_with_proc_root(args, Path::new("/proc"))
+}
+
+fn stop_execute_with_proc_root(args: &StopArgs, proc_root: &Path) -> Result<()> {
     let board_fp = resolve_board_file(if args.run_dir.is_empty() {
         None
     } else {
@@ -163,8 +201,17 @@ fn stop_execute(args: &StopArgs) -> Result<()> {
         let pid: u32 = raw
             .parse()
             .with_context(|| format!("bad pid in {}", pid_fp.display()))?;
-        if !pid_is_alive(pid) {
+        if !pid_is_alive(proc_root, pid) {
             println!("rsi-serve {label} PID {pid} already exited (cleaned stale {fname})");
+            let _ = std::fs::remove_file(&pid_fp);
+            continue;
+        }
+        // Identity proof before signaling: never SIGTERM a recycled pid
+        // that belongs to an innocent process.
+        if !pid_is_our_controller(proc_root, pid, run_dir) {
+            println!(
+                "rsi-serve {label} PID {pid} is not an rsi-serve controller (cleaned stale {fname})"
+            );
             let _ = std::fs::remove_file(&pid_fp);
             continue;
         }
@@ -194,7 +241,7 @@ fn stop_execute(args: &StopArgs) -> Result<()> {
         while Instant::now() < deadline {
             let mut still_alive = false;
             for (_, pid, pid_fp) in &signaled {
-                if pid_is_alive(*pid) {
+                if pid_is_alive(proc_root, *pid) {
                     still_alive = true;
                 } else {
                     let _ = std::fs::remove_file(pid_fp);
@@ -228,7 +275,7 @@ fn stop_execute(args: &StopArgs) -> Result<()> {
             }
         }
         for (_, pid, pid_fp) in &signaled {
-            if !pid_is_alive(*pid) {
+            if !pid_is_alive(proc_root, *pid) {
                 let _ = std::fs::remove_file(pid_fp);
             }
         }
@@ -346,9 +393,26 @@ fn tui_execute(args: &TuiArgs) -> Result<()> {
     }
 }
 
+/// Board-sourced strings are attacker-influenceable whenever the run dir
+/// is (shared-pod symlink swap or a planted `--run-dir`): strip
+/// terminal-control characters — ESC/C0 enable ANSI screen reprogramming
+/// and OSC-52 clipboard injection — before they reach the operator's
+/// terminal. `\n`/`\t` survive; total length is capped so a hostile board
+/// cannot flood the frame. Applied to EVERY board-sourced string in the
+/// frame renderer (status, stop_reason, model, gpu, agents, reject).
+const SANITIZE_MAX_CHARS: usize = 160;
+
+fn sanitize_board_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
+        .take(SANITIZE_MAX_CHARS)
+        .collect()
+}
+
 /// One Kanban frame (upstream `render_terminal_frame` shape, text-only):
 /// status + stop reason, model, throughputs, verdict counts, agent strip,
-/// latest reject.
+/// latest reject. Every board-sourced string goes through
+/// [`sanitize_board_text`] first (adv-review: terminal injection).
 fn tui_frame(board: &SharedBoard, run_dir: &Path) -> String {
     let speedup_x = if board.baseline_tok_s > 0.0 {
         board.current_best_tok_s / board.baseline_tok_s
@@ -357,18 +421,25 @@ fn tui_frame(board: &SharedBoard, run_dir: &Path) -> String {
     };
     let mut out = String::new();
     out.push_str("=== rsi-serve Terminal TUI ===\n");
-    out.push_str(&format!("run      : {}\n", run_dir.display()));
+    out.push_str(&format!(
+        "run      : {}\n",
+        sanitize_board_text(&run_dir.display().to_string())
+    ));
+    let status = sanitize_board_text(&board.status);
     if board.stop_reason.is_empty() {
-        out.push_str(&format!("status   : {}\n", board.status));
+        out.push_str(&format!("status   : {status}\n"));
     } else {
         out.push_str(&format!(
             "status   : {}  ({})\n",
-            board.status, board.stop_reason
+            status,
+            sanitize_board_text(&board.stop_reason)
         ));
     }
     out.push_str(&format!(
         "model    : {} on {} (tp={})\n",
-        board.model_name, board.gpu_name, board.tp_size
+        sanitize_board_text(&board.model_name),
+        sanitize_board_text(&board.gpu_name),
+        board.tp_size
     ));
     out.push_str(&format!("baseline : {:.1} tok/s\n", board.baseline_tok_s));
     out.push_str(&format!(
@@ -386,14 +457,94 @@ fn tui_frame(board: &SharedBoard, run_dir: &Path) -> String {
     let agents: Vec<String> = board
         .agents
         .iter()
-        .map(|a| format!("{}:{}", a.agent_id, a.state))
+        .map(|a| {
+            format!(
+                "{}:{}",
+                sanitize_board_text(&a.agent_id),
+                sanitize_board_text(&a.state)
+            )
+        })
         .collect();
     out.push_str(&format!("agents   : {}\n", agents.join(", ")));
     if let Some(last) = board.rejected_recent.last() {
         out.push_str(&format!(
             "latest reject: #{} {}\n",
-            last.seq_id, last.reject_reason
+            last.seq_id,
+            sanitize_board_text(&last.reject_reason)
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_proc_tree(root: &Path, pid: u32, cmdline: &[&str], stat_state: char) {
+        let dir = root.join(pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut argv: Vec<u8> = Vec::new();
+        for (i, arg) in cmdline.iter().enumerate() {
+            if i > 0 {
+                argv.push(0);
+            }
+            argv.extend_from_slice(arg.as_bytes());
+        }
+        argv.push(0);
+        std::fs::write(dir.join("cmdline"), argv).unwrap();
+        // stat: "<pid> (comm) <state> <ppid> ... <starttime@field22>"
+        std::fs::write(
+            dir.join("stat"),
+            format!("{pid} (rsi-serve) {stat_state} 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 9001\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn sanitize_strips_esc_and_c0_but_keeps_tab_newline() {
+        assert_eq!(
+            sanitize_board_text("ok\u{1b}]52;c;PLANTER\u{7}"),
+            "ok]52;c;PLANTER"
+        );
+        // ESC is stripped; the bracket text survives as harmless literals.
+        assert_eq!(sanitize_board_text("a\nb\tc\u{0}d\u{1b}[2J"), "a\nb\tcd[2J");
+        assert_eq!(
+            sanitize_board_text(&"x".repeat(500)).chars().count(),
+            SANITIZE_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn pid_identity_requires_controller_cmdline() {
+        let root = std::env::temp_dir().join(format!("rsi-pidcheck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let run_dir = root.join("runs").join("r1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        // Innocent recycled pid: foreign cmdline => NOT our controller.
+        fake_proc_tree(&root, 4242, &["sleep", "30"], 'S');
+        assert!(!pid_is_our_controller(&root, 4242, &run_dir));
+
+        // Real controller: argv[0] carries the binary name.
+        fake_proc_tree(&root, 4343, &["/usr/local/bin/rsi-serve", "start"], 'S');
+        assert!(pid_is_our_controller(&root, 4343, &run_dir));
+
+        // Renamed controller still matches via the run-dir needle.
+        fake_proc_tree(
+            &root,
+            4444,
+            &["custom-daemon", "--run-dir", run_dir.to_str().unwrap()],
+            'S',
+        );
+        assert!(pid_is_our_controller(&root, 4444, &run_dir));
+
+        // "." run dir must not become a wildcard needle.
+        assert!(!pid_is_our_controller(&root, 4242, Path::new(".")));
+
+        // Missing proc entry => not ours (stale).
+        assert!(!pid_is_our_controller(&root, 4545, &run_dir));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -251,30 +251,30 @@ pub fn run_verify_lossless(
     opts: &VerifyLosslessOptions,
     python_exe: &str,
 ) -> Result<GateResult, AblationError> {
-    let (stdout_path, stderr_path) = tail_files();
+    let mut captures = CaptureFiles::create().map_err(|e| AblationError::Spawn {
+        python_exe: String::new(),
+        detail: format!("cannot create capture files: {e}"),
+    })?;
     let mut cmd = Command::new(python_exe);
     cmd.arg(&opts.script)
         .args(build_gate_argv(endpoint, opts))
-        .stdout(
-            fs::File::create(&stdout_path)
-                .map(Stdio::from)
-                .map_err(|e| capture_error(&stdout_path, &e))?,
-        )
-        .stderr(
-            fs::File::create(&stderr_path)
-                .map(Stdio::from)
-                .map_err(|e| capture_error(&stderr_path, &e))?,
-        );
+        .stdout(Stdio::from(
+            captures.stdout.take().expect("capture file created"),
+        ))
+        .stderr(Stdio::from(
+            captures.stderr.take().expect("capture file created"),
+        ));
     let child = cmd.spawn().map_err(|e| AblationError::Spawn {
         python_exe: python_exe.to_string(),
         detail: e.to_string(),
     })?;
     let status = wait_with_timeout(child, opts.timeout, python_exe)?;
     // Upstream `r.stderr or r.stdout` (:221): empty stderr selects stdout.
-    let stdout = fs::read_to_string(&stdout_path).unwrap_or_default();
-    let stderr = fs::read_to_string(&stderr_path).unwrap_or_default();
-    let _ = fs::remove_file(&stdout_path);
-    let _ = fs::remove_file(&stderr_path);
+    let stdout = fs::read_to_string(&captures.stdout_path).unwrap_or_default();
+    let stderr = fs::read_to_string(&captures.stderr_path).unwrap_or_default();
+    // `captures` drops here — and on every early-return path above and
+    // below (spawn failure, timeout, nonzero exit) — removing both files
+    // (adversarial review LOW-3: the timeout path used to leak them).
     if !status.success() {
         let tail_src = if stderr.is_empty() { stdout } else { stderr };
         return Err(AblationError::NonZeroExit {
@@ -304,11 +304,72 @@ pub fn run_verify_lossless(
     Ok(GateResult { metrics, gate })
 }
 
-fn capture_error(path: &Path, err: &std::io::Error) -> AblationError {
-    AblationError::Spawn {
-        python_exe: String::new(),
-        detail: format!("cannot create capture file {}: {err}", path.display()),
+/// Capture-file pair for the child's stdout/stderr tails, hardened against
+/// the adversarial review's MEDIUM-5/LOW-3 cluster: unpredictable names
+/// (pid + nanos + hashed sequence, so a local attacker cannot guess the
+/// path from the pid alone), `O_EXCL` + 0600 creation (refuses — rather
+/// than follows or truncates — a pre-existing path or planted symlink, and
+/// keeps the tails out of other users' reach), and removal on EVERY exit
+/// path via `Drop` (the timeout path used to leak the files).
+struct CaptureFiles {
+    stdout_path: PathBuf,
+    stderr_path: PathBuf,
+    /// Taken into `Stdio` by the caller right before spawn; `None`
+    /// afterwards (the child owns the fd). The PATHS stay for cleanup.
+    stdout: Option<fs::File>,
+    stderr: Option<fs::File>,
+}
+
+impl CaptureFiles {
+    fn create() -> std::io::Result<Self> {
+        for _ in 0..8 {
+            let (stdout_path, stderr_path) = tail_files();
+            match (
+                open_capture_new(&stdout_path),
+                open_capture_new(&stderr_path),
+            ) {
+                (Ok(stdout), Ok(stderr)) => {
+                    return Ok(Self {
+                        stdout_path,
+                        stderr_path,
+                        stdout: Some(stdout),
+                        stderr: Some(stderr),
+                    });
+                }
+                _ => {
+                    // Refusal (collision or planted path): never write
+                    // through an existing entry — take a fresh name.
+                    let _ = fs::remove_file(&stdout_path);
+                    let _ = fs::remove_file(&stderr_path);
+                }
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "capture path collision after 8 attempts",
+        ))
     }
+}
+
+impl Drop for CaptureFiles {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.stdout_path);
+        let _ = fs::remove_file(&self.stderr_path);
+    }
+}
+
+/// `O_WRONLY|O_CREAT|O_EXCL` + 0600: fails with `AlreadyExists` on any
+/// pre-existing entry (regular file, dangling or live symlink) instead of
+/// following it.
+fn open_capture_new(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
 }
 
 /// argv tail after the script path — run_3way_ablation.py:204-217 verbatim,
@@ -367,16 +428,24 @@ fn wait_with_timeout(
     }
 }
 
-/// Unique temp paths for the captured stdout/stderr tails.
+/// Unique temp paths for the captured stdout/stderr tails. The name carries
+/// a hashed (pid, nanos, sequence) component beyond the old pid+nanos so it
+/// is not predictable by a local attacker (adversarial review MEDIUM-5);
+/// the `O_EXCL` retry in [`CaptureFiles::create`] is the collision backstop.
 fn tail_files() -> (PathBuf, PathBuf) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let base = std::env::temp_dir().join(format!(
-        "rsi-verify-lossless-{}-{nanos}",
-        std::process::id()
-    ));
+    let mut h = DefaultHasher::new();
+    (std::process::id(), nanos, seq).hash(&mut h);
+    let uniq = h.finish();
+    let base = std::env::temp_dir().join(format!("rsi-verify-lossless-{uniq:x}-{nanos}"));
     (base.with_extension("stdout"), base.with_extension("stderr"))
 }
 
@@ -584,4 +653,56 @@ pub fn assemble_baseline(
         e2e_p50_ms,
         measurements,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_file_names_differ_across_calls() {
+        let (a1, a2) = tail_files();
+        let (b1, b2) = tail_files();
+        assert_ne!(a1, b1, "capture paths must be unique per call");
+        assert_ne!(a2, b2);
+        for p in [&a1, &a2, &b1, &b2] {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                name.starts_with("rsi-verify-lossless-"),
+                "unexpected capture name {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_capture_new_refuses_preexisting_path_without_touching_it() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("rsi-capture-unit-{nanos}.stdout"));
+        fs::write(&path, "sentinel").unwrap();
+        let err = open_capture_new(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        // The pre-existing entry is untouched (O_EXCL, no truncate).
+        assert_eq!(fs::read_to_string(&path).unwrap(), "sentinel");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_capture_new_refuses_symlink_without_following() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let target = std::env::temp_dir().join(format!("rsi-capture-target-{nanos}"));
+        let link = std::env::temp_dir().join(format!("rsi-capture-link-{nanos}"));
+        fs::write(&target, "sentinel").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = open_capture_new(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "sentinel");
+        let _ = fs::remove_file(&link);
+        let _ = fs::remove_file(&target);
+    }
 }

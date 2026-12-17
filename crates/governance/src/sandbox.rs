@@ -332,6 +332,9 @@ pub enum AclViolation {
     OutsideRoleScope { role: String, path: String },
     /// Launch key is in `IMMUTABLE_LAUNCH_KEYS`.
     ImmutableLaunchKey(String),
+    /// Native C++/CUDA extension submitted by a role whose ACL bars
+    /// `allow_cuda_ext` (sec-hardening: the field was declared but inert).
+    CudaExtNotAllowed { role: String, ext_name: String },
 }
 
 impl fmt::Display for AclViolation {
@@ -374,11 +377,50 @@ impl fmt::Display for AclViolation {
                 "Launch key {key:?} is strictly immutable (lossless deployment \
                  contract lock)"
             ),
+            AclViolation::CudaExtNotAllowed { role, ext_name } => write!(
+                f,
+                "role {role:?} write-fence blocked native extension {ext_name:?} \
+                 (allow_cuda_ext = false for this role; drop `cuda_extension` \
+                 and propose a Python-level change)"
+            ),
         }
     }
 }
 
 impl std::error::Error for AclViolation {}
+
+/// Enforce the role ACL's `allow_cuda_ext` fence (adversarial-review fix,
+/// 2026-12-17 HIGH-1): the field existed per role in `ROLE_WRITE_ACLS` but
+/// no code read it, so any role could submit arbitrary C++/CUDA source for
+/// the serving engine to compile into a loadable `.so`. This is the single
+/// enforcement seam — called by the scheduler CPU precheck (dispatch gate)
+/// and the team workflow `validate_candidate` (preflight gate) — so the two
+/// layers can never disagree.
+///
+/// Fail-closed: a request carrying `cuda_extension` under an unknown role
+/// yields [`AclViolation::UnknownRole`]. Requests without an extension are
+/// always `Ok` (role validity itself is fenced by [`verify_write_acl`] and
+/// the precheck's role parse).
+pub fn check_cuda_ext_permission(role: &str, patch: &PatchRequest) -> Result<(), AclViolation> {
+    if patch.cuda_extension.is_none() {
+        return Ok(());
+    }
+    let parsed = role
+        .parse::<Role>()
+        .map_err(|_| AclViolation::UnknownRole(role.to_string()))?;
+    let acl = &role_write_acls()[&parsed];
+    if !acl.allow_cuda_ext {
+        return Err(AclViolation::CudaExtNotAllowed {
+            role: role.to_string(),
+            ext_name: patch
+                .cuda_extension
+                .as_ref()
+                .map(|c| c.ext_name.clone())
+                .unwrap_or_default(),
+        });
+    }
+    Ok(())
+}
 
 /// Python `fnmatch.fnmatch` semantics on POSIX (case-sensitive): `*` matches
 /// any run of chars *including* `/`, `?` matches one char. Character classes
