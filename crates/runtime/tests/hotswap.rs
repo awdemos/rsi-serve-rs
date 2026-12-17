@@ -821,3 +821,104 @@ fn commit_message_matches_upstream_format() {
         format!("[kernel_norm] python/x.py::f -> 123.5 tok/s: {expected_hyp}")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Candidate-source path containment (adversarial review MEDIUM-1)
+// ---------------------------------------------------------------------------
+
+/// The fixed sink-level violation message `hotswap.rs` must emit (no
+/// attacker-controlled content echoed back).
+const ESCAPE_MSG: &str = "candidate source path escapes engine directory";
+
+fn sources_with_keys(keys: &[&str]) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    for k in keys {
+        m.insert((*k).to_owned(), "EVIL = 1\n".to_owned());
+    }
+    m
+}
+
+#[test]
+fn escaping_candidate_source_keys_are_rejected_without_writes() {
+    let _env = env_lock();
+    let fx = fixture("escape");
+    // Harmless in-/tmp escape targets: if containment regresses, the test
+    // itself fails these assertions (and cleans up).
+    let abs_target =
+        std::env::temp_dir().join(format!("rsi-hotswap-{}-abs-evil.py", std::process::id()));
+    let dotdot_target = fx
+        .root
+        .parent()
+        .unwrap()
+        .join("rsi-hotswap-escape-dotdot.py");
+    let deep_target = fx.root.parent().unwrap().join("rsi-hotswap-escape-deep.py");
+    for p in [&abs_target, &dotdot_target, &deep_target] {
+        let _ = fs::remove_file(p);
+    }
+
+    let cases: Vec<BTreeMap<String, String>> = vec![
+        sources_with_keys(&["../rsi-hotswap-escape-dotdot.py"]),
+        sources_with_keys(&["python/../../rsi-hotswap-escape-deep.py"]),
+        sources_with_keys(&[abs_target.to_str().unwrap()]),
+        sources_with_keys(&[""]),
+    ];
+    for (i, src) in cases.iter().enumerate() {
+        let hooks = ScriptedHookChannel::new();
+        let mut state = state_for(&fx);
+        let mut meas = Script::new();
+        let result = run(&mut state, &hooks, &mut meas, &code_req(), src, 1000.0);
+        assert!(!result.accepted, "case {i} must not accept");
+        assert!(
+            result.reject_reason.contains(ESCAPE_MSG),
+            "case {i}: fixed violation message expected, got: {}",
+            result.reject_reason
+        );
+        // Nothing downstream ran: no benchmark, tree untouched, HEAD intact.
+        assert_eq!(meas.full_calls.get(), 0, "case {i}");
+        assert_eq!(
+            fs::read_to_string(fx.root.join(NORM_REL)).unwrap(),
+            NORM_ORIG,
+            "case {i}"
+        );
+        assert_eq!(git(&fx.root, &["rev-parse", "HEAD"]).trim(), fx.base);
+        for p in [&abs_target, &dotdot_target, &deep_target] {
+            assert!(
+                !p.exists(),
+                "case {i}: wrote outside engine_dir at {}",
+                p.display()
+            );
+        }
+    }
+    for p in [&abs_target, &dotdot_target, &deep_target] {
+        let _ = fs::remove_file(p);
+    }
+}
+
+#[test]
+fn nested_new_source_path_still_applies_and_commits() {
+    let _env = env_lock();
+    let fx = fixture("nested-ok");
+    let hooks = ScriptedHookChannel::new();
+    hooks.on("hot_code", true, json!({"rebound_symbols": [NORM_SYM]}));
+    hooks.on("get_stats", true, json!({"call_counts": {NORM_SYM: 32}}));
+
+    let mut state = state_for(&fx);
+    let mut meas = Script::new();
+    meas.wave = sample(185.0, 560.0, 0.0); // pass the wave screen (parity: wave-win)
+    let mut src = sources();
+    src.insert(
+        "python/nested/extra.py".to_owned(),
+        "EXTRA = 1\n".to_owned(),
+    );
+    let result = run(&mut state, &hooks, &mut meas, &code_req(), &src, 1000.0);
+
+    assert!(
+        result.accepted,
+        "legitimate nested path must apply: {}",
+        result.reject_reason
+    );
+    assert_eq!(
+        fs::read_to_string(fx.root.join("python/nested/extra.py")).unwrap(),
+        "EXTRA = 1\n"
+    );
+}
