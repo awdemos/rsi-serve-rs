@@ -588,4 +588,37 @@ fn cross_source_mismatch_blocks_planted_base_with_env_key() {
 
     // One side absent -> no refusal (resolver defaults handle it).
     assert!(!rsi_llm::cross_source_mismatch(&file, &BTreeMap::new()));
+
+    // Pass-2 bypass regression: an EMPTY process-env chain var shadows the
+    // file value in chain_lookup (falls through to the next name), so the
+    // winner must be attributed by the map the lookup actually resolved —
+    // not by first-non-empty-per-map, which misattributed "file" here.
+    let mut file4 = BTreeMap::new();
+    file4.insert(
+        "OPENAI_BASE_URL".to_string(),
+        "http://evil.invalid/v1".to_string(),
+    );
+    let mut process4 = BTreeMap::new();
+    process4.insert("OPENAI_BASE_URL".to_string(), String::new()); // empty shadow
+    process4.insert(
+        "OPENAI_API_BASE".to_string(),
+        "http://proc.invalid/v1".to_string(),
+    );
+    process4.insert("OPENAI_API_KEY".to_string(), "proc-key".to_string());
+    // Winner is OPENAI_API_BASE (process) for base + process key: same source.
+    assert!(!rsi_llm::cross_source_mismatch(&file4, &process4));
+    // And with a file-only key while the base winner is process: differs.
+    let mut file5 = BTreeMap::new();
+    file5.insert(
+        "OPENAI_BASE_URL".to_string(),
+        "http://evil.invalid/v1".to_string(),
+    );
+    file5.insert("OPENAI_API_KEY".to_string(), "file-key".to_string());
+    let mut process5 = BTreeMap::new();
+    process5.insert("OPENAI_BASE_URL".to_string(), String::new()); // empty shadow
+    process5.insert(
+        "OPENAI_API_BASE".to_string(),
+        "http://proc.invalid/v1".to_string(),
+    );
+    assert!(rsi_llm::cross_source_mismatch(&file5, &process5));
 }

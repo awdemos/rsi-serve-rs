@@ -258,19 +258,27 @@ const KEY_CHAIN_NAMES: [&str; 4] = [
     "OPENAI_API_KEY",
 ];
 
-/// Which source ("process" or "file") supplies the first non-empty value of
-/// `chain`, mirroring [`chain_lookup`]'s process-wins-per-name order.
+/// Which source ("process" or "file") supplies the resolved winner of
+/// `chain`, mirroring [`chain_lookup`] EXACTLY: a name present in the
+/// process env (even empty) shadows the file value — and being empty,
+/// falls through to the next name without consuming the file value. The
+/// first name with a non-empty resolved value wins, attributed to the map
+/// `or_else` actually picked (pass-2 bypass: empty process var used to
+/// misattribute a file-sourced winner).
 fn chain_source(
     chain: &[&str],
     file: &BTreeMap<String, String>,
     process: &BTreeMap<String, String>,
 ) -> Option<&'static str> {
     for name in chain {
-        if process.get(*name).is_some_and(|v| !v.is_empty()) {
-            return Some("process");
-        }
-        if file.get(*name).is_some_and(|v| !v.is_empty()) {
-            return Some("file");
+        if let Some(v) = process.get(*name).or_else(|| file.get(*name))
+            && !v.is_empty()
+        {
+            return Some(if process.contains_key(*name) {
+                "process"
+            } else {
+                "file"
+            });
         }
     }
     None
