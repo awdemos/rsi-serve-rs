@@ -11,6 +11,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rsi_runtime::SpeedSample;
@@ -85,12 +86,36 @@ fn read_argv_sidecar(output_json: &Path) -> Vec<String> {
         .expect("argv sidecar is JSON")
 }
 
+/// Serialize every test that spawns `run_verify_lossless`: capture-file
+/// residue assertions (`/tmp` is process-wide) must not observe another
+/// test's in-flight files.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
+    SERIAL
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Live `rsi-verify-lossless-*` names in the system temp dir (sorted).
+fn capture_residue() -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(std::env::temp_dir())
+        .expect("read temp dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("rsi-verify-lossless-"))
+        .collect();
+    v.sort();
+    v
+}
+
 // ---------------------------------------------------------------------------
 // 1. argv parity — run_3way_ablation.py:204-221
 // ---------------------------------------------------------------------------
 
 #[test]
 fn argv_matches_upstream_argv_exactly() {
+    let _serial = serial();
     let t = TempDir::new("argv-save");
     let out = t.join("metrics.json");
     let golden = t.join("golden_minimal.json");
@@ -156,6 +181,7 @@ fn argv_matches_upstream_argv_exactly() {
 
 #[test]
 fn pass_variant_parses_metrics_and_gate() {
+    let _serial = serial();
     let t = TempDir::new("pass");
     let out = t.join("metrics.json");
     let o = opts("full", out, None);
@@ -175,6 +201,7 @@ fn pass_variant_parses_metrics_and_gate() {
 
 #[test]
 fn nonzero_exit_stderr_tail_is_typed_error() {
+    let _serial = serial();
     let t = TempDir::new("exit1");
     let out = t.join("metrics.json");
     let o = opts("vanilla-engine", out, None);
@@ -195,6 +222,7 @@ fn nonzero_exit_stderr_tail_is_typed_error() {
 
 #[test]
 fn nonzero_exit_falls_back_to_stdout_tail() {
+    let _serial = serial();
     // upstream :221 `r.stderr or r.stdout` — empty stderr selects stdout.
     let t = TempDir::new("exit1out");
     let out = t.join("metrics.json");
@@ -209,6 +237,7 @@ fn nonzero_exit_falls_back_to_stdout_tail() {
 
 #[test]
 fn timeout_is_typed_error_and_child_is_killed() {
+    let _serial = serial();
     let t = TempDir::new("slow");
     let out = t.join("metrics.json");
     let mut o = opts("full", out, None);
@@ -226,6 +255,7 @@ fn timeout_is_typed_error_and_child_is_killed() {
 
 #[test]
 fn malformed_output_json_is_typed_error() {
+    let _serial = serial();
     let t = TempDir::new("badjson");
     let out = t.join("metrics.json");
     let o = opts("full", out, None);
@@ -238,6 +268,7 @@ fn malformed_output_json_is_typed_error() {
 
 #[test]
 fn low_anchor_fails_gate() {
+    let _serial = serial();
     let t = TempDir::new("lowanchor");
     let out = t.join("metrics.json");
     let o = opts("full", out, None);
@@ -288,6 +319,7 @@ fn gate_compare_golden_rules() {
 
 #[test]
 fn compare_mode_end_to_end_uses_golden_anchor_score() {
+    let _serial = serial();
     let t = TempDir::new("cmp-e2e");
     let golden = t.join("golden.json");
     let out = t.join("metrics.json");
@@ -312,6 +344,7 @@ fn compare_mode_end_to_end_uses_golden_anchor_score() {
 
 #[test]
 fn golden_without_anchor_score_defaults_to_083() {
+    let _serial = serial();
     // verify_lossless.py:223 — ref_data.get("anchor_score", 0.83)
     let t = TempDir::new("cmp-default");
     let golden = t.join("golden.json");
@@ -494,6 +527,7 @@ fn missing_e2e_p50_is_typed_error_not_a_panic() {
 
 #[test]
 fn gate_verdict_carries_reported_and_recomputed() {
+    let _serial = serial();
     let t = TempDir::new("verdict");
     let out = t.join("metrics.json");
     let o = opts("full", out, None);
@@ -502,4 +536,57 @@ fn gate_verdict_carries_reported_and_recomputed() {
     // the same rules from the JSON — the two must not diverge.
     assert_eq!(r.gate.passed, r.gate.reported_passed);
     assert!(!r.gate.reason.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 6. capture-file hygiene (adversarial review MEDIUM-5 / LOW-3, prior T11)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn timeout_path_leaves_no_capture_residue() {
+    let _serial = serial();
+    let t = TempDir::new("slow-clean");
+    let out = t.join("metrics.json");
+    let mut o = opts("full", out, None);
+    o.timeout = Duration::from_millis(300);
+    let before = capture_residue();
+    let err = run_verify_lossless("http://stub-slow", &o, PY).unwrap_err();
+    assert!(matches!(err, AblationError::Timeout { .. }), "got {err:?}");
+    let after = capture_residue();
+    assert_eq!(
+        before, after,
+        "timeout path must clean up its stdout/stderr capture files"
+    );
+}
+
+#[test]
+fn legacy_predictable_capture_name_is_never_opened() {
+    let _serial = serial();
+    let t = TempDir::new("legacy-name");
+    let out = t.join("metrics.json");
+    let o = opts("full", out, None);
+    // Pre-fix names were `rsi-verify-lossless-{pid}-{nanos}` — fully
+    // predictable. Plant a symlink at a legacy-shaped path targeting a
+    // sentinel; the hardened seam must use unpredictable O_EXCL names and
+    // never open (let alone truncate through) the planted path.
+    let legacy = std::env::temp_dir().join(format!(
+        "rsi-verify-lossless-{}-1.stdout",
+        std::process::id()
+    ));
+    let before = capture_residue();
+    let sentinel = t.join("sentinel");
+    fs::write(&sentinel, "intact").unwrap();
+    let _ = fs::remove_file(&legacy);
+    std::os::unix::fs::symlink(&sentinel, &legacy).expect("plant symlink");
+
+    let r = run_verify_lossless("http://stub-ok", &o, PY).expect("run must succeed");
+    assert!(r.gate.passed);
+
+    assert_eq!(
+        fs::read_to_string(&sentinel).unwrap(),
+        "intact",
+        "capture creation followed a planted symlink"
+    );
+    let _ = fs::remove_file(&legacy);
+    assert_eq!(before, capture_residue(), "no capture residue allowed");
 }
