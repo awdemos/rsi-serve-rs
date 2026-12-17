@@ -1,4 +1,5 @@
-//! `rsi-serve doctor` — preflight environment & readiness probe (M0).
+//! `rsi-serve doctor` — preflight environment & readiness probe (M0;
+//! `--check-api` HTTP probe + full env chains landed in M2 Task 2).
 //!
 //! Assembles a [`DoctorReport`] from the `rsi-runtime` probes and prints
 //! either compact JSON (`--json`, golden-schema parity) or a plain EN
@@ -8,6 +9,7 @@
 //! Redaction contract: `.redrsi.env` key VALUES never reach stdout — the
 //! report carries `api_key_set` (bool) and `missing` (variable names).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -27,9 +29,52 @@ use crate::doctor_report::{
 /// Minimum free disk (GiB) for `disk.ok` (upstream `_MIN_DISK_FREE_GB`).
 const MIN_DISK_FREE_GB: f64 = 10.0;
 
-/// API key values that do NOT count as configured (upstream `_PLACEHOLDER_KEYS`,
-/// minus the two mojibake redaction markers which carry no semantics here).
-const PLACEHOLDER_KEYS: [&str; 3] = ["EMPTY", "YOUR_API_KEY", "«redacted:sk-…»"];
+/// API key values that do NOT count as configured — the FULL upstream
+/// `_PLACEHOLDER_KEYS` set (doctor.py:32-40). The two redaction-marker
+/// literals are carried as hex escapes because this host's tool-output layer
+/// rewrites sk-style tokens in transit; both were derived byte-level
+/// (`od -An -tx1`) from upstream and re-verified against it — see
+/// docs/PORT_MAP.md §6.1. The `""` entry is redundant with the separate
+/// empty-key check but kept so the set mirrors upstream one-for-one.
+const PLACEHOLDER_KEYS: [&str; 5] = [
+    "",
+    "EMPTY",
+    "\x73\x6b-your-api-key",
+    "\x73\x6b-replace-with-your-api-key",
+    "YOUR_API_KEY",
+];
+
+/// Upstream doctor.py:132-151 env chains — first non-empty raw value wins
+/// (Python `or` falsiness), then the winner is trimmed (`/`-rstripped for
+/// the base). `rsi-llm`'s `resolve_config` walks the same names for the
+/// solver client; doctor keeps its own copy because the report needs the
+/// raw trio (no `EMPTY`/`deepseek-chat` default substitution).
+const BASE_CHAIN: [&str; 4] = [
+    "REDRSI_LLM_API_BASE",
+    "OPENAI_BASE_URL",
+    "ORSI_LLM_API_BASE",
+    "OPENAI_API_BASE",
+];
+const KEY_CHAIN: [&str; 3] = ["REDRSI_LLM_API_KEY", "OPENAI_API_KEY", "ORSI_LLM_API_KEY"];
+const MODEL_CHAIN: [&str; 4] = [
+    "REDRSI_LLM_MODEL",
+    "OPENAI_MODEL",
+    "ORSI_LLM_MODEL",
+    "OPEN_RSI_LLM_MODEL",
+];
+
+/// First non-empty value across `chain` (upstream `or`-chain semantics:
+/// empty values fall through to the next name), `""` when none is set.
+fn chain_lookup(env: &BTreeMap<String, String>, chain: &[&str]) -> String {
+    for name in chain {
+        if let Some(value) = env.get(*name)
+            && !value.is_empty()
+        {
+            return value.clone();
+        }
+    }
+    String::new()
+}
 
 /// The 8 upstream scenario release identifiers (stable; mirrors
 /// `fixtures/doctor_golden.json` `available_scenarios`, sorted).
@@ -54,8 +99,9 @@ pub struct DoctorArgs {
     #[arg(long, value_name = "PATH")]
     pub model: Option<String>,
 
-    /// Actively probe the configured LLM API endpoint
-    /// (M0: honestly deferred — see `reachable`/`reachability_detail`)
+    /// Actively probe the configured LLM API endpoint (`GET {base}/models`);
+    /// without it (or without a configured endpoint) `reachable` stays null
+    /// — see `reachability_detail`
     #[arg(long)]
     pub check_api: bool,
 }
@@ -129,19 +175,25 @@ fn build_report(model_arg: &str, check_api: bool) -> DoctorReport {
 
     // `.redrsi.env` + process-env overlay; values stay inside this function
     // and are reduced to presence bools / names in the report.
-    let env = load_redrsi_env(&repo_root);
-    let api_base = env
-        .get("OPENAI_BASE_URL")
-        .map(|v| v.trim().trim_end_matches('/').to_string())
-        .unwrap_or_default();
-    let model = env
-        .get("OPENAI_MODEL")
-        .map(|v| v.trim().to_string())
-        .unwrap_or_default();
-    let api_key = env
-        .get("OPENAI_API_KEY")
-        .map(|v| v.trim().to_string())
-        .unwrap_or_default();
+    let mut env = load_redrsi_env(&repo_root);
+    // Upstream visibility (doctor.py:337 + llm_client.py:28): the whole
+    // process env feeds the chains and `.redrsi.env` only fills gaps — so
+    // every chain name present in the process env wins over the file.
+    for name in BASE_CHAIN
+        .iter()
+        .chain(KEY_CHAIN.iter())
+        .chain(MODEL_CHAIN.iter())
+    {
+        if let Ok(value) = std::env::var(name) {
+            env.insert((*name).to_string(), value);
+        }
+    }
+    let api_base = chain_lookup(&env, &BASE_CHAIN)
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let api_key = chain_lookup(&env, &KEY_CHAIN).trim().to_string();
+    let model = chain_lookup(&env, &MODEL_CHAIN).trim().to_string();
     let has_real_key = !api_key.is_empty() && !PLACEHOLDER_KEYS.contains(&api_key.as_str());
     let is_private_or_local = !api_base.is_empty() && is_private_or_local_url(&api_base);
     let key_ok = has_real_key || is_private_or_local;
@@ -158,9 +210,24 @@ fn build_report(model_arg: &str, check_api: bool) -> DoctorReport {
         missing.push("OPENAI_MODEL".to_string());
     }
 
-    // M0 (controller ruling 2): no HTTP client yet — never fabricate a probe.
-    let (reachable, reachability_detail) = if check_api {
-        (None, "http probe lands in M1".to_string())
+    // Upstream doctor.py:168-171 tri-state: probe only with `--check-api`
+    // AND a configured endpoint — `reachable` stays null (not probed)
+    // otherwise; a probe result is never fabricated. This is sync doctor's
+    // only await point: the same single-threaded runtime pattern `start`
+    // uses (the CLI has no ambient runtime).
+    let (reachable, reachability_detail) = if check_api && configured {
+        match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(rsi_llm::client::probe_api_reachability(
+                &api_base,
+                &api_key,
+                is_private_or_local,
+                rsi_llm::client::PROBE_TIMEOUT,
+            )),
+            Err(_) => (Some(false), "Transport: connection failed".to_string()),
+        }
     } else {
         (None, String::new())
     };
@@ -196,8 +263,10 @@ fn build_report(model_arg: &str, check_api: bool) -> DoctorReport {
         path: lock_path.to_string_lossy().into_owned(),
     };
 
-    // api_ok mirrors upstream (`reachable is not False`); in M0 reachable is
-    // always null, so this reduces to `configured`.
+    // api_ok mirrors upstream doctor.py:377 — configured AND not probed
+    // false; a configured-but-unreachable endpoint only fails this with
+    // --check-api (reachable stays null otherwise, so it reduces to
+    // configured).
     let api_ok = llm_api.configured && llm_api.reachable != Some(false);
     let base_live_ok = has_accel && engines.ready && api_ok && !lock_held;
     let ready_live_rsi = base_live_ok && model_section.valid;

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rsi_board::{Hotspot, LiveBoard, read_board};
-use rsi_governance::PatchRequest;
+use rsi_governance::{FileEdit, PatchRequest};
 use rsi_llm::{FixtureClient, FixtureReply};
 use rsi_scheduler::{CentralScheduler, MockEngineAdapter, MockEvalScript, SchedulerConfig};
 use rsi_team::workflow::{ParallelNestedWorkflowRunner, RoundKind, RunnerCfg};
@@ -21,7 +21,7 @@ use rsi_team::{
     AgentTeamManager, DemandContext, ManagerConfig, ThreadSafeTaskNotes, TopologyContext,
     WorkflowAndFleetEvolver, mock::MockScenario,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 static DIR_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -63,6 +63,14 @@ struct Harness {
 
 impl Harness {
     fn new(tag: &str, turbo: bool) -> Self {
+        Self::new_with_tp(tag, turbo, 0)
+    }
+
+    /// Same as [`Harness::new`] but seeds the board with an explicit
+    /// `tp_size` (`0` keeps the scenario default). M2 Task 12: the
+    /// topology-memory-coupling gate needs a multi-rank baseline to
+    /// exercise TP-reduction detection.
+    fn new_with_tp(tag: &str, turbo: bool, tp_size: u64) -> Self {
         let run_dir = temp_run_dir(tag);
         let scenario = MockScenario::new(8);
         let engine_dir = run_dir.join("engine");
@@ -88,10 +96,11 @@ impl Harness {
             .map(|w| (w.agent_id, w.role.to_string()))
             .collect();
 
-        let board = Arc::new(LiveBoard::new(
-            run_dir.join("shared_board.json"),
-            rsi_team::mock::seed_board(&scenario),
-        ));
+        let mut seed = rsi_team::mock::seed_board(&scenario);
+        if tp_size > 0 {
+            seed.tp_size = tp_size;
+        }
+        let board = Arc::new(LiveBoard::new(run_dir.join("shared_board.json"), seed));
         let evolver = Arc::new(WorkflowAndFleetEvolver::with_bounds(
             run_dir.clone(),
             3,
@@ -191,6 +200,35 @@ impl Harness {
         self.scheduler.start();
     }
 
+    /// Plan one round with a custom proposal + verdict fixture (M2 Task 1:
+    /// the transient-token tests need scripted `apply_mode`/`reject_reason`
+    /// the round-robin scenario cannot express).
+    fn plan_single_with(&mut self, proposal: Value, verdict: MockEvalScript) {
+        let (agent_id, role) = &self.roster[0];
+        let (request, _fleet) = rsi_team::workflow::parse_proposal_to_patch_request(
+            agent_id,
+            role,
+            1,
+            &proposal,
+            &Default::default(),
+            &Default::default(),
+        );
+        let adapter =
+            MockEngineAdapter::new(self.scenario.tree.clone()).with_fixture_for(&request, verdict);
+        self.scheduler = Arc::new(CentralScheduler::new(
+            Arc::new(adapter),
+            SchedulerConfig::default(),
+        ));
+        self.scheduler.start();
+        self.plan.push(PlannedRound {
+            global_idx: 0,
+            agent_id: agent_id.clone(),
+            role: role.clone(),
+            proposal,
+            request,
+        });
+    }
+
     fn runner(
         &self,
         llm: Arc<FixtureClient>,
@@ -222,6 +260,18 @@ impl Harness {
 
     fn board_json(&self) -> Value {
         serde_json::to_value(self.board.snapshot()).unwrap()
+    }
+
+    /// Falsified-hypothesis count in the task notes (0 when no round
+    /// outcome was ever recorded — the notes file is written lazily).
+    fn falsified_count(&self) -> usize {
+        let text =
+            std::fs::read_to_string(self.run_dir.join("task_notes.json")).unwrap_or_default();
+        if text.trim().is_empty() {
+            return 0;
+        }
+        let notes: Value = serde_json::from_str(&text).unwrap();
+        notes["falsified_hypotheses"].as_array().map_or(0, Vec::len)
     }
 }
 
@@ -767,6 +817,205 @@ fn preflight_guardrail_rule_matches_upstream_extraction() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// M2 Task 1: proposal `edits` alias + Set-A workflow-level transient tokens
+// (upstream nested_workflow.py:204 and :970-973; board Set B at
+// crates/board/src/live.rs:311-323 stays untouched)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn proposal_top_level_edits_alias_matches_upstream_precedence() {
+    // Upstream nested_workflow.py:204:
+    //   raw_blocks = imp_out.get("search_replace_blocks") or imp_out.get("edits") or []
+    let file = "srt/managers/schedule_policy.py";
+    let parse = |imp: Value| {
+        rsi_team::workflow::parse_proposal_to_patch_request(
+            "agent_a",
+            "schedule",
+            1,
+            &imp,
+            &Default::default(),
+            &Default::default(),
+        )
+        .0
+    };
+
+    // (1) Top-level `edits` only (per-block aliases) parses into the request.
+    let req = parse(json!({
+        "edits": [{
+            "file_path": file,
+            "symbol_name": "forward",
+            "search_code": "old",
+            "replace_code": "new",
+        }],
+    }));
+    assert_eq!(
+        req.edits,
+        vec![FileEdit {
+            file_path: file.to_string(),
+            symbol_name: "forward".to_string(),
+            search_code: "old".to_string(),
+            replace_code: "new".to_string(),
+        }],
+        "top-level `edits` must parse like `search_replace_blocks`"
+    );
+
+    // (2) Both keys present: `search_replace_blocks` wins (upstream `or` chain).
+    let req = parse(json!({
+        "search_replace_blocks": [
+            {"file": file, "symbol": "forward", "search": "a", "replace": "b"}
+        ],
+        "edits": [{"file_path": "other.py", "search_code": "x", "replace_code": "y"}],
+    }));
+    assert_eq!(req.edits.len(), 1);
+    assert_eq!(req.edits[0].file_path, file);
+
+    // (3) Falsy (empty) `search_replace_blocks` falls through to `edits`.
+    let req = parse(json!({
+        "search_replace_blocks": [],
+        "edits": [{"file": file, "search": "x", "replace": "y"}],
+    }));
+    assert_eq!(req.edits.len(), 1);
+    assert_eq!(req.edits[0].file_path, file);
+
+    // (4) Neither key: the single-edit alias fallback still applies
+    //     (upstream pushes it into the same parsed-edits list).
+    let req = parse(json!({"file_path": file, "search_code": "x", "replace_code": "y"}));
+    assert_eq!(req.edits.len(), 1);
+    assert_eq!(req.edits[0].file_path, file);
+    assert_eq!(req.all_edits()[0].search_code, "x");
+}
+
+#[tokio::test]
+async fn edits_only_proposal_applies_and_adopts_end_to_end() {
+    let mut h = Harness::new("edits-alias", true);
+    let mut proposal = h.scenario.proposal_for(&h.roster[0].1, 0);
+    let blocks = proposal
+        .as_object_mut()
+        .unwrap()
+        .remove("search_replace_blocks")
+        .unwrap();
+    proposal
+        .as_object_mut()
+        .unwrap()
+        .insert("edits".to_string(), blocks);
+    let verdict = h.scenario.verdict_for(0, h.running_best_tok_s);
+    h.plan_single_with(proposal, verdict);
+    let plan = h.plan[0].clone();
+    let runner = h.runner(llm_with(vec![plan.proposal.clone()]), &plan, vec![]);
+
+    let outcome = runner.run_round().await.expect("round must succeed");
+    assert_eq!(
+        outcome.kind,
+        RoundKind::Adopted,
+        "top-level `edits` must parse, apply, and reach the verdict"
+    );
+    let journal = h.journal_lines();
+    assert_eq!(
+        journal[0]["request"]["edits"].as_array().unwrap().len(),
+        1,
+        "the journaled request must carry the `edits`-parsed block"
+    );
+}
+
+#[tokio::test]
+async fn scheduler_error_and_system_stopped_rejects_are_real_at_workflow_level() {
+    // Set A (nested_workflow.py:970-973) excludes "System stopped:" and
+    // "Scheduler error:" — at the workflow level they are REAL rejects
+    // (CANDIDATE_REJECTED note + evolver streak + journal), while the
+    // board's Set B (live.rs:311-323, untouched) still folds them as
+    // board-transient.
+    for (reason, mode) in [
+        ("Scheduler error: CUDA out of memory", "runtime_error"),
+        ("System stopped: daemon stop requested", "cold_restart"),
+    ] {
+        let mut h = Harness::new(&format!("real-{mode}"), true);
+        let proposal = h.scenario.proposal_for(&h.roster[0].1, 0);
+        h.plan_single_with(
+            proposal,
+            MockEvalScript {
+                accepted: false,
+                reject_reason: reason.to_string(),
+                apply_mode: mode.to_string(),
+                gpu_eval_sec: 1.0,
+                ..Default::default()
+            },
+        );
+        let plan = h.plan[0].clone();
+        let runner = h.runner(llm_with(vec![plan.proposal.clone()]), &plan, vec![]);
+
+        let outcome = runner.run_round().await.expect("round must succeed");
+        assert_eq!(outcome.kind, RoundKind::Rejected, "{reason} must reject");
+
+        assert!(
+            h.falsified_count() >= 1,
+            "'{reason}' at mode {mode} must falsify the hypothesis at workflow level"
+        );
+        assert_eq!(h.evolver.agent_stat(&plan.agent_id).consecutive_rejects, 1);
+        assert_eq!(h.journal_lines()[0]["outcome"], "rejected");
+        assert!(runner.last_feedback().contains("STEP 6 REJECTED"));
+
+        // Board side stays Set B: board-transient counters untouched.
+        let board = h.board_json();
+        assert_eq!(board["rejected_count"], 1);
+        assert_eq!(board["consecutive_gpu_no_gain"], 0);
+        assert_eq!(board["agents"].as_array().unwrap()[0]["submissions"], 0);
+    }
+}
+
+#[tokio::test]
+async fn connection_tokens_non_precheck_and_cold_restart_gate_skip_notes() {
+    // Set A is UNCONDITIONAL substring containment: "Connection refused" /
+    // "timed out" are transient even at non-precheck apply_mode (upstream
+    // :1006-1021 skips note/streak bookkeeping), and the cold-restart gate
+    // stays transient. The workflow-level skip must not leak into the board
+    // fold (Set B there is mode-gated and untouched).
+    for (reason, mode) in [
+        ("Connection refused", "hot_code_reload"),
+        ("timed out", "hot_code_reload"),
+        ("Cold-restart rate gate: 3 in a row", "precheck_reject"),
+    ] {
+        let mut h = Harness::new(&format!("transient-{mode}"), true);
+        let proposal = h.scenario.proposal_for(&h.roster[0].1, 0);
+        h.plan_single_with(
+            proposal,
+            MockEvalScript {
+                accepted: false,
+                reject_reason: reason.to_string(),
+                apply_mode: mode.to_string(),
+                gpu_eval_sec: 1.0,
+                ..Default::default()
+            },
+        );
+        let plan = h.plan[0].clone();
+        let runner = h.runner(llm_with(vec![plan.proposal.clone()]), &plan, vec![]);
+
+        let outcome = runner.run_round().await.expect("round must succeed");
+        assert_eq!(outcome.kind, RoundKind::Rejected);
+
+        assert_eq!(
+            h.falsified_count(),
+            0,
+            "'{reason}' at mode {mode} must skip CANDIDATE_REJECTED notes"
+        );
+        assert!(runner.last_feedback().contains("STEP 6 REJECTED"));
+
+        let board = h.board_json();
+        assert_eq!(board["rejected_count"], 1);
+        let agent = &board["agents"].as_array().unwrap()[0];
+        if mode == "precheck_reject" {
+            // Board Set B also skips this one.
+            assert_eq!(agent["submissions"], 0);
+            assert_eq!(board["consecutive_gpu_no_gain"], 0);
+        } else {
+            // Board Set B is NOT transient here (no precheck gating) — the
+            // workflow-level skip must not change the board fold.
+            assert_eq!(agent["submissions"], 1);
+            assert_eq!(board["consecutive_gpu_no_gain"], 1);
+        }
+    }
+}
+
 #[test]
 fn hotspot_share_fallback_and_prompt_wiring() {
     // Demand scoring keeps the 5.0 default when share is unknown (the only
@@ -867,6 +1116,259 @@ async fn launch_only_proposal_targets_launch_scope() {
         Some(&json!(512))
     );
     let _ = req;
+}
+
+// ---------------------------------------------------------------------------
+// M2 Task 12: tier/topology preflight gates (nested_workflow.py:322-372)
+// ---------------------------------------------------------------------------
+
+/// Small `serde_json::Map` constructor for the topology-gate unit tests.
+fn jmap(pairs: &[(&str, Value)]) -> Map<String, Value> {
+    let mut m = Map::new();
+    for (k, v) in pairs {
+        m.insert((*k).to_owned(), v.clone());
+    }
+    m
+}
+
+#[tokio::test]
+async fn declared_hot_but_cold_edit_rejected_by_tier_contract_gate() {
+    let mut h = Harness::new("tier-contract", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    // Declares `hot_fast` but carries an env override — env vars are read at
+    // worker process startup, so static classification proves `cold_restart`
+    // and the contract gate must block at 0s GPU cost.
+    let bad = json!({
+        "summary": "sneaky cold change under a hot claim",
+        "eval_mode": "hot_fast",
+        "env_overrides": {"MOCK_COLD_FLAG": "1"}
+    });
+    let llm = llm_with(vec![bad.clone(), bad.clone(), bad]);
+    let runner = h.runner(llm, &plan, vec![]);
+
+    let outcome = runner.run_round().await.expect("blocked is not an error");
+    assert_eq!(outcome.kind, RoundKind::PreflightBlocked);
+    assert!(outcome.verdict.is_none(), "no GPU time consumed");
+    let req = outcome.request.expect("request recorded");
+    assert_eq!(req.declared_eval_tier, "hot_fast");
+    let fb = runner.last_feedback();
+    assert!(
+        fb.starts_with("CPU Preflight rejected after 2 repair attempts: Engine Tier Mismatch Blocked on CPU (0s GPU cost): You declared `eval_mode='hot_fast'`"),
+        "{fb}"
+    );
+    assert!(
+        fb.contains("REQUIRES `cold_restart`"),
+        "reason must cite the proven cold tier: {fb}"
+    );
+    assert_eq!(h.evolver.agent_stat(&plan.agent_id).preflight_blocks, 3);
+    let board = h.board_json();
+    assert_eq!(board["agents"][0]["state"], "4/6_preflight_blocked");
+    assert_eq!(h.journal_lines()[0]["outcome"], "preflight_blocked");
+}
+
+#[tokio::test]
+async fn fast_eval_role_boundary_rejects_cold_proposal() {
+    let mut h = Harness::new("role-boundary", true);
+    h.plan_sequential(1);
+    // kernel_attn is a fast-eval (hot-only) role: an env-carrying proposal
+    // classifies cold, so the tier contract itself passes (nothing declared)
+    // but the role-boundary gate must still reject.
+    let bad = || {
+        json!({
+            "summary": "cold flag via env from a fast-eval role",
+            "search_replace_blocks": [{
+                "file": "srt/layers/attention/flash_decode.py",
+                "symbol": "forward",
+                "search": "    # rsi-mock-anchor-kernel_attn\n",
+                "replace": "    # rsi-mock-rev-cold\n"
+            }],
+            "env_overrides": {"MOCK_KV": "1"}
+        })
+    };
+    let llm = llm_with(vec![bad(), bad(), bad()]);
+    let runner = rsi_team::workflow::ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: "agent_kernel_attn".to_string(),
+        role: "kernel_attn".to_string(),
+        mission: "mock mission for kernel_attn".to_string(),
+        llm,
+        scheduler: h.scheduler.clone(),
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("blocked is not an error");
+    assert_eq!(outcome.kind, RoundKind::PreflightBlocked);
+    let req = outcome.request.expect("request recorded");
+    // Upstream :342-343 — an undeclared tier is backfilled from the
+    // classification BEFORE the boundary gate; `resolved_eval_tier` is only
+    // locked after the gate passes (:355), so it stays empty on rejection.
+    assert_eq!(req.declared_eval_tier, "cold_restart");
+    assert_eq!(req.resolved_eval_tier, "");
+    let expected = "Fast-Eval Role Boundary: Role `kernel_attn` MUST submit `hot_fast` or `hot_graph` weight-resident patches (<35s); this proposal requires `cold_restart` (env `MOCK_KV` is read at worker process startup / C++ static init).";
+    assert_eq!(
+        runner.last_feedback(),
+        format!("CPU Preflight rejected after 2 repair attempts: {expected}")
+    );
+}
+
+#[tokio::test]
+async fn topology_memory_coupling_rejected_at_preflight() {
+    // 4-rank baseline; the proposal cuts TP to 2 without raising the static
+    // memory fraction — upstream's classic KV-starvation regression
+    // (fast_screen.py:159-175, nested_workflow.py:363-372).
+    let mut h = Harness::new_with_tp("topology", true, 4);
+    h.plan_sequential(1);
+    let bad = json!({
+        "summary": "cut TP to save ranks without memory-fraction repair",
+        "launch_overrides": {"tp_size": 2, "mem_fraction_static": 0.5}
+    });
+    let llm = llm_with(vec![bad.clone(), bad.clone(), bad]);
+    // Explicit non-fast-eval role: the tier gate must pass (nothing declared)
+    // so the topology gate is the one that fires.
+    let runner = rsi_team::workflow::ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: "agent_schedule".to_string(),
+        role: "schedule".to_string(),
+        mission: "mock mission for schedule".to_string(),
+        llm,
+        scheduler: h.scheduler.clone(),
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("blocked is not an error");
+    assert_eq!(outcome.kind, RoundKind::PreflightBlocked);
+    let req = outcome.request.expect("request recorded");
+    assert_eq!(req.declared_eval_tier, "cold_restart");
+    let expected = "Topology preflight blocked (warm GPU preserved): TP reduced (4 -> 2) while static memory fraction=0.50 < 0.75; per-rank model weights double so KV cache pool will starve unless memory fraction is raised.";
+    assert_eq!(
+        runner.last_feedback(),
+        format!("CPU Preflight rejected after 2 repair attempts: {expected}")
+    );
+    assert_eq!(h.journal_lines()[0]["outcome"], "preflight_blocked");
+}
+
+#[test]
+fn topology_memory_coupling_pure_function_parity() {
+    use rsi_team::workflow::validate_topology_memory_coupling;
+
+    let prev8 = jmap(&[("tp_size", json!(8))]);
+
+    // TP cut without memory repair -> reject, verbatim upstream message.
+    let cand = jmap(&[("tp_size", json!(4)), ("mem_fraction_static", json!(0.5))]);
+    let (ok, msg) = validate_topology_memory_coupling(&cand, &prev8);
+    assert!(!ok);
+    assert_eq!(
+        msg,
+        "TP reduced (8 -> 4) while static memory fraction=0.50 < 0.75; per-rank model weights double so KV cache pool will starve unless memory fraction is raised."
+    );
+
+    // Memory fraction repaired (>= 0.75) -> pass.
+    let repaired = jmap(&[("tp_size", json!(4)), ("mem_fraction_static", json!(0.8))]);
+    let (ok, msg) = validate_topology_memory_coupling(&repaired, &prev8);
+    assert!(ok, "{msg}");
+    assert_eq!(msg, "ok");
+
+    // Exactly 0.75 -> pass (strict `<` upstream).
+    let edge = jmap(&[("tp_size", json!(4)), ("mem_fraction_static", json!(0.75))]);
+    assert!(validate_topology_memory_coupling(&edge, &prev8).0);
+
+    // Missing mem fraction (0.0) -> pass (upstream `0.0 < mem_frac`).
+    let no_mem = jmap(&[("tp_size", json!(4))]);
+    assert!(validate_topology_memory_coupling(&no_mem, &prev8).0);
+
+    // No reduction / growth / single rank -> pass.
+    let same = jmap(&[("tp_size", json!(8))]);
+    assert!(validate_topology_memory_coupling(&same, &prev8).0);
+    let grown = jmap(&[("tp_size", json!(16)), ("mem_fraction_static", json!(0.1))]);
+    assert!(validate_topology_memory_coupling(&grown, &prev8).0);
+    let one = jmap(&[]);
+    assert!(validate_topology_memory_coupling(&one, &jmap(&[])).0);
+
+    // vLLM aliases on both sides (`tensor_parallel_size`,
+    // `gpu_memory_utilization`).
+    let prev_v = jmap(&[("tensor_parallel_size", json!(8))]);
+    let cand_v = jmap(&[
+        ("tensor_parallel_size", json!(2)),
+        ("gpu_memory_utilization", json!(0.4)),
+    ]);
+    let (ok, msg) = validate_topology_memory_coupling(&cand_v, &prev_v);
+    assert!(!ok);
+    assert!(msg.contains("TP reduced (8 -> 2)"), "{msg}");
+    assert!(msg.contains("memory fraction=0.40 < 0.75"), "{msg}");
+
+    // Numeric-string values coerce like upstream `int()` / `float()`.
+    let cand_s = jmap(&[
+        ("tp_size", json!("4")),
+        ("mem_fraction_static", json!("0.5")),
+    ]);
+    let (ok, msg) = validate_topology_memory_coupling(&cand_s, &prev8);
+    assert!(!ok);
+    assert!(msg.contains("TP reduced (8 -> 4)"), "{msg}");
+}
+
+#[tokio::test]
+async fn pessimistic_cold_declaration_on_hot_change_is_not_blocked() {
+    // Upstream engine_taxonomy.py:741-743 — a `cold_restart` declaration for
+    // a change the engine can run hot must NOT be rejected (the contract
+    // gate only firewalls hot-declared-cold).
+    let mut h = Harness::new("auto-upgrade", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let mut proposal = plan.proposal.clone();
+    proposal["eval_mode"] = json!("cold_restart");
+    let (req, _fleet) = rsi_team::workflow::parse_proposal_to_patch_request(
+        &plan.agent_id,
+        &plan.role,
+        1,
+        &proposal,
+        &Default::default(),
+        &Default::default(),
+    );
+    // Dedicated scheduler adopting the mutated request's fingerprint.
+    let adapter = MockEngineAdapter::new(h.scenario.tree.clone())
+        .with_fixture_for(&req, h.scenario.verdict_for(0, 1000.0));
+    let sched = Arc::new(CentralScheduler::new(
+        Arc::new(adapter),
+        SchedulerConfig::default(),
+    ));
+    sched.start();
+    let llm = llm_with(vec![proposal]);
+    let runner = rsi_team::workflow::ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: plan.agent_id.clone(),
+        role: plan.role.clone(),
+        mission: format!("mock mission for {}", plan.role),
+        llm,
+        scheduler: sched,
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("round succeeds");
+    assert_eq!(
+        outcome.kind,
+        RoundKind::Adopted,
+        "pessimistic declaration on a hot change must pass preflight"
+    );
+    let seen = outcome.request.expect("request recorded");
+    assert_eq!(seen.declared_eval_tier, "cold_restart");
+    assert!(
+        matches!(seen.resolved_eval_tier.as_str(), "hot_fast" | "hot_graph"),
+        "resolved tier auto-upgrades to the hot tier: {}",
+        seen.resolved_eval_tier
+    );
 }
 
 fn walk(dir: &Path) -> std::io::Result<Vec<PathBuf>> {

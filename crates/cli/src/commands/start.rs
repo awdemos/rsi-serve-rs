@@ -1,4 +1,4 @@
-//! `rsi-serve start` — controller lifecycle (Task 6).
+//! `rsi-serve start` — controller lifecycle (Task 6, daemonized Task 10).
 //!
 //! M1 ships the **offline** lifecycle only: `--mock-engine` runs the full
 //! nested-workflow loop against [`MockEngineAdapter`] + [`FixtureClient`]
@@ -17,6 +17,24 @@
 //!    fleet events mirror onto the board, `finalize_shutdown` forces every
 //!    agent to `stopped`, `runs/latest` refreshed.
 //!
+//! M2 Task 10 adds the daemon protocol (upstream `run.py` cmd_start
+//! :379-431 + `_run_controller_foreground` :51-302):
+//!
+//! - `--daemon`: the parent pre-writes the initializing board +
+//!   `runs/latest`, re-execs this binary with the hidden `--__worker`
+//!   marker under `start_new_session` parity (setsid via `pre_exec`),
+//!   stdio DEVNULL-in / `daemon.log`-append-out (stderr merged), writes the
+//!   CHILD pid to `daemon.pid`, prints the banner, and exits.
+//! - worker: child-subreaper prctl (T3), the pod-wide accelerator flock
+//!   lease (`/tmp/rsi-serve-accelerator.lock`, non-blocking exclusive,
+//!   exact upstream rejection string), `daemon.pid` rewrite with its own
+//!   pid, SIGTERM/SIGINT → graceful manual-stop + scheduler/team stop, and
+//!   the finally-equivalent shutdown (reap, finalize, lease close) unless
+//!   `--keep-server-alive`.
+//! - bare `start` (no `--daemon`) keeps the M1 contract: the controller
+//!   runs synchronously in the foreground (see the dispatch comment in
+//!   `run`).
+//!
 //! Deviations from upstream (documented in the task report):
 //! - No baseline probe: the mock "baseline" is the scripted 1000 tok/s
 //!   (upstream measures a real cold-start + fast-probe pair).
@@ -24,26 +42,40 @@
 //!   would need `-c core.hooksPath=`; the mock lifecycle never touches git).
 //! - No `baseline_initialization.json` / deliverable export (M2+).
 //! - `runs/latest` uses the M0 writer's symlink helper (newest-mtime dir).
+//! - The bare foreground controller skips the accelerator lease (M1 e2e
+//!   suite runs controllers concurrently; the lease is the daemon-worker
+//!   contract `stop` verifies — upstream flocks in both modes).
+//! - The post-spawn TUI attach (`!daemon && isatty`, upstream :428-430)
+//!   has no separate trigger here: foreground IS the attached view and
+//!   `rsi-serve tui` is the parity attach tool.
+//! - The mock lifecycle spawns no engine server, so the finally's
+//!   `stop_server()` leg collapses to the zombie reap.
 
 use std::collections::BTreeMap;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{ExitCode, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Args;
 use rsi_board::{LiveBoard, ensure_latest_link, write_atomic};
 use rsi_llm::{FixtureClient, FixtureReply};
+use rsi_runtime::{accelerator_lock_path, enable_child_subreaper, reap_zombie_children};
 use rsi_scheduler::{CentralScheduler, MockEngineAdapter, SchedulerConfig};
 use rsi_team::mock::{MockScenario, seed_board};
 use rsi_team::workflow::{
-    ParallelNestedWorkflowRunner, RoundOutcome, RunnerCfg, parse_proposal_to_patch_request,
+    ParallelNestedWorkflowRunner, RunnerCfg, parse_proposal_to_patch_request,
 };
 use rsi_team::{
     AgentTeamManager, ManagerConfig, ThreadSafeTaskNotes, TopologyContext, WorkflowAndFleetEvolver,
 };
 use serde_json::{Map, Value};
+
+use crate::commands::sys;
 
 #[derive(Args)]
 pub struct StartArgs {
@@ -64,6 +96,23 @@ pub struct StartArgs {
     /// Reuse an explicit run dir instead of allocating `runs/<id>`.
     #[arg(long)]
     pub run_dir: Option<PathBuf>,
+
+    /// Run detached in the background without attaching the TUI (upstream
+    /// `--daemon`): self re-exec with the hidden worker marker, stdio to
+    /// `<run>/daemon.log`.
+    #[arg(long)]
+    pub daemon: bool,
+
+    /// Keep serving workers running after optimization finishes (upstream
+    /// `--keep-server-alive`). The mock lifecycle spawns no engine
+    /// processes, so this only skips the zombie-reap leg of shutdown.
+    #[arg(long)]
+    pub keep_server_alive: bool,
+
+    /// Internal: detached-worker marker (upstream `--_internal-worker`,
+    /// `argparse.SUPPRESS`). Injected by the `--daemon` parent re-exec.
+    #[arg(long = "__worker", hide = true)]
+    pub worker: bool,
 }
 
 pub fn run(args: StartArgs) -> ExitCode {
@@ -73,6 +122,35 @@ pub fn run(args: StartArgs) -> ExitCode {
         );
         return ExitCode::from(2);
     }
+    // Upstream run.py:389-390 dispatches `--_internal-worker` (and
+    // `--foreground`) into the controller; the plain `--daemon` parent
+    // spawns the detached worker instead. This port keeps the M1 contract
+    // that bare `start` (no `--daemon`) runs the controller synchronously
+    // in the foreground — the M1 e2e suite asserts completion + trial
+    // lines on stdout — so the detach path is exactly `--daemon &&
+    // !worker`. The upstream post-spawn TUI attach (`!daemon && isatty`,
+    // run.py:428-430) therefore has no separate trigger here; see the
+    // module header.
+    if args.daemon && !args.worker {
+        return match spawn_detached(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                // No env values in errors (T4 redaction contract).
+                eprintln!("start: {e:#}");
+                ExitCode::from(1)
+            }
+        };
+    }
+    // Controller prelude (upstream _run_controller_foreground :51-74):
+    // subreaper prctl for every controller; the accelerator lease for the
+    // daemonized worker only (documented deviation above).
+    let lease = match controller_lease(&args) {
+        Ok(lease) => lease,
+        Err(e) => {
+            eprintln!("start: {e:#}");
+            return ExitCode::from(1);
+        }
+    };
     // Single-threaded runtime suffices: the lifecycle awaits one runner at a
     // time (parallelism lives inside the scheduler's tokio tasks).
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -85,7 +163,7 @@ pub fn run(args: StartArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    match rt.block_on(execute(&args)) {
+    let code = match rt.block_on(execute(&args)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             // No env values in errors (T4 redaction contract); mock lifecycle
@@ -93,11 +171,139 @@ pub fn run(args: StartArgs) -> ExitCode {
             eprintln!("start: {e:#}");
             ExitCode::from(1)
         }
-    }
+    };
+    // finally-equivalent lease close (upstream :302 `owner_lock.close()`):
+    // dropping the file releases the flock.
+    drop(lease);
+    code
 }
 
-async fn execute(args: &StartArgs) -> Result<()> {
-    // -- run dir allocation ---------------------------------------------------
+/// Controller prelude (upstream run.py:51-74): adopt orphaned engine
+/// grandchildren via the subreaper prctl (T3), then — for the daemonized
+/// worker only — take the pod-wide accelerator lease as a non-blocking
+/// exclusive flock (upstream :64-70). Returns the lock file to hold for
+/// the controller's lifetime; `None` when the lease is skipped.
+fn controller_lease(args: &StartArgs) -> Result<Option<std::fs::File>> {
+    if let Err(e) = enable_child_subreaper() {
+        eprintln!("start: warning: child subreaper unavailable: {e}");
+    }
+    if !args.worker {
+        // Documented deviation: bare foreground mock controllers never
+        // take the pod lock (M1 e2e concurrency); see the module header.
+        return Ok(None);
+    }
+    let path = accelerator_lock_path();
+    // Upstream's fixed `/tmp` target always exists; ours follows TMPDIR,
+    // so materialize the directory first (documented deviation).
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("failed to create accelerator lock dir {}", parent.display())
+        })?;
+    }
+    // `a+` parity (upstream :64): append+create. std opens with O_CLOEXEC
+    // by default, which is exactly upstream's `set_inheritable(False)`
+    // (:65) — spawned engine children can never inherit the lease fd.
+    let file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&path)
+        .with_context(|| format!("failed to open accelerator lock {}", path.display()))?;
+    // SAFETY: `flock(2)` is a total syscall wrapper; contention surfaces
+    // as EWOULDBLOCK via errno, never trapped.
+    let rc = unsafe { sys::flock(file.as_raw_fd(), sys::LOCK_EX | sys::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(sys::EWOULDBLOCK) {
+            // Exact upstream RuntimeError parity (run.py:70).
+            anyhow::bail!("Another rsi-serve controller owns this pod's accelerators");
+        }
+        return Err(err).with_context(|| format!("accelerator flock failed on {}", path.display()));
+    }
+    Ok(Some(file))
+}
+
+/// `--daemon` detach path (upstream cmd_start :392-426): allocate the run
+/// dir, pre-write the initializing board + `runs/latest`, re-exec this
+/// binary with `--__worker` under a new session (stdio: DEVNULL in,
+/// `daemon.log` append out, stderr merged), write the CHILD pid to
+/// `daemon.pid`, print the banner.
+fn spawn_detached(args: &StartArgs) -> Result<()> {
+    let (runs_root, run_dir) = resolve_run_dirs(args)?;
+    // Initializing board (upstream :394-397 — only when absent, so a
+    // re-attach into an existing run dir never clobbers state).
+    let board_path = run_dir.join("shared_board.json");
+    if !board_path.is_file() {
+        let scenario = MockScenario::new(args.rounds as usize);
+        let mut initializing = seed_board(&scenario);
+        initializing.status = "initializing".to_string();
+        write_atomic(&initializing, &board_path)?;
+    }
+    ensure_latest_link(&runs_root)?;
+
+    // daemon.log (upstream :399/:405): append mode; child stdout + stderr
+    // merged into it.
+    let daemon_log = run_dir.join("daemon.log");
+    let log = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&daemon_log)
+        .with_context(|| format!("failed to open {}", daemon_log.display()))?;
+
+    // Child argv: the PARSED start flags (never raw argv — upstream's
+    // "only add --run-dir when absent" guard (:401) becomes structural),
+    // plus the injected run dir and the hidden worker marker.
+    let exe = std::env::current_exe().context("failed to resolve current exe")?;
+    let mut child = std::process::Command::new(exe);
+    child
+        .arg("start")
+        .arg("--mock-engine")
+        .args(["--rounds", &args.rounds.to_string()])
+        .args(["--runs-root", &runs_root.display().to_string()])
+        .args(["--run-dir", &run_dir.display().to_string()]);
+    if args.keep_server_alive {
+        child.arg("--keep-server-alive");
+    }
+    child
+        .arg("--__worker")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(
+            log.try_clone().context("daemon.log clone failed")?,
+        ))
+        .stderr(Stdio::from(log));
+    // start_new_session=True parity (upstream :411): the child becomes its
+    // own session leader before exec — SSH disconnect or closing the TUI
+    // can never signal it. `pre_exec` runs between fork and exec and the
+    // closure is async-signal-safe (`setsid(2)` is a bare syscall); a
+    // process-group leader would get EPERM, surfacing as a spawn failure
+    // rather than a half-detached child.
+    unsafe {
+        child.pre_exec(|| {
+            // SAFETY: libc `setsid(2)`; failure surfaces via errno.
+            if sys::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = child.spawn().context("failed to spawn detached worker")?;
+    // daemon.pid = CHILD pid (upstream :414); the worker rewrites it with
+    // its own pid once it holds the lease (:73 — same value).
+    std::fs::write(run_dir.join("daemon.pid"), format!("{}\n", child.id()))
+        .context("failed to write daemon.pid")?;
+
+    println!(
+        "[rsi-serve] Started detached RSI daemon (PID={})",
+        child.id()
+    );
+    println!("  • Run directory   : {}", run_dir.display());
+    println!("  • Daemon log      : tail -f {}", daemon_log.display());
+    println!("  • Terminal TUI    : ./rsi-serve tui");
+    Ok(())
+}
+
+/// Resolve (canonicalized runs root, run dir): timestamped allocation with
+/// collision suffix (M1) or the explicit `--run-dir`.
+fn resolve_run_dirs(args: &StartArgs) -> Result<(PathBuf, PathBuf)> {
     let runs_root = args
         .runs_root
         .clone()
@@ -127,6 +333,12 @@ async fn execute(args: &StartArgs) -> Result<()> {
             candidate
         }
     };
+    Ok((runs_root, run_dir))
+}
+
+async fn execute(args: &StartArgs) -> Result<()> {
+    // -- run dir allocation ---------------------------------------------------
+    let (runs_root, run_dir) = resolve_run_dirs(args)?;
     let _ = ensure_latest_link(&runs_root);
 
     // -- mock engine tree + pid + initializing board ---------------------------
@@ -219,7 +431,40 @@ async fn execute(args: &StartArgs) -> Result<()> {
 
     let board = Arc::new(LiveBoard::new(board_path.clone(), seed_board(&scenario)));
 
+    // -- signal handling (upstream run.py:172-180) --------------------------------
+    // SIGTERM/SIGINT: graceful manual-stop on the board + scheduler/team
+    // stop, so the in-flight round settles and the driver below breaks at
+    // its next checkpoint instead of being killed mid-write. A second
+    // signal re-runs the handler (upstream re-registers per signal).
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    for (kind, signum) in [
+        (tokio::signal::unix::SignalKind::terminate(), 15),
+        (tokio::signal::unix::SignalKind::interrupt(), 2),
+    ] {
+        let mut sig =
+            tokio::signal::unix::signal(kind).context("failed to install signal handler")?;
+        let (board_c, scheduler_c, mgr_c, flag_c) = (
+            board.clone(),
+            scheduler.clone(),
+            mgr.clone(),
+            stop_flag.clone(),
+        );
+        tokio::spawn(async move {
+            while sig.recv().await.is_some() {
+                let _ = board_c.request_manual_stop(&format!("Received signal {signum}"));
+                scheduler_c.stop();
+                mgr_c.stop_all();
+                flag_c.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
     // -- baseline print (upstream run.py:222-227 shape, mock numbers) ------------
+    println!(
+        "[rsi-serve] Run dir: {} | controller=mock-engine | pid={}",
+        run_dir.display(),
+        std::process::id(),
+    );
     println!(
         "[rsi-serve] Baseline locked! {} tok/s (Full={}ms, FastProbe=0.0ms) | Introspected files=0 | Roofline SOL={} tok/s",
         py_f64(scenario.baseline_tok_s),
@@ -227,11 +472,17 @@ async fn execute(args: &StartArgs) -> Result<()> {
         py_f64(scenario.sol_max_output_tok_s),
     );
 
-    // -- round-robin driver -------------------------------------------------------
+    // -- round-robin driver (stop-flag checkpoint per round) ----------------------
     let mut runners: BTreeMap<String, ParallelNestedWorkflowRunner<FixtureClient>> =
         BTreeMap::new();
-    let mut outcomes: Vec<RoundOutcome> = Vec::new();
+    let mut rounds_done = 0usize;
+    let mut interrupted = false;
+    let mut outcome: Result<()> = Ok(());
     for (agent_id, role, _per_agent_round, g) in &planned {
+        if stop_flag.load(Ordering::SeqCst) {
+            interrupted = true;
+            break;
+        }
         let runner = runners.entry(agent_id.clone()).or_insert_with(|| {
             ParallelNestedWorkflowRunner::new(RunnerCfg {
                 agent_id: agent_id.clone(),
@@ -247,22 +498,56 @@ async fn execute(args: &StartArgs) -> Result<()> {
                 explicit_files: vec![scenario.anchor_file(role).to_string()],
             })
         });
-        let outcome = runner
-            .run_round()
-            .await
-            .with_context(|| format!("round {} ({agent_id}) failed", g + 1))?;
-        if let Some(rec) = &outcome.verdict {
-            print_trial(rec);
+        match runner.run_round().await {
+            Ok(rec) => {
+                if let Some(verdict) = &rec.verdict {
+                    print_trial(verdict);
+                }
+                rounds_done += 1;
+            }
+            Err(e) => {
+                outcome =
+                    Err(anyhow::Error::new(e)
+                        .context(format!("round {} ({agent_id}) failed", g + 1)));
+                break;
+            }
         }
-        outcomes.push(outcome);
     }
 
-    // -- stop sequence (upstream run.py shutdown order) ----------------------------
+    // -- stopping criterion (upstream run.py:261-284) ------------------------------
+    if let Err(e) = &outcome {
+        // Upstream :282-284 — mark the board failed; the finally-equivalent
+        // below still runs.
+        let _ = board.request_failure(&format!(
+            "Controller failed; inspect retained evidence: {e:#}"
+        ));
+    } else if interrupted {
+        let reason = board.snapshot().stop_reason;
+        println!("[rsi-serve] Stopping criterion met: {reason}");
+    } else {
+        // Budget stop — but never clobber a signal's manual-stop reason
+        // (upstream's handler may have landed during the last round).
+        let (already_stopped, _) = board.should_stop();
+        if !already_stopped
+            && let Err(e) = board.request_manual_stop(&format!(
+                "Reached rounds={} (mock-engine budget)",
+                args.rounds
+            ))
+        {
+            outcome = Err(e);
+        }
+    }
+
+    // -- finally-equivalent (upstream run.py:285-302) --------------------------------
     let _ = board.set_fleet_events(mgr.fleet_events());
-    let stop_reason = format!("Reached rounds={} (mock-engine budget)", args.rounds);
-    board.request_manual_stop(&stop_reason)?;
     scheduler.stop();
     mgr.stop_all();
+    if !args.keep_server_alive {
+        // The mock lifecycle spawns no engine server: upstream's
+        // `stop_server()` + `reap_zombie_children()` pair collapses to the
+        // reap. proc_root is injectable in T3; production uses /proc.
+        let _ = reap_zombie_children(std::path::Path::new("/proc"), None);
+    }
     board.finalize_shutdown()?;
     let _ = ensure_latest_link(&runs_root);
 
@@ -273,9 +558,9 @@ async fn execute(args: &StartArgs) -> Result<()> {
         snap.status,
         snap.accepted_count,
         snap.rejected_count,
-        outcomes.len(),
+        rounds_done,
     );
-    Ok(())
+    outcome
 }
 
 /// Upstream trial print (`orchestration/scheduler.py:731-742`), mock-styled
