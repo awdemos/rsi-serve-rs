@@ -397,18 +397,27 @@ fn synthetic_board(now: f64) -> SharedBoard {
 }
 
 /// One text frame: status / baseline / best / speedup / accepted / rejected.
+/// Board-sourced strings go through the shared [`sanitize_board_text`]
+/// (adv-review: the demo can render a board read from a hostile run dir;
+/// one sanitizer for every frame renderer keeps the guarantee uniform).
 fn print_frame(board: &SharedBoard, run_dir: &std::path::Path) {
+    use super::sanitize_board_text;
     let speedup_x = if board.baseline_tok_s > 0.0 {
         board.current_best_tok_s / board.baseline_tok_s
     } else {
         0.0
     };
     println!("=== RedRSI-Serve 0-GPU Demo (one frame) ===");
-    println!("run      : {}", run_dir.display());
-    println!("status   : {}", board.status);
+    println!(
+        "run      : {}",
+        sanitize_board_text(&run_dir.display().to_string())
+    );
+    println!("status   : {}", sanitize_board_text(&board.status));
     println!(
         "model    : {} on {} (tp={})",
-        board.model_name, board.gpu_name, board.tp_size
+        sanitize_board_text(&board.model_name),
+        sanitize_board_text(&board.gpu_name),
+        board.tp_size
     );
     println!("baseline : {:.1} tok/s", board.baseline_tok_s);
     println!("best     : {:.1} tok/s", board.current_best_tok_s);

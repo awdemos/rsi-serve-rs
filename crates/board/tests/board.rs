@@ -196,3 +196,83 @@ fn default_and_partial_deserialize() {
     // Default matches a parsed empty board field-for-field.
     assert_eq!(board, SharedBoard::default());
 }
+
+// ---------------------------------------------------------------------------
+// Hostile-run-dir write guards (adv-review MEDIUM): the atomic write must
+// never be redirected through a planted symlink.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn write_atomic_heals_planted_tmp_symlink() {
+    let dir = TempDir::new("symtmp");
+    let target = dir.0.join("board.json");
+    let victim = dir.0.join("victim.json");
+    fs::write(&victim, b"PRECIOUS").unwrap();
+    // Plant: the atomic-write tmp path is a symlink into a victim file.
+    std::os::unix::fs::symlink(&victim, dir.0.join("board.json.tmp")).unwrap();
+
+    let board = SharedBoard {
+        status: "ok".to_string(),
+        ..Default::default()
+    };
+    write_atomic(&board, &target).expect("planted tmp symlink must be cleared, not followed");
+    assert_eq!(
+        fs::read(&victim).unwrap(),
+        b"PRECIOUS",
+        "the symlink target must never be written through"
+    );
+    let read_back: Value = serde_json::from_slice(&fs::read(&target).unwrap()).unwrap();
+    assert_eq!(
+        read_back["status"], "ok",
+        "the board write itself must succeed"
+    );
+    assert!(
+        fs::symlink_metadata(dir.0.join("board.json.tmp")).is_err(),
+        "no tmp residue after a successful write"
+    );
+}
+
+#[test]
+fn write_atomic_clears_stale_regular_tmp() {
+    let dir = TempDir::new("staletmp");
+    let target = dir.0.join("board.json");
+    let tmp = dir.0.join("board.json.tmp");
+    // Crash residue: a regular file left at the tmp path. Regular-file
+    // behavior must stay identical to the old truncate-and-reuse path.
+    fs::write(&tmp, b"stale residue").unwrap();
+    write_atomic(&SharedBoard::default(), &target).expect("stale regular tmp must be cleared");
+    assert!(fs::metadata(&target).unwrap().is_file(), "board written");
+    assert!(
+        fs::symlink_metadata(&tmp).is_err(),
+        "tmp renamed over the target, no residue"
+    );
+}
+
+#[test]
+fn write_atomic_refuses_symlinked_target() {
+    let dir = TempDir::new("symtarget");
+    let victim = dir.0.join("victim.json");
+    fs::write(&victim, b"PRECIOUS").unwrap();
+    let target = dir.0.join("board.json");
+    std::os::unix::fs::symlink(&victim, &target).unwrap();
+    let res = write_atomic(&SharedBoard::default(), &target);
+    assert!(
+        res.is_err(),
+        "a symlinked board path must be refused outright"
+    );
+    assert_eq!(fs::read(&victim).unwrap(), b"PRECIOUS", "victim untouched");
+}
+
+#[test]
+fn journal_append_refuses_symlink() {
+    let dir = TempDir::new("symjournal");
+    let run = dir.0.join("runs").join("r1");
+    fs::create_dir_all(&run).unwrap();
+    let victim = dir.0.join("victim.jsonl");
+    fs::write(&victim, b"PRECIOUS").unwrap();
+    std::os::unix::fs::symlink(&victim, run.join("journal.jsonl")).unwrap();
+    let board = rsi_board::LiveBoard::new(run.join("shared_board.json"), SharedBoard::default());
+    let res = board.append_journal_line(&serde_json::json!({"round": 1}));
+    assert!(res.is_err(), "a symlinked journal must be refused");
+    assert_eq!(fs::read(&victim).unwrap(), b"PRECIOUS", "victim untouched");
+}
