@@ -24,6 +24,9 @@
 //!   `since_ts` field in the typed schema).
 //! - `attempts.jsonl` is superseded by the runner-written `journal.jsonl`
 //!   (design improvement #5: proposal + request + verdict per round).
+//! - `accepted_ledger` is capped at the last 500 entries (HARDENED,
+//!   pass2-cross-crate LOW-3): cumulative counters stay exact; full history
+//!   remains in `journal.jsonl`.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -36,6 +39,12 @@ use serde_json::{Value, json};
 
 use crate::types::{AgentEntry, LedgerEntry, RejectedEntry, SharedBoard, WorkflowEvolution};
 use crate::{read_board, write_atomic};
+
+/// HARDENED deviation from upstream (pass2-cross-crate LOW-3): the persisted
+/// `accepted_ledger` window. Upstream appends without bound; the port keeps
+/// the last N entries (cumulative counters stay exact, full history remains
+/// in `journal.jsonl`). See `record_attempt` and the `types.rs` field doc.
+const ACCEPTED_LEDGER_CAP: usize = 500;
 
 /// `round(x, 2)` — format-and-reparse (half-to-even, matching CPython for
 /// the magnitudes used here). Same pattern as the rest of the workspace.
@@ -356,6 +365,19 @@ impl LiveBoard {
                 hypothesis: clean_hypothesis_text(&rec.hypothesis, 1200),
                 finished_ts: now,
             });
+            // HARDENED vs upstream `board.record_attempt` (pass2-cross-crate
+            // LOW-3): upstream grows the ledger without bound and rewrites
+            // the whole board per mutation (O(n²) I/O, unbounded run-dir
+            // disk; an engine spamming accepts accelerates it). Keep the
+            // last 500 entries — every consumer reads only a recent window
+            // (TUI, prompt feed) — while `accepted_count` and the other
+            // cumulative counters stay exact; full history remains in the
+            // append-only journal. Deliberate deviation, documented in
+            // `types.rs` on the field.
+            if inner.board.accepted_ledger.len() > ACCEPTED_LEDGER_CAP {
+                let drop = inner.board.accepted_ledger.len() - ACCEPTED_LEDGER_CAP;
+                inner.board.accepted_ledger.drain(..drop);
+            }
             inner.board.accepted_count += 1;
             inner
                 .seen_fingerprints
@@ -708,6 +730,39 @@ mod tests {
                 .unwrap()
                 .contains("already accepted in #1")
         );
+    }
+
+    #[test]
+    fn accepted_ledger_window_is_bounded_and_counters_stay_exact() {
+        // LOW-3 (pass2-cross-crate): upstream grows `accepted_ledger`
+        // unbounded and re-serializes the whole board per mutation
+        // (O(n²) I/O, unbounded run-dir disk; a hostile engine spamming
+        // accepts accelerates it). HARDENED: keep the last 500 entries —
+        // every consumer reads only a recent window — while
+        // `accepted_count` and all cumulative counters stay exact; full
+        // history remains in the append-only journal.
+        const CAP: usize = 500;
+        let (path, board) = temp_pair("ledger-cap");
+        let board = LiveBoard::new(path.clone(), board);
+        let total = CAP as i64 + 100;
+        for seq in 1..=total {
+            let r = rec(seq, true, Some(1100.0));
+            board.record_attempt(&req("scope"), &r).unwrap();
+        }
+        let snap = board.snapshot();
+        assert_eq!(snap.accepted_count, total as u64, "counter must stay exact");
+        assert_eq!(
+            snap.accepted_ledger.len(),
+            CAP,
+            "ledger must be capped at the last {CAP} entries"
+        );
+        // Oldest dropped: the window holds the newest seq ids.
+        assert_eq!(snap.accepted_ledger.first().unwrap().seq_id, 101);
+        assert_eq!(snap.accepted_ledger.last().unwrap().seq_id, total as u64);
+        // The persisted file reflects the bounded window too.
+        let back = board.read_back().unwrap();
+        assert_eq!(back.accepted_ledger.len(), CAP);
+        assert_eq!(back.accepted_count, total as u64);
     }
 
     /// Adversarial-review HIGH-1: an "accepted" record whose parity flags

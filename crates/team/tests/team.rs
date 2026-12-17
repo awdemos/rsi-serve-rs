@@ -1211,3 +1211,206 @@ fn manager_and_notes_share_send_sync_contract() {
     let _ = BTreeMap::<String, AgentLiveStats>::new();
     let _ = Mutex::new(0u8);
 }
+
+// ---------------------------------------------------------------------------
+// M2-B T2 hardening (adversarial-review MEDIUM-5 / pass2 N-5,
+// fixes-gov-team concern #1, LOW-2): guardrail dedupe like-for-like,
+// sink-side sanitization of engine-supplied distillation inputs, and typed
+// (never panicking) role-table drift at spawn.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn guardrail_dedupe_compares_prefixed_form_and_bumps_generation_once() {
+    // N-5: the old dedupe compared the prefixed stored string
+    // (" Coupled/Native Config Guard: {rule}") against the unprefixed rule
+    // and never matched — every marker-bearing preflight block appended a
+    // duplicate guardrail and bumped generation (3 blocks → 3 copies,
+    // amplifying injection persistence in the 12-item prompt window).
+    let dir = temp_run_dir("guardrail-dedupe");
+    let evolver = WorkflowAndFleetEvolver::new(dir);
+    let text =
+        "boot failed\nNative CPU configuration validation:\nchunked_prefill_size=0 rejected\n";
+    for _ in 0..3 {
+        evolver.record_preflight_block("agent_x", "schedule", text);
+    }
+    let summary = evolver.summary_dict();
+    let guardrails: Vec<String> = summary["evolved_guardrails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        guardrails.len(),
+        1,
+        "3 identical blocks must distill exactly one guardrail: {guardrails:?}"
+    );
+    assert_eq!(
+        summary["generation"].as_u64(),
+        Some(2),
+        "exactly one distillation may bump the generation"
+    );
+}
+
+#[test]
+fn preflight_block_sink_sanitizes_hostile_error_text() {
+    // MEDIUM-5 sink-side defense (extends the workflow-level
+    // sanitize_guardrail_source into the evolver itself): even a caller
+    // passing RAW engine text must not be able to persist multi-line,
+    // ANSI-laden, unbounded guardrails. The OSC body (hostile URL) is
+    // dropped with its escape sequence; the last line is control-folded
+    // and capped at the upstream 200-char slice.
+    let dir = temp_run_dir("guardrail-sink-sanitize");
+    let evolver = WorkflowAndFleetEvolver::new(dir);
+    // The escape sequences + OSC body sit ON the distilled last line —
+    // exactly the smuggling shape the raw last-line slice would persist.
+    let hostile = format!(
+        "Native CPU configuration validation:\n{}\nINJECTED \u{1b}[31mSMUGGLED\u{1b}]8;;http://evil.example\u{7}\r",
+        "x".repeat(500),
+    );
+    evolver.record_preflight_block("agent_x", "schedule", &hostile);
+    let summary = evolver.summary_dict();
+    let guardrails: Vec<String> = summary["evolved_guardrails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        guardrails.len(),
+        1,
+        "hostile text must distill exactly once: {guardrails:?}"
+    );
+    let g = &guardrails[0];
+    assert!(
+        g.starts_with(" Coupled/Native Config Guard: "),
+        "unexpected guardrail shape: {g:?}"
+    );
+    assert!(
+        !g.contains('\n') && !g.contains('\r') && !g.contains('\t'),
+        "control chars survived into the guardrail: {g:?}"
+    );
+    assert!(
+        !g.contains('\u{1b}') && !g.contains('\u{7}'),
+        "ANSI/OSC escapes survived: {g:?}"
+    );
+    assert!(
+        !g.contains("http://evil.example"),
+        "OSC body survived: {g:?}"
+    );
+    assert!(
+        g.chars().count() <= " Coupled/Native Config Guard: ".chars().count() + 200,
+        "guardrail must stay bounded: {} chars",
+        g.chars().count()
+    );
+}
+
+#[test]
+fn dead_symbol_harvest_sanitizes_engine_telemetry_keys() {
+    // MEDIUM-5 sink #2: dead-symbol bans (the persistent "Dead-Branch Ban"
+    // guardrail + the `banned_dead_symbols` prompt block) are harvested
+    // from engine-supplied `rebound_call_counts` keys. Hostile keys
+    // (ANSI/newline/4 KB) must be flattened + capped before persisting,
+    // and the embedded target_scope must not leak controls into the ban
+    // reason. Clean telemetry semantics are unchanged: one all-zero blob
+    // still blacklists (parity), it is just sanitized on the way in.
+    let dir = temp_run_dir("dead-symbol-sanitize");
+    let evolver = WorkflowAndFleetEvolver::new(dir);
+    let hostile_key = format!("kernel\u{1b}[31m::{}\nattn", "y".repeat(4000));
+    let mut cc = serde_json::Map::new();
+    cc.insert(hostile_key.clone(), json!(0));
+    let mut o = outcome("agent_x", "schedule", false);
+    o.target_scope = format!("scope\u{7}\n{}", "z".repeat(4000));
+    o.eval_telemetry = Some(json!({"rebound_call_counts": cc}));
+    evolver.record_attempt_outcome(&o);
+
+    let dead = evolver.dead_symbols();
+    assert_eq!(dead.len(), 1, "sanitized key must still be harvested");
+    let (k, reason) = dead.iter().next().unwrap();
+    assert!(
+        !k.contains('\n') && !k.contains('\u{1b}') && !k.contains('\u{7}'),
+        "control chars in dead-symbol key: {k:?}"
+    );
+    assert!(
+        k.chars().count() <= 160,
+        "dead-symbol key must be capped, got {}",
+        k.chars().count()
+    );
+    assert!(
+        !reason.contains('\n') && !reason.contains('\u{7}') && reason.chars().count() <= 200,
+        "target_scope leaked into the ban reason: {reason:?}"
+    );
+
+    let summary = evolver.summary_dict();
+    let guardrails: Vec<String> = summary["evolved_guardrails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        guardrails.iter().any(|g| g.starts_with("Dead-Branch Ban:")),
+        "all-zero telemetry must still blacklist: {guardrails:?}"
+    );
+    for g in &guardrails {
+        assert!(
+            !g.contains('\n') && !g.contains('\u{1b}') && !g.contains('\u{7}'),
+            "control chars in persisted guardrail: {g:?}"
+        );
+    }
+}
+
+#[test]
+fn spawn_role_table_drift_is_typed_not_panic() {
+    // LOW-2 (pass2-cross-crate): `static_role(role).expect(...)` treated
+    // drift between governance's role ACL table and the locally duplicated
+    // 9-role table as fatal — a governance role added without a matching
+    // static-table entry would panic the controller mid-run. Drift must
+    // surface as a typed SpawnOutcome error instead. Fuzz every governed
+    // role plus junk strings: never panic, always a typed outcome.
+    let mgr = AgentTeamManager::new(ManagerConfig {
+        min_specialists: 1,
+        max_specialists: 9,
+        ..ManagerConfig::default()
+    });
+    for role in [
+        "schedule",
+        "pd_kv_transport",
+        "spec_graph",
+        "comm_compile",
+        "model_layer",
+        "kernel_attn",
+        "kernel_moe",
+        "kernel_norm",
+        "global_coordinator",
+        "not_a_role",
+        "",
+        "Schedule",
+    ] {
+        let req = SpawnRequest {
+            preset: None,
+            role: Some(role.to_string()),
+            agent_id: Some(format!("drift_{role}")),
+            mission: Some("test mission".to_string()),
+            priority_files: Vec::new(),
+        };
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mgr.spawn_agent_online(&req, "role-drift-test")
+        }))
+        .unwrap_or_else(|_| panic!("spawn_agent_online panicked on role {role:?}"));
+        let governed_specialist =
+            !matches!(role, "global_coordinator" | "not_a_role" | "" | "Schedule");
+        if governed_specialist {
+            assert!(
+                out.ok,
+                "governed specialist {role:?} must spawn: {}",
+                out.error
+            );
+        } else {
+            assert!(
+                !out.ok && !out.error.is_empty(),
+                "role {role:?} must fail with a typed error, got {out:?}"
+            );
+        }
+    }
+}

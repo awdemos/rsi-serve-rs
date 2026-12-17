@@ -18,6 +18,10 @@ use rsi_board::Hotspot;
 use rsi_governance::FileEdit;
 
 use crate::manager::{AgentTeamManager, SpawnRequest, TopologyContext};
+use crate::sanitize::{
+    DEAD_SYMBOL_KEY_CAP, PROMPT_FIELD_CAP, fold_controls_to_space, sanitize_prompt_text,
+    strip_ansi_sequences,
+};
 use crate::{now_unix, py_f64, py_json_num, py_list_repr, round2, truncate_chars};
 
 /// Upstream `READONLY_SPAWN_PATTERNS`.
@@ -35,6 +39,24 @@ const TRANSIENT_REJECT_MARKERS: [&str; 3] = [
     "Duplicate patch",
     "No effective runtime change",
 ];
+
+// --- MEDIUM-5 quantity bounds (HARDENED vs upstream's unbounded state) ----
+// The prompt windows read the last 16/20 dead symbols, 8/12 guardrails and
+// 6/10 clues, so these caps only bound the PERSISTED state file + per-round
+// injection surface; they never change what the prompt windows see on
+// normal runs.
+
+/// Max dead symbols harvested from ONE `rebound_call_counts` blob: a lying
+/// engine reporting 100k zero-count keys cannot blacklist 100k symbols in a
+/// single round (map iteration is sorted, so the batch is deterministic;
+/// remaining symbols get a chance in later telemetry rounds).
+const DEAD_SYMBOL_BATCH_CAP: usize = 32;
+/// Total dead-symbol bans kept (oldest-insertion evicted first).
+const DEAD_SYMBOL_TOTAL_CAP: usize = 512;
+/// Persisted guardrail window cap (prompt window: last 8/12).
+const GUARDRAIL_TOTAL_CAP: usize = 64;
+/// Persisted synergy-clue cap (prompt window: last 6/10).
+const SYNERGY_CLUE_CAP: usize = 32;
 
 /// Live fleet/queue view the autoscaler needs (upstream reads these off the
 /// board: `current_commit`, `gpu_lock.ready_queue_depth`,
@@ -490,7 +512,24 @@ impl WorkflowAndFleetEvolver {
         self.persist(&state);
     }
 
+    /// Bounded guardrail push (HARDENED vs upstream's unbounded vec):
+    /// evict oldest first; the prompt windows read the last 8/12 entries.
+    fn push_guardrail(state: &mut EvolverState, guard: String) {
+        state.evolved_guardrails.push(guard);
+        if state.evolved_guardrails.len() > GUARDRAIL_TOTAL_CAP {
+            let drop = state.evolved_guardrails.len() - GUARDRAIL_TOTAL_CAP;
+            state.evolved_guardrails.drain(..drop);
+        }
+    }
+
     /// Upstream `record_preflight_block`.
+    ///
+    /// MEDIUM-5 (defense in depth): the workflow repair loop sanitizes the
+    /// error text before calling in, but the sink must not trust its
+    /// caller — engine text is stripped of ANSI escape sequences BEFORE
+    /// trigger matching / line extraction (what the triggers see is what
+    /// gets distilled), residual control chars fold to spaces, and the
+    /// rule keeps the upstream 200-char last-line slice.
     pub fn record_preflight_block(&self, agent_id: &str, role: &str, error_text: &str) {
         let mut state = self.lock();
         let st = state
@@ -502,7 +541,8 @@ impl WorkflowAndFleetEvolver {
             });
         st.preflight_blocks += 1;
         st.consecutive_preflight_blocks += 1;
-        if error_text.contains("not found verbatim") || error_text.contains("SyntaxError") {
+        let cleaned = strip_ansi_sequences(error_text);
+        if cleaned.contains("not found verbatim") || cleaned.contains("SyntaxError") {
             st.precision_rounds_left = 2;
             state.generation += 1;
             Self::record_event(
@@ -514,28 +554,37 @@ impl WorkflowAndFleetEvolver {
                 json!({"agent_id": agent_id, "role": role}),
             );
         }
-        if error_text.contains("Cannot set `chunked_prefill_size")
-            || error_text.contains("Native CPU configuration validation:")
+        if cleaned.contains("Cannot set `chunked_prefill_size")
+            || cleaned.contains("Native CPU configuration validation:")
         {
-            let rule = error_text
+            let rule = cleaned
                 .trim()
                 .lines()
                 .last()
                 // Upstream: `error_text.strip().splitlines()[-1][:200]` — raw
                 // slice of the raw last line (task-5 minor: no per-line trim).
-                .map(|l| truncate_chars(l, 200))
+                // HARDENED: residual control chars fold to spaces one-to-one,
+                // so no newline/ANSI fragment can ride into the persisted
+                // guardrail (benign leading spaces are preserved).
+                .map(|l| truncate_chars(&fold_controls_to_space(l), 200))
                 .unwrap_or_default();
-            if !rule.is_empty() && !state.evolved_guardrails.iter().any(|g| g == &rule) {
-                state
-                    .evolved_guardrails
-                    .push(format!(" Coupled/Native Config Guard: {rule}"));
-                state.generation += 1;
-                Self::record_event(
-                    &mut state,
-                    "guardrail_distilled",
-                    &rule,
-                    json!({"agent_id": agent_id}),
-                );
+            if !rule.is_empty() {
+                // N-5: compare like-for-like — stored entries carry the
+                // fixed prefix; the old code compared the bare rule against
+                // the prefixed string and never matched, duplicating the
+                // guardrail (and bumping generation) per marker-bearing
+                // block.
+                let guard = format!(" Coupled/Native Config Guard: {rule}");
+                if !state.evolved_guardrails.contains(&guard) {
+                    Self::push_guardrail(&mut state, guard);
+                    state.generation += 1;
+                    Self::record_event(
+                        &mut state,
+                        "guardrail_distilled",
+                        &rule,
+                        json!({"agent_id": agent_id}),
+                    );
+                }
             }
         }
         self.persist(&state);
@@ -582,11 +631,20 @@ impl WorkflowAndFleetEvolver {
                 Some(f) => py_f64(f),
                 None => "None".to_string(),
             };
+            // MEDIUM-5: role/target_scope ride the milestone synergy prompt —
+            // flatten + cap the engine/LLM-supplied fragments.
+            let role_s = sanitize_prompt_text(&o.role, PROMPT_FIELD_CAP);
+            let scope_s = sanitize_prompt_text(&o.target_scope, PROMPT_FIELD_CAP);
             let clue = format!(
                 "[Gen {}] `{}` landed `{}` ({:+.2}% -> {after} tok/s){wf_str}. Re-evaluate orthogonal bottlenecks on top of this new baseline!",
-                state.generation, o.role, o.target_scope, o.speedup_pct
+                state.generation, role_s, scope_s, o.speedup_pct
             );
             state.synergy_clues.push(clue.clone());
+            // Bounded persisted clue window (prompt window: last 6/10).
+            if state.synergy_clues.len() > SYNERGY_CLUE_CAP {
+                let drop = state.synergy_clues.len() - SYNERGY_CLUE_CAP;
+                state.synergy_clues.drain(..drop);
+            }
             Self::record_event(
                 &mut state,
                 "milestone_synergy_evolved",
@@ -609,23 +667,38 @@ impl WorkflowAndFleetEvolver {
                 .filter(|v| v.is_object() && !v.as_object().expect("checked").is_empty());
             if let Some(cc) = call_counts {
                 let cc_obj = cc.as_object().expect("checked object");
-                let dead_now: Vec<String> = cc_obj
-                    .iter()
-                    .filter(|(_, cnt)| int_or_zero(cnt) == 0)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                if !dead_now.is_empty() && dead_now.len() == cc_obj.len() {
+                // Upstream: blacklist only when EVERY reported symbol has 0
+                // calls (`dead_now.len() == cc_obj.len()`).
+                let all_zero = cc_obj.values().all(|cnt| int_or_zero(cnt) == 0);
+                if all_zero {
                     st.dead_hits += 1;
+                    // MEDIUM-5: the keys are engine-supplied — sanitize each
+                    // one (flatten + cap) before it can persist into the ban
+                    // map / `banned_dead_symbols` prompt block; batch-bound
+                    // the harvest so one lying blob cannot blacklist the
+                    // search space in a single shot. Ban reasons embed
+                    // target_scope — sanitize once, same cap.
+                    let scope_s = sanitize_prompt_text(&o.target_scope, PROMPT_FIELD_CAP);
                     let mut added: Vec<String> = Vec::new();
-                    for ds in &dead_now {
-                        if !state.dead_symbols.contains_key(ds) {
-                            state.dead_symbols.insert(
-                                ds.clone(),
-                                format!("0 runtime calls in #{}", o.target_scope),
-                            );
-                            state.dead_order.push(ds.clone());
-                            added.push(ds.clone());
+                    for (k, _) in cc_obj.iter().take(DEAD_SYMBOL_BATCH_CAP) {
+                        let key = sanitize_prompt_text(k, DEAD_SYMBOL_KEY_CAP);
+                        if key.is_empty() || state.dead_symbols.contains_key(&key) {
+                            continue;
                         }
+                        state
+                            .dead_symbols
+                            .insert(key.clone(), format!("0 runtime calls in #{scope_s}"));
+                        state.dead_order.push(key.clone());
+                        added.push(key.clone());
+                    }
+                    // Total bound: evict oldest-inserted bans (HARDENED vs
+                    // upstream's unbounded map; prompt windows read 16/20).
+                    while state.dead_symbols.len() > DEAD_SYMBOL_TOTAL_CAP {
+                        let Some(oldest) = state.dead_order.first().cloned() else {
+                            break;
+                        };
+                        state.dead_order.remove(0);
+                        state.dead_symbols.remove(&oldest);
                     }
                     if !added.is_empty() {
                         state.generation += 1;
@@ -633,10 +706,13 @@ impl WorkflowAndFleetEvolver {
                             "Blacklisted dead symbol(s) {} (0 runtime/capture calls) across all agents.",
                             py_list_repr(&added)
                         );
-                        state.evolved_guardrails.push(format!(
-                            "Dead-Branch Ban: Never edit {} (verified 0 runtime calls).",
-                            py_list_repr(&added)
-                        ));
+                        Self::push_guardrail(
+                            &mut state,
+                            format!(
+                                "Dead-Branch Ban: Never edit {} (verified 0 runtime calls).",
+                                py_list_repr(&added)
+                            ),
+                        );
                         Self::record_event(
                             &mut state,
                             "dead_symbol_blacklisted",
@@ -652,7 +728,7 @@ impl WorkflowAndFleetEvolver {
             {
                 let rule = "Hot-Swap Rule: Keep existing top-level class/function definitions intact; add helpers or mutate methods in-place.";
                 if !state.evolved_guardrails.iter().any(|g| g == rule) {
-                    state.evolved_guardrails.push(rule.to_string());
+                    Self::push_guardrail(&mut state, rule.to_string());
                     state.generation += 1;
                     Self::record_event(
                         &mut state,
