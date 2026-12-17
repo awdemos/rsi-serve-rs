@@ -10,6 +10,8 @@
 //! report carries `api_key_set` (bool) and `missing` (variable names).
 
 use std::collections::BTreeMap;
+use std::io;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -17,9 +19,11 @@ use clap::Args;
 use serde_json::Value;
 
 use rsi_runtime::{
-    accelerator_lock_path, detect_accelerators, detect_engines, disk_free_gb, load_redrsi_env,
+    EnvSource, accelerator_lock_path, detect_accelerators, detect_engines, disk_free_gb,
+    load_redrsi_env_with_provenance,
 };
 
+use crate::commands::sys;
 use crate::doctor_report::{
     AcceleratorLockSection, AcceleratorSection, DiskSection, DoctorReport, EnginePackages,
     EngineSection, LlmApiSection, ModelSection, PythonSection, ReadyForSection,
@@ -74,6 +78,43 @@ fn chain_lookup(env: &BTreeMap<String, String>, chain: &[&str]) -> String {
         }
     }
     String::new()
+}
+
+/// Like [`chain_lookup`], but also reports the trust source of the winning
+/// name: [`EnvSource::Process`] when the process env supplied it,
+/// [`EnvSource::File`] when the cwd `.redrsi.env` did. `None` means no
+/// non-empty value resolved at all. The doctor probe pairs the base URL
+/// with the API key, so it needs provenance — see [`cross_source_refusal`].
+fn chain_lookup_with_source(
+    env: &BTreeMap<String, String>,
+    sources: &BTreeMap<String, EnvSource>,
+    chain: &[&str],
+) -> (String, Option<EnvSource>) {
+    for name in chain {
+        if let Some(value) = env.get(*name)
+            && !value.is_empty()
+        {
+            return (value.clone(), sources.get(*name).copied());
+        }
+    }
+    (String::new(), None)
+}
+
+/// Fixed, non-leaking refusal reason when the base URL and the API key
+/// resolve from DIFFERENT trust sources. A cwd `.redrsi.env` is
+/// attacker-controlled in a cloned repo: pairing a file-supplied base with
+/// a process-env key would turn `doctor --check-api` into Bearer-key
+/// exfiltration to an attacker URL, so the probe is refused outright and
+/// no request is ever sent. Same-source combinations (both process, or
+/// both file) probe exactly as before.
+const CROSS_SOURCE_REFUSAL: &str = "base URL and API key have different sources; refusing to probe";
+
+fn cross_source_refusal(base_source: Option<EnvSource>, key_source: Option<EnvSource>) -> bool {
+    matches!(
+        (base_source, key_source),
+        (Some(EnvSource::File), Some(EnvSource::Process))
+            | (Some(EnvSource::Process), Some(EnvSource::File))
+    )
 }
 
 /// The 8 upstream scenario release identifiers (stable; mirrors
@@ -174,8 +215,11 @@ fn build_report(model_arg: &str, check_api: bool) -> DoctorReport {
     };
 
     // `.redrsi.env` + process-env overlay; values stay inside this function
-    // and are reduced to presence bools / names in the report.
-    let mut env = load_redrsi_env(&repo_root);
+    // and are reduced to presence bools / names in the report. The second
+    // return value tracks WHERE each name resolved from — the probe guard
+    // below refuses to pair a file-supplied endpoint with a process-env
+    // credential (cwd `.redrsi.env` is attacker-controlled in a clone).
+    let (mut env, mut sources) = load_redrsi_env_with_provenance(&repo_root);
     // Upstream visibility (doctor.py:337 + llm_client.py:28): the whole
     // process env feeds the chains and `.redrsi.env` only fills gaps — so
     // every chain name present in the process env wins over the file.
@@ -186,13 +230,13 @@ fn build_report(model_arg: &str, check_api: bool) -> DoctorReport {
     {
         if let Ok(value) = std::env::var(name) {
             env.insert((*name).to_string(), value);
+            sources.insert((*name).to_string(), EnvSource::Process);
         }
     }
-    let api_base = chain_lookup(&env, &BASE_CHAIN)
-        .trim()
-        .trim_end_matches('/')
-        .to_string();
-    let api_key = chain_lookup(&env, &KEY_CHAIN).trim().to_string();
+    let (api_base_raw, base_source) = chain_lookup_with_source(&env, &sources, &BASE_CHAIN);
+    let (api_key_raw, key_source) = chain_lookup_with_source(&env, &sources, &KEY_CHAIN);
+    let api_base = api_base_raw.trim().trim_end_matches('/').to_string();
+    let api_key = api_key_raw.trim().to_string();
     let model = chain_lookup(&env, &MODEL_CHAIN).trim().to_string();
     let has_real_key = !api_key.is_empty() && !PLACEHOLDER_KEYS.contains(&api_key.as_str());
     let is_private_or_local = !api_base.is_empty() && is_private_or_local_url(&api_base);
@@ -215,18 +259,29 @@ fn build_report(model_arg: &str, check_api: bool) -> DoctorReport {
     // otherwise; a probe result is never fabricated. This is sync doctor's
     // only await point: the same single-threaded runtime pattern `start`
     // uses (the CLI has no ambient runtime).
+    //
+    // Security guard (adv-review HIGH): the base URL and the API key must
+    // resolve from the SAME trust source before any outbound request. A
+    // planted cwd `.redrsi.env` supplying the base while the operator's
+    // shell exports the real key would otherwise Bearer-exfil the key to
+    // an attacker URL. Cross-source pairs are marked unreachable with the
+    // fixed, non-leaking reason — the request is never sent.
     let (reachable, reachability_detail) = if check_api && configured {
-        match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt.block_on(rsi_llm::client::probe_api_reachability(
-                &api_base,
-                &api_key,
-                is_private_or_local,
-                rsi_llm::client::PROBE_TIMEOUT,
-            )),
-            Err(_) => (Some(false), "Transport: connection failed".to_string()),
+        if cross_source_refusal(base_source, key_source) {
+            (Some(false), CROSS_SOURCE_REFUSAL.to_string())
+        } else {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt.block_on(rsi_llm::client::probe_api_reachability(
+                    &api_base,
+                    &api_key,
+                    is_private_or_local,
+                    rsi_llm::client::PROBE_TIMEOUT,
+                )),
+                Err(_) => (Some(false), "Transport: connection failed".to_string()),
+            }
         }
     } else {
         (None, String::new())
@@ -254,10 +309,10 @@ fn build_report(model_arg: &str, check_api: bool) -> DoctorReport {
     };
 
     let lock_path = accelerator_lock_path();
-    // M0 approximation: the Rust port has no controller yet that could hold
-    // an `flock` on this file, so existence is the held signal (upstream
-    // does a non-blocking flock; real probing lands with the controller).
-    let lock_held = lock_path.exists();
+    // Real held-probe (adv-review MEDIUM): the lock counts as held only
+    // when a live controller actually holds an `flock` on the file — a
+    // stale lock FILE must never read as held (permanent readiness DoS).
+    let lock_held = accelerator_lock_held(&lock_path);
     let accelerator_lock = AcceleratorLockSection {
         held: lock_held,
         path: lock_path.to_string_lossy().into_owned(),
@@ -349,6 +404,33 @@ fn env_files_found(repo_root: &Path, cwd: &Path) -> Vec<String> {
     push(repo_root.join(".redrsi.env"));
     push(cwd.join(".redrsi.env"));
     out
+}
+
+/// Non-blocking `flock` held-probe for the accelerator lease (same
+/// open + `LOCK_EX|LOCK_NB` pattern the daemon's lease and `stop`'s
+/// release-verify use): absent/unopenable file => not held; a successful
+/// probe => nobody holds it, so release immediately (LOCK_UN) and report
+/// not held; `EWOULDBLOCK` => a live controller holds it. Any other probe
+/// error degrades to "not held" — the readiness gate must never lock up
+/// on a pathological lock file (the DoS this probe replaces).
+fn accelerator_lock_held(path: &Path) -> bool {
+    let Ok(file) = std::fs::OpenOptions::new().append(true).open(path) else {
+        return false;
+    };
+    // SAFETY: `flock(2)` probe on our own fd; contention surfaces as
+    // EWOULDBLOCK via errno. The fd is dropped (releasing the probe lock
+    // if we got it) when `file` goes out of scope.
+    let rc = unsafe { sys::flock(file.as_raw_fd(), sys::LOCK_EX | sys::LOCK_NB) };
+    if rc == 0 {
+        // SAFETY: release the probe lock immediately, mirroring stop's
+        // verify loop (`flock(fd, LOCK_UN)`).
+        unsafe { sys::flock(file.as_raw_fd(), sys::LOCK_UN) };
+        return false;
+    }
+    matches!(
+        io::Error::last_os_error().raw_os_error(),
+        Some(sys::EWOULDBLOCK)
+    )
 }
 
 /// Upstream `_is_private_or_local_url`: localhost / loopback / RFC1918-ish
