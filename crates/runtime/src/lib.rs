@@ -1,6 +1,7 @@
 //! runtime — see docs/PORT_MAP.md
 
 pub mod ablation;
+pub mod async_benchmark;
 pub mod deliverable;
 pub mod device_observer;
 mod envfile;
@@ -13,6 +14,7 @@ pub mod lifecycle;
 mod measurement;
 pub mod operator_probe;
 mod ownership;
+pub mod profiling;
 pub mod quality_retest;
 pub mod retest;
 pub mod seam;
@@ -25,6 +27,11 @@ pub use ablation::{
     AblationError, AccuracySection, BaselineCalibration, BaselineError, BenchmarkSection,
     CalibrationSample, GateResult, GateVerdict, GoldenMode, VERIFY_TIMEOUT, VerifyLosslessOptions,
     VerifyLosslessOutput, assemble_baseline, evaluate_gate, run_verify_lossless,
+};
+pub use async_benchmark::{
+    BenchClock, BenchItem, BenchOutput, BenchRow, BenchTelemetry, MonotonicClock, SpeedBenchmark,
+    WARMUP_LABEL, WarmupPlan, build_inference_request, run_requests, run_speed_benchmark,
+    speed_sample_from_rows,
 };
 pub use deliverable::{
     AcceptedOptimization, DeliverableBoard, DeliverableEngine, DeliverableError, GitDiffSeam,
@@ -78,6 +85,14 @@ pub use operator_probe::{
 pub use ownership::{
     KillSignal, TerminationReport, enable_child_subreaper, os_kill, owned_processes,
     reap_zombie_children, terminate_owned,
+};
+pub use profiling::{
+    DeviceHotspot, EngineRelResolver, FastProfileReport, HardwareHotspots, MAX_STACK_TRACE_BYTES,
+    MAX_TRACE_BYTES, NO_DEVICE_EVENTS_NOTE, PROFILE_WORKLOAD_SCOPE, PyFrame, PyHotpath,
+    StageHotspot, StageWaterfall, TRACE_VALID_CATEGORIES, WaterfallConfig, WaterfallMeasurement,
+    attribute_python_stacks, attribute_stage_hotspots, hardware_hotspots, hardware_profile_request,
+    load_trace_document, load_trace_events, measure_stage_waterfall, parse_py_frame,
+    profile_activities, stack_profile_request,
 };
 pub use quality_retest::{
     INSTRUCTION, PairedCycle, QualityConfig, QualityEngine, QualityEngineFactory, QualityError,
