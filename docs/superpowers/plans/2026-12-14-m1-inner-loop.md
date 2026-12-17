@@ -10,7 +10,7 @@
 
 **Spec:** docs/superpowers/specs/2026-12-14-rsi-serve-rs-design.md (approved; M1 = "inner loop" milestone row)
 
-**Upstream reference (READ-ONLY):** /var/home/a/code/RedRSI-Serve. Golden captures for new fixtures go to `fixtures/` in this repo (append-only; never edit M0 fixtures).
+**Upstream reference (READ-ONLY):** <UPSTREAM>. Golden captures for new fixtures go to `fixtures/` in this repo (append-only; never edit M0 fixtures).
 
 ## Global Constraints
 

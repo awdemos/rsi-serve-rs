@@ -13,7 +13,7 @@ subcommand shape. The Rust repo ships its own AGENTS.md; the binary is named
 `rsi-serve` (the Python repo remains the canonical home of the original protocol —
 no compatibility wrapper).
 
-Upstream reference: /var/home/a/code/RedRSI-Serve (read-only during this work; tests/
+Upstream reference: <UPSTREAM> (read-only during this work; tests/
 and engines/verify_lossless.py there are golden and never modified).
 
 ## Goals

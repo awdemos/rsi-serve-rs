@@ -10,7 +10,7 @@
 
 **Spec:** docs/superpowers/specs/2026-12-14-rsi-serve-rs-design.md
 
-**Upstream reference (READ-ONLY):** /var/home/a/code/RedRSI-Serve. Golden fixtures are captured from it at /var/home/a/.hermes/cache/scratch/{board_golden.json,doctor_golden.json}. Never modify the upstream repo.
+**Upstream reference (READ-ONLY):** <UPSTREAM>. Golden fixtures are captured from it at <SCRATCH>/{board_golden.json,doctor_golden.json}. Never modify the upstream repo.
 
 ## Global Constraints
 
@@ -62,7 +62,7 @@
 - Produces: `pub fn assert_schema_match(got: &serde_json::Value, golden: &serde_json::Value) -> Result<(), String>` — recursive: objects must have identical key sets; arrays must have equal length and every element of `got` matched against golden[0] as prototype **only if** golden array is non-empty (empty golden arrays: length equality only); every pair of corresponding values must have the same JSON type tag (string/number/bool/null/object/array); numbers compare as f64 loosely (int vs float tag mismatch is ALLOWED for numbers — JSON has one number type). Returns Err with a dotted path on first mismatch (e.g. `gpu_lock.holder: expected string, got object`).
 - Also: `pub fn load_fixture(name: &str) -> serde_json::Value`.
 
-- [ ] **Step 1:** Copy goldens: `cp /var/home/a/.hermes/cache/scratch/board_golden.json /var/home/a/.hermes/cache/scratch/doctor_golden.json fixtures/`. Verify `python3 -c "import json;[json.load(open(f)) for f in ['fixtures/board_golden.json','fixtures/doctor_golden.json']]"` passes.
+- [ ] **Step 1:** Copy goldens: `cp <SCRATCH>/board_golden.json <SCRATCH>/doctor_golden.json fixtures/`. Verify `python3 -c "import json;[json.load(open(f)) for f in ['fixtures/board_golden.json','fixtures/doctor_golden.json']]"` passes.
 - [ ] **Step 2:** Write failing tests in `crates/parity/tests/parity.rs`:
   - `identical_objects_pass`: `assert_schema_match(&json!({"a":1,"b":"x"}), &same)` → Ok.
   - `missing_key_fails`: golden has `a`, got lacks it → Err containing `"a"`.
@@ -158,7 +158,7 @@
 
 **Interfaces:** none (docs).
 
-- [ ] **Step 1:** `docs/PORT_MAP.md`: table mapping every upstream module (`redrsi_serve/*.py`, `redrsi_serve/{governance,orchestration,runtime}/*.py`, `engines/run_3way_ablation.py`, top-level `redrsi-serve`, `tests/*`) → Rust crate/module or "stays Python" per spec resolutions. Derive the module list with `find /var/home/a/code/RedRSI-Serve/redrsi_serve -name '*.py'`.
+- [ ] **Step 1:** `docs/PORT_MAP.md`: table mapping every upstream module (`redrsi_serve/*.py`, `redrsi_serve/{governance,orchestration,runtime}/*.py`, `engines/run_3way_ablation.py`, top-level `redrsi-serve`, `tests/*`) → Rust crate/module or "stays Python" per spec resolutions. Derive the module list with `find <UPSTREAM>/redrsi_serve -name '*.py'`.
 - [ ] **Step 2:** `README.md`: what it is (one paragraph + link to spec), build (`cargo build --release`), verify (`./scripts/check.sh`), demo (`cargo run -q -p cli -- demo --once`), status (M0 of M0–M4, milestone table from spec).
 - [ ] **Step 3:** `AGENTS.md`: reproduction protocol for agents — Step 0 `./scripts/check.sh`; Step 1 `rsi-serve doctor --json` (read `recommended_mode`); Step 2 `rsi-serve demo --once` + read `runs/latest/shared_board.json`; guardrails: never edit `fixtures/`, never modify upstream repo, report only numbers read from artifacts.
 - [ ] **Step 4:** `./scripts/check.sh` → PASS. Commit: `docs: AGENTS.md, PORT_MAP.md, README for M0`.

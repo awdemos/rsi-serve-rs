@@ -2,9 +2,9 @@
 
 Authority: [design spec](superpowers/specs/2026-12-14-rsi-serve-rs-design.md) (incl. its
 *Builder-check resolutions*, settled 2026-12-14). Upstream reference:
-`/var/home/a/code/RedRSI-Serve` — **read-only**, never modified from this repo.
+`<UPSTREAM>` — **read-only**, never modified from this repo.
 
-Module list derived with `find /var/home/a/code/RedRSI-Serve/redrsi_serve -name '*.py'`
+Module list derived with `find <UPSTREAM>/redrsi_serve -name '*.py'`
 (56 files) plus the engine-side artifacts, the top-level `redrsi-serve` script, and
 `tests/*`. Every upstream unit below is mapped.
 
@@ -259,7 +259,7 @@ live paths). Review carry-forwards the docs must track until fixed:
 
 ## 7. Upstream tests (appendix — all 24)
 
-`find /var/home/a/code/RedRSI-Serve/tests -name '*.py'` returns **24** files (the design
+`find <UPSTREAM>/tests -name '*.py'` returns **24** files (the design
 doc says "25"; actual count wins). None is ported file-by-file; each file's *intent* is
 covered by Rust tests + golden fixtures (`rsi-parity` gate), with the full intent sweep
 scheduled for M4.

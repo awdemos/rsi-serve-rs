@@ -1,5 +1,6 @@
 /target
 /runs
+/.cargo/
 .worktrees/
 *.tmp
 .superpowers/
