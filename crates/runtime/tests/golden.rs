@@ -18,7 +18,7 @@ use std::sync::Mutex;
 use rsi_runtime::golden::{
     GateOutcome, GoldenInput, GoldenState, WorkloadContract, calibrate_tolerances,
     compute_tf_divergence, load_reference_pack, lock_verified_golden_reference,
-    run_golden_accuracy, save_reference_pack,
+    pack_payload_digest, run_golden_accuracy, save_reference_pack,
 };
 use rsi_runtime::seam::{
     HttpSeam, InferBatch, InferResult, InferenceSeam, SeamError, build_sglang_payload,
@@ -984,6 +984,196 @@ fn lock_validation_write_refuses_symlink() {
         &run,
     )
     .unwrap_err();
+    assert!(err.message.contains("symlink"), "{}", err.message);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "intact");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+// ---------------------------------------------------------------------------
+// M2-B T4 (HIGH-2): external digest anchoring + bounded tolerances.
+// The in-file sha256 is self-attested (pack + sha in one attacker-writable
+// file); load must additionally verify a save-time sidecar pin and refuse
+// unbounded/hostile tolerance triples.
+// ---------------------------------------------------------------------------
+
+fn anchor_path(pack: &std::path::Path) -> std::path::PathBuf {
+    let mut s = pack.as_os_str().to_os_string();
+    s.push(".sha256");
+    std::path::PathBuf::from(s)
+}
+
+#[test]
+fn pack_save_writes_external_digest_anchor() {
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let pack = td.join("reference.json");
+    let state = state_one();
+    let sha = save_reference_pack(&ctx(&model, "reference"), &state, &pack).unwrap();
+    let anchor = std::fs::read_to_string(anchor_path(&pack)).unwrap();
+    assert_eq!(anchor.trim(), sha);
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn pack_load_rejects_self_attested_pack_without_anchor() {
+    // A pack whose only integrity claim lives inside itself is exactly the
+    // HIGH-2 hole: tamper + recompute passes trivially. No sidecar → reject.
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let pack = td.join("reference.json");
+    let state = state_one();
+    save_reference_pack(&ctx(&model, "reference"), &state, &pack).unwrap();
+    std::fs::remove_file(anchor_path(&pack)).unwrap();
+    let mut st = GoldenState::default();
+    let err = load_reference_pack(&ctx(&model, "reference"), &mut st, &pack).unwrap_err();
+    assert_eq!(
+        err.message,
+        "Reference pack lacks external digest anchor (self-attested)"
+    );
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn pack_load_rejects_stale_anchor_after_recomputed_payload() {
+    // The review's attack: mutate `payload.tolerances`, recompute the
+    // document sha with the same canonical form (identity copied verbatim),
+    // reload — the stale sidecar pin must catch it even though the
+    // in-file digest is self-consistent again.
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let pack = td.join("reference.json");
+    let state = state_one();
+    save_reference_pack(&ctx(&model, "reference"), &state, &pack).unwrap();
+
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pack).unwrap()).unwrap();
+    doc["payload"]["tolerances"] = serde_json::json!([1e9, 1e9, 1e9]);
+    let payload = doc["payload"].clone();
+    doc["sha256"] = serde_json::json!(pack_payload_digest(&payload));
+    std::fs::write(&pack, serde_json::to_string(&doc).unwrap()).unwrap();
+
+    let mut st = GoldenState::default();
+    let err = load_reference_pack(&ctx(&model, "reference"), &mut st, &pack).unwrap_err();
+    assert_eq!(err.message, "Reference pack digest anchor mismatch");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn pack_load_rejects_hostile_tolerances_even_when_fully_anchored() {
+    // Self-consistent hostile pack (digest + sidecar valid, identity copied
+    // from the legitimate model dir): the tolerance ceiling is the last
+    // line of defense for the Level-2 Δp screen and must reject.
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let pack = td.join("reference.json");
+    let mut hostile = state_one();
+    hostile.tol_mean_p_diff = 1e9;
+    hostile.tol_p95_p_diff = 1e9;
+    hostile.tol_w_kl = 1e9;
+    save_reference_pack(&ctx(&model, "reference"), &hostile, &pack).unwrap();
+    let mut st = GoldenState::default();
+    let err = load_reference_pack(&ctx(&model, "reference"), &mut st, &pack).unwrap_err();
+    assert_eq!(err.message, "Reference pack tolerances out of bounds");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn pack_tolerances_bounded_shape_and_ceiling() {
+    // Count cap + value ranges: exactly 3 finite numbers within
+    // 10× the calibration floors (0.25 / 0.95 / 0.25); the ceiling itself
+    // loads, anything beyond is refused. Missing `tolerances` keeps the
+    // documented default (upstream would KeyError — port deviation).
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let pack = td.join("reference.json");
+
+    // At-ceiling triple loads.
+    let at_ceiling = GoldenState {
+        tol_mean_p_diff: 0.25,
+        tol_p95_p_diff: 0.95,
+        tol_w_kl: 0.25,
+        ..state_one()
+    };
+    save_reference_pack(&ctx(&model, "reference"), &at_ceiling, &pack).unwrap();
+    let mut st = GoldenState::default();
+    load_reference_pack(&ctx(&model, "reference"), &mut st, &pack).unwrap();
+    assert_eq!(st.tol_p95_p_diff, 0.95);
+
+    // One slot over its ceiling → reject (mean 0.2500001).
+    let over = GoldenState {
+        tol_mean_p_diff: 0.2500001,
+        ..at_ceiling.clone()
+    };
+    save_reference_pack(&ctx(&model, "reference"), &over, &pack).unwrap();
+    let mut st2 = GoldenState::default();
+    let err = load_reference_pack(&ctx(&model, "reference"), &mut st2, &pack).unwrap_err();
+    assert_eq!(err.message, "Reference pack tolerances out of bounds");
+
+    // Non-positive slot → reject (a zero/negative tol would brick the
+    // screen fail-closed but still steers the gate; floors are ≥ 0.025).
+    let zero = GoldenState {
+        tol_w_kl: 0.0,
+        ..at_ceiling.clone()
+    };
+    save_reference_pack(&ctx(&model, "reference"), &zero, &pack).unwrap();
+    let mut st3 = GoldenState::default();
+    let err = load_reference_pack(&ctx(&model, "reference"), &mut st3, &pack).unwrap_err();
+    assert_eq!(err.message, "Reference pack tolerances out of bounds");
+
+    // Wrong count / non-numeric → same typed rejection (rewrite the raw
+    // document; the anchor is refreshed so the shape check is what fires).
+    for bad_tol in [
+        serde_json::json!([0.1, 0.2]),
+        serde_json::json!([0.1, 0.2, "x"]),
+    ] {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&pack).unwrap()).unwrap();
+        doc["payload"]["tolerances"] = bad_tol.clone();
+        let payload = doc["payload"].clone();
+        doc["sha256"] = serde_json::json!(pack_payload_digest(&payload));
+        std::fs::write(&pack, serde_json::to_string(&doc).unwrap()).unwrap();
+        std::fs::write(anchor_path(&pack), pack_payload_digest(&payload)).unwrap();
+        let mut st4 = GoldenState::default();
+        let err = load_reference_pack(&ctx(&model, "reference"), &mut st4, &pack).unwrap_err();
+        assert_eq!(
+            err.message, "Reference pack tolerances out of bounds",
+            "{bad_tol}"
+        );
+    }
+
+    // Missing key entirely → defaults survive (documented deviation).
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pack).unwrap()).unwrap();
+    doc["payload"].as_object_mut().unwrap().remove("tolerances");
+    let payload = doc["payload"].clone();
+    doc["sha256"] = serde_json::json!(pack_payload_digest(&payload));
+    std::fs::write(&pack, serde_json::to_string(&doc).unwrap()).unwrap();
+    std::fs::write(anchor_path(&pack), pack_payload_digest(&payload)).unwrap();
+    let mut st5 = GoldenState {
+        tol_mean_p_diff: 0.5,
+        ..Default::default()
+    };
+    load_reference_pack(&ctx(&model, "reference"), &mut st5, &pack).unwrap();
+    assert_eq!(
+        (st5.tol_mean_p_diff, st5.tol_p95_p_diff, st5.tol_w_kl),
+        (0.5, 0.095, 0.025),
+        "missing tolerances must leave the pre-load state untouched"
+    );
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn pack_anchor_write_refuses_planted_symlink() {
+    // The sidecar is a new run-dir write sink: it must take the same
+    // symlink-resistant path as the pack itself (MEDIUM-2 pattern).
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let pack = td.join("reference.json");
+    let victim = td.join("victim.txt");
+    std::fs::write(&victim, "intact").unwrap();
+    std::os::unix::fs::symlink(&victim, anchor_path(&pack)).unwrap();
+    let state = state_one();
+    let err = save_reference_pack(&ctx(&model, "reference"), &state, &pack).unwrap_err();
     assert!(err.message.contains("symlink"), "{}", err.message);
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "intact");
     drop(std::fs::remove_dir_all(&td));

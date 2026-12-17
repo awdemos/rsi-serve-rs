@@ -472,3 +472,26 @@ impl RealHookChannel {
         Ok(HookReply { ok, info })
     }
 }
+
+/// M2-B T4: bind a [`RealHookChannel`] to a LIVE engine lifecycle — the
+/// one construction point T4 lands so transactions stop hardcoding
+/// `ScriptedHookChannel`. The generation MUST equal the engine's
+/// `OPEN_RSI_ENGINE_GENERATION` (the lifecycle injects `generation_id()`
+/// into every boot's env, lifecycle.rs), or every non-ping action rejects
+/// engine-side (T5 concern); `run_dir` + `spec.port` are the channel's
+/// handshake dir and admin endpoint.
+///
+/// Deviation note: upstream builds the channel inside the hot-swap mixin
+/// from the live engine object; here the lifecycle owns boot identity, so
+/// the helper takes it. Callers that boot with `hooks = None` (e.g.
+/// `disable_hot_runtime`) must construct the channel AFTER boot so the
+/// generation exists.
+pub fn real_hook_channel_for_lifecycle(
+    lifecycle: &crate::lifecycle::EngineLifecycle,
+) -> RealHookChannel {
+    RealHookChannel::new(RealHookChannelConfig {
+        run_dir: lifecycle.spec.run_dir.clone(),
+        port: lifecycle.spec.port,
+        generation: lifecycle.generation_id().to_owned(),
+    })
+}

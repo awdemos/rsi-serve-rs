@@ -1715,3 +1715,132 @@ fn _assert_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Mutex<MockEvalScript>>();
 }
+
+// ---------------------------------------------------------------------------
+// M2-B T4 (T12 minor): the role-boundary gate classifies with the adapter's
+// REAL hook-channel flag (upstream `getattr(eng, "_hook_supported", True)`),
+// not the old `true` hardcode.
+// ---------------------------------------------------------------------------
+
+/// [`rsi_scheduler::EngineAdapter`] wrapper that delegates to the mock but
+/// reports a dead hot control channel (the real adapters' state comes from
+/// the live engine; the mock default stays `true`).
+struct NoHotChannelAdapter {
+    inner: MockEngineAdapter,
+}
+
+impl rsi_scheduler::EngineAdapter for NoHotChannelAdapter {
+    fn engine_kind(&self) -> &str {
+        self.inner.engine_kind()
+    }
+    fn apply_patch(
+        &self,
+        req: &PatchRequest,
+    ) -> Result<rsi_scheduler::ApplyOutcome, rsi_scheduler::ApplyError> {
+        self.inner.apply_patch(req)
+    }
+    fn evaluate(
+        &self,
+        req: &PatchRequest,
+    ) -> Result<rsi_scheduler::EvalOutcome, rsi_scheduler::EvalError> {
+        self.inner.evaluate(req)
+    }
+    fn hot_channel_active(&self) -> bool {
+        false
+    }
+}
+
+/// A pure source edit classifies HOT when the channel is live, but a
+/// hook-less engine can only serve it via cold restart — the fast-eval
+/// role-boundary gate must fire with the `hot_channel_inactive` blocker.
+#[tokio::test]
+async fn fast_eval_role_boundary_uses_adapter_hot_channel_flag() {
+    let h = Harness::new("hotchan-off", true);
+    // Dedicated scheduler with NO fixture: if the gate fails to fire the
+    // round reaches submit and comes back a plain Rejected instead.
+    let sched = Arc::new(CentralScheduler::new(
+        Arc::new(NoHotChannelAdapter {
+            inner: MockEngineAdapter::new(h.scenario.tree.clone()),
+        }),
+        SchedulerConfig::default(),
+    ));
+    sched.start();
+    let proposal = json!({
+        "summary": "hot-only edit under a dead control channel",
+        "search_replace_blocks": [{
+            "file": "srt/layers/attention/flash_decode.py",
+            "symbol": "forward",
+            "search": "    # rsi-mock-anchor-kernel_attn\n",
+            "replace": "    # rsi-mock-rev-nochannel\n"
+        }]
+    });
+    let llm = llm_with(vec![proposal.clone(), proposal.clone(), proposal.clone()]);
+    let runner = rsi_team::workflow::ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: "agent_kernel_attn".to_string(),
+        role: "kernel_attn".to_string(),
+        mission: "mock mission for kernel_attn".to_string(),
+        llm,
+        scheduler: sched,
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("blocked is not an error");
+    assert_eq!(outcome.kind, RoundKind::PreflightBlocked);
+    let req = outcome.request.expect("request recorded");
+    // Undeclared tier backfilled from the classification: no live channel
+    // means every source edit is cold.
+    assert_eq!(req.declared_eval_tier, "cold_restart");
+    let fb = runner.last_feedback();
+    assert!(
+        fb.contains("Fast-Eval Role Boundary") && fb.contains("hot_channel_inactive"),
+        "feedback must cite the role boundary + the dead-channel blocker, got: {fb}"
+    );
+}
+
+/// Mirror direction: the identical edit passes preflight on the default
+/// (channel-live) adapter — proving the flag, not the proposal, decides.
+#[tokio::test]
+async fn fast_eval_role_boundary_passes_with_live_channel_adapter() {
+    let h = Harness::new("hotchan-on", true);
+    let proposal = json!({
+        "summary": "hot-only edit with a live control channel",
+        "search_replace_blocks": [{
+            "file": "srt/layers/attention/flash_decode.py",
+            "symbol": "forward",
+            "search": "    # rsi-mock-anchor-kernel_attn\n",
+            "replace": "    # rsi-mock-rev-nochannel\n"
+        }]
+    });
+    let sched = Arc::new(CentralScheduler::new(
+        Arc::new(MockEngineAdapter::new(h.scenario.tree.clone())),
+        SchedulerConfig::default(),
+    ));
+    sched.start();
+    let llm = llm_with(vec![proposal.clone()]);
+    let runner = rsi_team::workflow::ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: "agent_kernel_attn".to_string(),
+        role: "kernel_attn".to_string(),
+        mission: "mock mission for kernel_attn".to_string(),
+        llm,
+        scheduler: sched,
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("round succeeds");
+    assert_ne!(
+        outcome.kind,
+        RoundKind::PreflightBlocked,
+        "a live channel must not trigger the cold-channel blocker: {:?}",
+        outcome.kind
+    );
+}

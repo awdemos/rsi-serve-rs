@@ -190,7 +190,7 @@ Source of truth: `.superpowers/sdd/2026-12-14-m1-inner-loop/task-6-review.md` §
 4. **Tier / topology preflight gates** — **DONE (M2 Task 12, `dc8286a`, 5 tests)**:
    tier-contract, fast-eval role-boundary, and topology-memory-coupling gates ported
    from `nested_workflow.py:322-372` w/ upstream reason strings; carries the
-   `hot_channel_active` hardcode tracked in §6.5.
+   `hot_channel_active` hardcode tracked in §6.5 (resolved by M2-B T4 — real adapter flag).
 5. **Hotspot name/share fallback chains** — `crates/board/src/types.rs:201` +
    `crates/team/src/autoscale.rs:575`: the `name|kernel` and
    `share|cuda_time_pct|device_time_pct|5.0` fallbacks exist but cannot fire in M1
@@ -240,12 +240,22 @@ live paths). Review carry-forwards the docs must track until fixed:
   formula. Fully latent (any non-empty `peer_hosts` raises "deferred" before the boot
   loop), but **must** be fixed in M2-B's 2-node vLLM work or worker-count verification
   will reject valid boots.
-- **T12 minor** (`crates/team/src/workflow.rs:916-922`): `hot_channel_active=true`
-  hardcoded until the real adapter hook-support flag is wired — the role-boundary gate
-  over-fires for hook-less engines vs upstream (matches upstream's `getattr(..., True)`
-  default when the attribute is absent; in-code marker present). Also
+- **T12 minor** (`crates/team/src/workflow.rs:916-922`): **DONE (M2-B T4)** —
+  `EngineAdapter::hot_channel_active()` (default `true` = upstream `getattr(..., True)`
+  default) replaces the hardcode; `validate_candidate` classifies with the adapter's real
+  flag (dead channel → cold-restart + `hot_channel_inactive` blocker, 2 tests). Also
   `current_launch_map` tp_size projection (`workflow.rs:988-996`) → full launch dict
   when M2-B launch-cfg lands.
+- **T4 → T9 verdict-honesty note**: the golden gate now fires in the transaction accept
+  path (`GoldenGate`/`GoldenGateMeasurements`, HIGH-1) and reference packs are externally
+  anchored (`<pack>.sha256` sidecar + bounded tolerances, HIGH-2), but the board/golden
+  schemas carry NO `lossless_verified` field (upstream uses the string only as a gate
+  reason, `evaluation.py:515`) — schemas intentionally unchanged. T9 must stamp
+  lossless verification at the journal/verdict sinks from `GoldenGateMeasurements::
+  pack_sha()` + the gate verdict, enforce `record_attempt` parity-flag rejection
+  (HIGH-1 bullet 1), and treat `accepted_ledger` as untrusted until then. Full pack
+  authenticity (pin rewrite by a run-dir-write attacker) needs an out-of-band anchor
+  (M3+); see `golden.rs` module doc.
 - **T6 Lows**: `decode_chunked` chunk-size `size + 2` overflow on release (hostile
   loopback engine only) → `checked_add` + size cap; four untested golden-gate branches
   (≥3-stable re-lock failure, initial Golden pass 2, incomplete workload, empty

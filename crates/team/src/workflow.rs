@@ -936,10 +936,11 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
 
         // --- Engine-tier contract (upstream :322-343) -----------------------
         // `hot_active` mirrors upstream `getattr(eng, "_hook_supported",
-        // True) or getattr(eng, "_vllm_control_enabled", False)`: the port's
-        // `EngineAdapter` does not expose hook-support introspection yet
-        // (it arrives with the transaction trait), so the Python default —
-        // channel active — applies. Wire the adapter flag here when it lands.
+        // True) or getattr(eng, "_vllm_control_enabled", False)`: since
+        // M2-B T4 the adapter exposes the real flag
+        // (`EngineAdapter::hot_channel_active`, default `true` = the Python
+        // attribute-absent default), so a hook-less engine classifies every
+        // candidate cold instead of over-firing hot tiers.
         // `runtime_context`/`candidate_sources` stay `None` until the board
         // carries runtime caps and the ACL hygiene step returns sanitized
         // sources; classification then rests on the deterministic
@@ -950,7 +951,7 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
             self.scheduler.engine_kind(),
             None,
             None,
-            true,
+            self.scheduler.hot_channel_active(),
         );
         let (ok_tier, tier_err) =
             rsi_runtime::taxonomy::verify_submission_eval_tier_contract(req, &cls, false);
