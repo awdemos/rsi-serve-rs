@@ -805,6 +805,227 @@ fn tui_sanitizes_control_chars_from_hostile_board() {
     );
 }
 
+/// CF1 (task-10-review §7): the bare FOREGROUND controller (no `--daemon`,
+/// no `--__worker`) must take the accelerator lease too — upstream
+/// dispatches every controller mode through `_run_controller_foreground`,
+/// which flocks before anything else (run.py:64-70). A contended second
+/// foreground start exits nonzero with the exact upstream rejection string
+/// and never touches the run dir.
+#[test]
+fn foreground_start_contended_second_rejected_exact_string() {
+    let tmp = TempDir::new("fg-flock");
+    let lock_dir = tmp.lock_dir();
+
+    // Controller A: long FOREGROUND run (synchronous contract kept) holding
+    // the lease. The baseline line prints only after the flock is taken.
+    let a_log = tmp.path().join("a.log");
+    let a_log_file = fs::File::create(&a_log).expect("create worker A log");
+    let mut a = rsi_serve();
+    let mut a_child: Child = a
+        .current_dir(tmp.path())
+        .args([
+            "start",
+            "--mock-engine",
+            "--rounds",
+            "400",
+            "--runs-root",
+            "runs",
+            "--run-dir",
+            "runs/runA",
+        ])
+        .env("TMPDIR", &lock_dir)
+        .stdout(Stdio::from(a_log_file.try_clone().expect("clone log")))
+        .stderr(Stdio::from(a_log_file))
+        .spawn()
+        .expect("spawn foreground worker A");
+    wait_until(
+        Duration::from_secs(60),
+        "foreground worker A to hold the lease",
+        || {
+            fs::read_to_string(&a_log)
+                .map(|t| t.contains("Baseline locked!"))
+                .unwrap_or(false)
+        },
+    );
+
+    // Controller B: second FOREGROUND start — exact upstream rejection +
+    // nonzero exit, rejection before run-dir creation (upstream flocks at
+    // :64-70, mkdir at :71).
+    let mut b = rsi_serve();
+    let out: Output = b
+        .current_dir(tmp.path())
+        .args([
+            "start",
+            "--mock-engine",
+            "--rounds",
+            "1",
+            "--runs-root",
+            "runs",
+            "--run-dir",
+            "runs/runB",
+        ])
+        .env("TMPDIR", &lock_dir)
+        .output()
+        .expect("spawn foreground worker B");
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "contended foreground start must exit nonzero (never exit-0-silent)"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Another rsi-serve controller owns this pod's accelerators"),
+        "exact upstream rejection string required, got: {stderr}"
+    );
+    assert!(
+        !tmp.path().join("runs/runB").exists(),
+        "foreground lease rejection must precede run-dir creation"
+    );
+
+    // Cleanup: A is our child; kill it so the lease drops.
+    let _ = a_child.kill();
+    let _ = a_child.wait();
+}
+
+/// F1 (task-10-review): an explicit `--run-dir` is canonicalized, and
+/// `runs/latest` links the NAMED run dir deterministically (upstream
+/// `_update_latest_symlink`, run.py:39-48) — a newer-mtime decoy dir must
+/// never win the link.
+#[test]
+fn explicit_run_dir_canonicalized_latest_links_named_dir() {
+    let tmp = TempDir::new("rundir-f1");
+    let lock_dir = tmp.lock_dir();
+    let runs = tmp.path().join("runs");
+    let named = runs.join("older");
+    fs::create_dir_all(&named).expect("named run dir");
+    fs::write(
+        named.join("shared_board.json"),
+        "{\"status\": \"initializing\"}",
+    )
+    .expect("named board");
+
+    // Decoy: strictly newer mtime than the named dir — the M0
+    // newest-mtime scan would point `latest` here instead.
+    let decoy = runs.join("zzz-decoy");
+    fs::create_dir_all(&decoy).expect("decoy dir");
+
+    let mut cmd = rsi_serve();
+    let out = cmd
+        .current_dir(tmp.path())
+        .args([
+            "start",
+            "--mock-engine",
+            "--rounds",
+            "1",
+            "--daemon",
+            "--runs-root",
+            "runs",
+            "--run-dir",
+            "runs/older",
+        ])
+        .env("TMPDIR", &lock_dir)
+        .output()
+        .expect("spawn start --daemon --run-dir");
+    assert!(
+        out.status.success(),
+        "start must exit 0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let canon = fs::canonicalize(&named).expect("canonical named dir");
+    assert!(
+        stdout.contains(&canon.display().to_string()),
+        "banner must print the CANONICALIZED absolute run dir (upstream resolve()): {stdout}"
+    );
+
+    // runs/latest -> the NAMED dir (absolute), not the newer decoy.
+    let latest = runs.join("latest");
+    assert!(latest.is_symlink(), "runs/latest must be a symlink");
+    assert_eq!(
+        fs::canonicalize(&latest).unwrap(),
+        canon,
+        "latest must link the NAMED run dir deterministically"
+    );
+    assert_ne!(
+        fs::canonicalize(&latest).unwrap(),
+        fs::canonicalize(&decoy).unwrap(),
+        "a newer-mtime dir must not hijack latest"
+    );
+
+    // The worker ran in the NAMED dir: it finalizes there (rounds=1).
+    let pid = daemon_pid(&stdout);
+    wait_until(Duration::from_secs(60), "named run to finalize", || {
+        read_board(&named)["status"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("stopped"))
+    });
+    assert!(
+        named.join("daemon.pid").is_file(),
+        "the worker must materialize in the named run dir"
+    );
+    let _ = pid;
+}
+
+/// web.pid stop leg: the second pidfile slot (upstream cmd_stop
+/// ("web observatory", "web.pid")) goes through the SAME identity-verified
+/// path — a live process whose argv carries the run dir is signalled and
+/// its pidfile cleaned; a foreign process is not.
+#[test]
+fn stop_signals_web_pid_with_identity_check() {
+    let tmp = TempDir::new("webpid");
+    let lock_dir = tmp.lock_dir();
+    let runs = tmp.path().join("runs");
+    let run_dir = runs.join("web-run");
+    fs::create_dir_all(&run_dir).expect("run dir");
+    fs::write(
+        run_dir.join("shared_board.json"),
+        "{\"status\": \"initializing\"}",
+    )
+    .expect("board");
+    let abs_run = fs::canonicalize(&run_dir).unwrap();
+    std::os::unix::fs::symlink(&abs_run, runs.join("latest")).expect("latest link");
+
+    // A live process occupying the web.pid slot. `sh` forks+waits (no
+    // exec), so its cmdline keeps the run-dir token — the exact-match
+    // needle the identity check uses.
+    let mut web = Command::new("sh")
+        .args(["-c", "sleep 30 & wait", "--", abs_run.to_str().unwrap()])
+        .spawn()
+        .expect("spawn web stand-in");
+    let web_pid = web.id();
+    fs::write(run_dir.join("web.pid"), format!("{web_pid}\n")).expect("web.pid");
+
+    let mut stop_cmd = rsi_serve();
+    let out = stop_cmd
+        .current_dir(tmp.path())
+        .arg("stop")
+        .env("TMPDIR", &lock_dir)
+        .output()
+        .expect("spawn rsi-serve stop");
+    wait_until(Duration::from_secs(10), "web stand-in to exit", || {
+        !pid_alive(web_pid)
+    });
+    let _ = web.kill();
+    let _ = web.wait();
+
+    assert!(
+        out.status.success(),
+        "web.pid stop must exit 0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "Sent SIGTERM to rsi-serve web observatory PID {web_pid}"
+        )),
+        "stop must signal the web.pid process with the upstream label: {stdout}"
+    );
+    assert!(
+        !run_dir.join("web.pid").exists(),
+        "stop must clean the web pidfile once it exits"
+    );
+}
+
 /// MEDIUM: `start --daemon` must refuse a symlinked daemon.log instead of
 /// appending the whole controller log into an arbitrary victim file.
 #[test]

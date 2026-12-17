@@ -35,16 +35,24 @@
 //!   runs synchronously in the foreground (see the dispatch comment in
 //!   `run`).
 //!
+//! M2-B T3 closeout (task-10-review CF1/F1): the accelerator lease is now
+//! taken in ALL controller modes — bare foreground `start` included,
+//! matching upstream, which dispatches every non-detach mode through
+//! `_run_controller_foreground` (run.py:64-70) and flocks before any
+//! run-dir work. A contended start exits nonzero with the exact upstream
+//! rejection string; the M1 synchronous-foreground contract is unchanged
+//! (mock rounds are short-lived, so holding the lease costs nothing).
+//! Explicit `--run-dir` is canonicalized and `runs/latest` links the NAMED
+//! run dir deterministically (`link_latest_run`, upstream
+//! `_update_latest_symlink` run.py:39-48) instead of the M0 newest-mtime
+//! scan.
+//!
 //! Deviations from upstream (documented in the task report):
 //! - No baseline probe: the mock "baseline" is the scripted 1000 tok/s
 //!   (upstream measures a real cold-start + fast-probe pair).
 //! - No git journal/commit hooks (M0 guardrail: internal git invocations
 //!   would need `-c core.hooksPath=`; the mock lifecycle never touches git).
 //! - No `baseline_initialization.json` / deliverable export (M2+).
-//! - `runs/latest` uses the M0 writer's symlink helper (newest-mtime dir).
-//! - The bare foreground controller skips the accelerator lease (M1 e2e
-//!   suite runs controllers concurrently; the lease is the daemon-worker
-//!   contract `stop` verifies — upstream flocks in both modes).
 //! - The post-spawn TUI attach (`!daemon && isatty`, upstream :428-430)
 //!   has no separate trigger here: foreground IS the attached view and
 //!   `rsi-serve tui` is the parity attach tool.
@@ -62,7 +70,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Args;
-use rsi_board::{LiveBoard, ensure_latest_link, write_atomic};
+use rsi_board::{LiveBoard, write_atomic};
+
+use super::link_latest_run;
 use rsi_llm::{FixtureClient, FixtureReply};
 use rsi_runtime::{accelerator_lock_path, enable_child_subreaper, reap_zombie_children};
 use rsi_scheduler::{CentralScheduler, MockEngineAdapter, SchedulerConfig};
@@ -142,9 +152,11 @@ pub fn run(args: StartArgs) -> ExitCode {
         };
     }
     // Controller prelude (upstream _run_controller_foreground :51-74):
-    // subreaper prctl for every controller; the accelerator lease for the
-    // daemonized worker only (documented deviation above).
-    let lease = match controller_lease(&args) {
+    // subreaper prctl for every controller, then the pod-wide accelerator
+    // lease — ALL controller modes (M2-B T3/CF1: upstream flocks in every
+    // mode, run.py:64-70; a contended start exits nonzero with the exact
+    // rejection string, never exit-0-silent).
+    let lease = match controller_lease() {
         Ok(lease) => lease,
         Err(e) => {
             eprintln!("start: {e:#}");
@@ -179,18 +191,16 @@ pub fn run(args: StartArgs) -> ExitCode {
 }
 
 /// Controller prelude (upstream run.py:51-74): adopt orphaned engine
-/// grandchildren via the subreaper prctl (T3), then — for the daemonized
-/// worker only — take the pod-wide accelerator lease as a non-blocking
-/// exclusive flock (upstream :64-70). Returns the lock file to hold for
-/// the controller's lifetime; `None` when the lease is skipped.
-fn controller_lease(args: &StartArgs) -> Result<Option<std::fs::File>> {
+/// grandchildren via the subreaper prctl (T3), then take the pod-wide
+/// accelerator lease as a non-blocking exclusive flock (upstream :64-70).
+/// Called for EVERY controller mode — daemon worker and bare foreground
+/// alike (M2-B T3/CF1; upstream `_run_controller_foreground` flocks
+/// before any run-dir work in all modes). Returns the lock file to hold
+/// for the controller's lifetime; contention surfaces as the exact
+/// upstream rejection (nonzero exit at the call site).
+fn controller_lease() -> Result<std::fs::File> {
     if let Err(e) = enable_child_subreaper() {
         eprintln!("start: warning: child subreaper unavailable: {e}");
-    }
-    if !args.worker {
-        // Documented deviation: bare foreground mock controllers never
-        // take the pod lock (M1 e2e concurrency); see the module header.
-        return Ok(None);
     }
     let path = accelerator_lock_path();
     // Upstream's fixed `/tmp` target always exists; ours follows TMPDIR,
@@ -219,7 +229,7 @@ fn controller_lease(args: &StartArgs) -> Result<Option<std::fs::File>> {
         }
         return Err(err).with_context(|| format!("accelerator flock failed on {}", path.display()));
     }
-    Ok(Some(file))
+    Ok(file)
 }
 
 /// `--daemon` detach path (upstream cmd_start :392-426): allocate the run
@@ -238,7 +248,10 @@ fn spawn_detached(args: &StartArgs) -> Result<()> {
         initializing.status = "initializing".to_string();
         write_atomic(&initializing, &board_path)?;
     }
-    ensure_latest_link(&runs_root)?;
+    // Deterministic `latest` -> the NAMED run dir (upstream
+    // `_update_latest_symlink(run_dir)`, run.py:39-48 / :398) — best-effort
+    // per parent, mirroring upstream's OSError swallow.
+    link_latest_run(&runs_root, &run_dir);
 
     // daemon.log (upstream :399/:405): append mode; child stdout + stderr
     // merged into it. A symlink here would redirect the whole controller
@@ -314,8 +327,11 @@ fn spawn_detached(args: &StartArgs) -> Result<()> {
     Ok(())
 }
 
-/// Resolve (canonicalized runs root, run dir): timestamped allocation with
-/// collision suffix (M1) or the explicit `--run-dir`.
+/// Resolve (canonicalized runs root, canonicalized run dir): timestamped
+/// allocation with collision suffix (M1) or the explicit `--run-dir`
+/// (canonicalized — upstream cmd_start resolves it too, run.py:384-385;
+/// the banner, the `latest` link, and the child argv all carry the real
+/// absolute path).
 fn resolve_run_dirs(args: &StartArgs) -> Result<(PathBuf, PathBuf)> {
     let runs_root = args
         .runs_root
@@ -323,7 +339,7 @@ fn resolve_run_dirs(args: &StartArgs) -> Result<(PathBuf, PathBuf)> {
         .unwrap_or_else(|| PathBuf::from("runs"));
     std::fs::create_dir_all(&runs_root)
         .with_context(|| format!("failed to create runs root {}", runs_root.display()))?;
-    // Absolute so `ensure_latest_link`'s symlink target resolves correctly
+    // Absolute so `link_latest_run`'s symlink target resolves correctly
     // (relative targets would be interpreted inside `runs/` itself).
     let runs_root = std::fs::canonicalize(&runs_root)
         .with_context(|| format!("failed to resolve runs root {}", runs_root.display()))?;
@@ -331,7 +347,8 @@ fn resolve_run_dirs(args: &StartArgs) -> Result<(PathBuf, PathBuf)> {
         Some(d) => {
             std::fs::create_dir_all(d)
                 .with_context(|| format!("failed to create run dir {}", d.display()))?;
-            d.clone()
+            std::fs::canonicalize(d)
+                .with_context(|| format!("failed to resolve run dir {}", d.display()))
         }
         None => {
             let base = format!("rsi-{}", utc_stamp(now_secs()));
@@ -343,16 +360,16 @@ fn resolve_run_dirs(args: &StartArgs) -> Result<(PathBuf, PathBuf)> {
             }
             std::fs::create_dir_all(&candidate)
                 .with_context(|| format!("failed to create run dir {}", candidate.display()))?;
-            candidate
+            Ok(candidate)
         }
     };
-    Ok((runs_root, run_dir))
+    Ok((runs_root, run_dir?))
 }
 
 async fn execute(args: &StartArgs) -> Result<()> {
     // -- run dir allocation ---------------------------------------------------
     let (runs_root, run_dir) = resolve_run_dirs(args)?;
-    let _ = ensure_latest_link(&runs_root);
+    link_latest_run(&runs_root, &run_dir);
 
     // -- mock engine tree + pid + initializing board ---------------------------
     let scenario = MockScenario::new(args.rounds as usize);
@@ -562,7 +579,7 @@ async fn execute(args: &StartArgs) -> Result<()> {
         let _ = reap_zombie_children(std::path::Path::new("/proc"), None);
     }
     board.finalize_shutdown()?;
-    let _ = ensure_latest_link(&runs_root);
+    link_latest_run(&runs_root, &run_dir);
 
     let snap = board.snapshot();
     println!(
@@ -680,5 +697,33 @@ mod tests {
         assert_eq!(py_f64(1000.0), "1000.0");
         assert_eq!(py_f64(12.5), "12.5");
         assert_eq!(py_f64(0.0), "0.0");
+    }
+
+    /// F1 (task-10-review): an explicit `--run-dir` is canonicalized
+    /// (upstream cmd_start `pathlib.Path(args.run_dir).resolve()`,
+    /// run.py:384-385) so the banner, `latest`, and the child argv carry
+    /// the real absolute path.
+    #[test]
+    fn explicit_run_dir_is_canonicalized() {
+        let root = std::env::temp_dir().join(format!("rsi-rundir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("a").join("b");
+        std::fs::create_dir_all(nested.join("sub")).unwrap();
+        // A messy but valid path: `.` + `..` components.
+        let messy = root.join("a").join("sub").join("..").join("b");
+        let args = StartArgs {
+            mock_engine: true,
+            rounds: 1,
+            runs_root: Some(root.join("runs")),
+            run_dir: Some(messy),
+            daemon: false,
+            keep_server_alive: false,
+            worker: false,
+        };
+        let (runs_root, run_dir) = resolve_run_dirs(&args).expect("resolve");
+        assert_eq!(run_dir, std::fs::canonicalize(&nested).unwrap());
+        assert!(run_dir.is_absolute(), "run dir must be absolute");
+        assert!(runs_root.is_absolute(), "runs root must be absolute");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
