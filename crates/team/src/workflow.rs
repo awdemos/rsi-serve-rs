@@ -423,19 +423,21 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
         } else {
             serde_json::to_string(&rec.eval_telemetry).unwrap_or_else(|_| "{}".into())
         };
+        // Upstream nested_workflow.py:970-973 — Set A: workflow-level
+        // transient tokens, UNCONDITIONAL substring containment on
+        // reject_reason (no apply_mode gating). Deliberately NOT the
+        // board's Set B (live.rs:311-323): "System stopped:"/"Scheduler
+        // error:" are real rejects here, and "Connection refused"/
+        // "timed out" are transient regardless of apply_mode.
         let is_transient = !rec.accepted
-            && ([
+            && [
                 "Cold-restart rate gate",
+                "Connection refused",
+                "timed out",
                 "unrecognized arguments: ----",
-                "System stopped:",
-                "Scheduler error:",
             ]
             .iter()
-            .any(|tok| rec.reject_reason.contains(tok))
-                || (rec.apply_mode == "precheck_reject"
-                    && ["Connection refused", "timed out"]
-                        .iter()
-                        .any(|tok| rec.reject_reason.contains(tok))));
+            .any(|tok| rec.reject_reason.contains(tok));
 
         self.board.record_attempt(&req, &rec)?;
         if let Some(ev) = &self.evolver {
@@ -1019,6 +1021,19 @@ fn py_repr_some(v: &Value) -> String {
     py_repr(Some(v))
 }
 
+/// Python truthiness for the `or`-chained proposal aliases (upstream
+/// nested_workflow.py:204): null/false/0/""/empty container are falsy.
+fn py_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map_or(true, |f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
 /// Upstream `_parse_proposal_to_patch_request` (nested_workflow.py): LLM
 /// proposal JSON → [`PatchRequest`], with alias fallbacks and scope
 /// derivation. Returns `(request, fleet_notes)`; fleet notes are only
@@ -1092,13 +1107,16 @@ pub fn parse_proposal_to_patch_request(
     let prefill_launch_updates = pick_dict("prefill_launch_updates");
     let decode_launch_updates = pick_dict("decode_launch_updates");
 
-    // Edits: search_replace_blocks (with per-block aliases), else the
-    // single-edit alias fields.
+    // Edits: search_replace_blocks, else the top-level `edits` alias, else
+    // the single-edit alias fields (upstream nested_workflow.py:204
+    // `or`-chain — first truthy value wins; falsy keys fall through).
+    let raw_blocks = ["search_replace_blocks", "edits"]
+        .iter()
+        .filter_map(|key| imp_out.get(*key))
+        .find(|v| py_truthy(v))
+        .unwrap_or(&Value::Null);
     let mut edits = Vec::new();
-    if let Some(blocks) = imp_out
-        .get("search_replace_blocks")
-        .and_then(Value::as_array)
-    {
+    if let Some(blocks) = raw_blocks.as_array() {
         for b in blocks {
             let pick = |keys: &[&str]| -> String {
                 keys.iter()
