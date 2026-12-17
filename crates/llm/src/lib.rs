@@ -13,6 +13,6 @@ pub mod extract;
 
 pub use client::{
     FixtureCall, FixtureClient, FixtureReply, LlmClient, LlmConfig, LlmError, ReqwestClient,
-    config_from_env, is_private_or_local_url, resolve_config,
+    config_from_env, cross_source_mismatch, is_private_or_local_url, resolve_config,
 };
 pub use extract::{ExtractError, extract_json_dict};

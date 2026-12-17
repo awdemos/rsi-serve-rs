@@ -69,6 +69,9 @@ pub enum LlmError {
     Extract(ExtractError),
     /// [`FixtureClient`] script ran out (test seam only).
     ScriptExhausted,
+    /// Base URL and API key resolve from different sources (file vs process
+    /// env); probing/calling is refused to block cross-source key exfil.
+    CrossSource,
 }
 
 impl fmt::Display for LlmError {
@@ -90,6 +93,10 @@ impl fmt::Display for LlmError {
             ),
             LlmError::Extract(e) => write!(f, "{e}"),
             LlmError::ScriptExhausted => write!(f, "fixture script exhausted"),
+            LlmError::CrossSource => write!(
+                f,
+                "base URL and API key have different sources; refusing to call the solver endpoint"
+            ),
         }
     }
 }
@@ -237,6 +244,56 @@ fn first_nonempty<const N: usize>(items: [Option<String>; N]) -> Option<String> 
     items.into_iter().flatten().find(|s| !s.is_empty())
 }
 
+const BASE_CHAIN_NAMES: [&str; 5] = [
+    "REDRSI_LLM_API_BASE",
+    "OPENAI_BASE_URL",
+    "ORSI_LLM_API_BASE",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
+];
+const KEY_CHAIN_NAMES: [&str; 4] = [
+    "REDRSI_LLM_API_KEY",
+    "OPENAI_API_KEY",
+    "ORSI_LLM_API_KEY",
+    "OPENAI_API_KEY",
+];
+
+/// Which source ("process" or "file") supplies the first non-empty value of
+/// `chain`, mirroring [`chain_lookup`]'s process-wins-per-name order.
+fn chain_source(
+    chain: &[&str],
+    file: &BTreeMap<String, String>,
+    process: &BTreeMap<String, String>,
+) -> Option<&'static str> {
+    for name in chain {
+        if process.get(*name).is_some_and(|v| !v.is_empty()) {
+            return Some("process");
+        }
+        if file.get(*name).is_some_and(|v| !v.is_empty()) {
+            return Some("file");
+        }
+    }
+    None
+}
+
+/// Adversarial-review HIGH (cli-tui.md): a planted `.redrsi.env` supplying
+/// only the base URL would pair with the operator's process-env API key and
+/// Bearer-exfil it to an attacker endpoint on the first inference call. When
+/// the resolved base and key come from *different* sources, refuse outright —
+/// same policy as the doctor probe (`cross_source_refusal` there).
+pub fn cross_source_mismatch(
+    file: &BTreeMap<String, String>,
+    process: &BTreeMap<String, String>,
+) -> bool {
+    match (
+        chain_source(&BASE_CHAIN_NAMES, file, process),
+        chain_source(&KEY_CHAIN_NAMES, file, process),
+    ) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
 /// Load `.redrsi.env` under `repo_root` (via `rsi-runtime`) plus the
 /// resolver's full name set from the process environment, then resolve.
 /// Env values are consumed here and never logged.
@@ -251,6 +308,9 @@ pub fn config_from_env(repo_root: &Path) -> Result<LlmConfig, LlmError> {
                 .map(|v| ("ORSI_LLM_CONCURRENCY".to_string(), v)),
         )
         .collect();
+    if cross_source_mismatch(&file, &process) {
+        return Err(LlmError::CrossSource);
+    }
     resolve_config(None, None, None, &file, &process)
 }
 
