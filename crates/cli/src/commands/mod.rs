@@ -10,7 +10,7 @@
 use std::io::{self, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result};
@@ -69,6 +69,16 @@ pub(crate) mod sys {
         /// `kill(2)` — signal delivery; signal 0 is the liveness probe
         /// (upstream `_pid_is_alive`).
         pub fn kill(pid: i32, sig: i32) -> i32;
+        /// `read(2)` — single-byte key reads (upstream `sys.stdin.read(1)`).
+        pub fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+        /// `poll(2)` — stdin readiness with timeout (upstream
+        /// `select.select([stdin], [], [], timeout)`). `nfds` is `nfds_t`
+        /// (unsigned long on 64-bit Linux; u64 is ABI-correct for both
+        /// 32- and 64-bit widths).
+        pub fn poll(fds: *mut PollFd, nfds: u64, timeout_ms: i32) -> i32;
+        /// `isatty(2)` — the tty gate upstream `_poll_keypress` checks
+        /// (gui.py:298-299).
+        pub fn isatty(fd: i32) -> i32;
     }
 
     pub const LOCK_EX: i32 = 2;
@@ -77,6 +87,15 @@ pub(crate) mod sys {
     pub const EPERM: i32 = 1;
     pub const ESRCH: i32 = 3;
     pub const EWOULDBLOCK: i32 = 11;
+    /// `struct pollfd` (Linux ABI: `int fd; short events; short revents`).
+    #[repr(C)]
+    pub struct PollFd {
+        pub fd: i32,
+        pub events: i16,
+        pub revents: i16,
+    }
+    pub const POLLIN: i16 = 0x001;
+    pub const STDIN_FD: i32 = 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -136,37 +155,79 @@ fn pid_is_alive(proc_root: &Path, pid: u32) -> bool {
 }
 
 /// Recycle-safe identity proof for a pidfile PID BEFORE any signal is
-/// delivered (adv-review HIGH): the process must be alive AND its
-/// `/proc/<pid>/cmdline` must reference this controller — the `rsi-serve`
-/// binary name or the run directory path (the daemon worker is spawned
-/// with `--run-dir <run_dir>`, so both needles are checked). A pid that
-/// was recycled onto an innocent process fails the check and is treated
-/// as stale: the pidfile is removed and NOTHING is signalled.
+/// delivered (adv-review HIGH + pass-2 N-2): the process must be alive
+/// AND verifiably this controller. The needles are EXACT — never
+/// substring matches (N-2: `arg.contains("rsi-serve")` let any developer
+/// process with the repo path anywhere in argv pass):
+/// 1. argv[0]'s basename equals the controller binary name (or the
+///    basename of the invoking exe, so a renamed deployment still
+///    matches its own workers), or
+/// 2. `/proc/<pid>/exe` points at the controller binary (basename or
+///    full-path compare against the current exe), or
+/// 3. an argv token EQUALS the run directory path (the daemon worker is
+///    spawned with `--run-dir <abs>`; a token that merely contains the
+///    path — a sibling dir, a log tail — does not count).
+///
+/// A pid that was recycled onto an innocent process fails every needle
+/// and is treated as stale: the pidfile is removed and NOTHING is
+/// signalled.
 ///
 /// `proc_root` is injectable for tests (same seam style as
 /// `rsi_runtime::ownership`, which stays read-only here).
+const CONTROLLER_BIN: &str = "rsi-serve";
+
 fn pid_is_our_controller(proc_root: &Path, pid: u32, run_dir: &Path) -> bool {
-    let Ok(cmdline) = std::fs::read(proc_root.join(pid.to_string()).join("cmdline")) else {
+    let pid_dir = proc_root.join(pid.to_string());
+    let Ok(cmdline) = std::fs::read(pid_dir.join("cmdline")) else {
         return false;
     };
-    // A "." run dir would match any argv containing a dot — the needle is
-    // only meaningful for a real directory path.
-    let run_dir_text = run_dir.display().to_string();
-    let run_needle: Option<String> = if run_dir_text.is_empty() || run_dir_text == "." {
-        None
-    } else {
-        Some(run_dir_text)
-    };
-    cmdline
+    let args: Vec<String> = cmdline
         .split(|b| *b == 0)
         .filter(|arg| !arg.is_empty())
-        .any(|arg| {
-            let arg = String::from_utf8_lossy(arg);
-            arg.contains("rsi-serve")
-                || run_needle
-                    .as_deref()
-                    .is_some_and(|needle| arg.contains(needle))
-        })
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    let basename_is = |candidate: &str, name: &str| -> bool {
+        Path::new(candidate)
+            .file_name()
+            .is_some_and(|b| b == std::ffi::OsStr::new(name))
+    };
+
+    // Needle 1: exact argv[0] basename — the binary name, or the basename
+    // of THIS exe (a renamed binary's workers re-exec the renamed path).
+    if let Some(argv0) = args.first()
+        && (basename_is(argv0, CONTROLLER_BIN)
+            || std::env::current_exe()
+                .ok()
+                .as_deref()
+                .and_then(|exe| exe.file_name())
+                .is_some_and(|name| basename_is(argv0, name.to_str().unwrap_or(""))))
+    {
+        return true;
+    }
+
+    // Needle 2: the exe symlink compare (catches a spoofed/empty argv[0]).
+    if let Ok(exe) = std::fs::read_link(pid_dir.join("exe")) {
+        let exe_text = exe.display().to_string();
+        if basename_is(&exe_text, CONTROLLER_BIN) {
+            return true;
+        }
+        if let Ok(current) = std::fs::canonicalize(&exe)
+            && let Ok(ours) = std::fs::canonicalize(
+                std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("/")),
+            )
+            && current == ours
+        {
+            return true;
+        }
+    }
+
+    // Needle 3: an argv token EQUALS the run dir (never a substring —
+    // N-2). A "." run dir would match nothing useful; skip it.
+    let run_dir_text = run_dir.display().to_string();
+    if !run_dir_text.is_empty() && run_dir_text != "." {
+        return args.iter().any(|arg| arg == &run_dir_text);
+    }
+    false
 }
 
 /// Graceful stop (upstream cmd_stop :467-518): locate the run via the
@@ -184,6 +245,10 @@ fn stop_execute_with_proc_root(args: &StopArgs, proc_root: &Path) -> Result<()> 
         Some(Path::new(&args.run_dir))
     })?;
     let run_dir = board_parent(&board_fp);
+    // Canonical for the identity needles + the wait loop: the board may be
+    // reached through the `runs/latest` symlink, while controller argv
+    // tokens carry the real absolute path (exact-match needles — N-2).
+    let run_dir = std::fs::canonicalize(run_dir).unwrap_or_else(|_| run_dir.to_path_buf());
     let mut signaled: Vec<(String, u32, PathBuf)> = Vec::new();
     for (label, fname) in [("daemon", "daemon.pid"), ("web observatory", "web.pid")] {
         let pid_fp = run_dir.join(fname);
@@ -208,7 +273,7 @@ fn stop_execute_with_proc_root(args: &StopArgs, proc_root: &Path) -> Result<()> 
         }
         // Identity proof before signaling: never SIGTERM a recycled pid
         // that belongs to an innocent process.
-        if !pid_is_our_controller(proc_root, pid, run_dir) {
+        if !pid_is_our_controller(proc_root, pid, &run_dir) {
             println!(
                 "rsi-serve {label} PID {pid} is not an rsi-serve controller (cleaned stale {fname})"
             );
@@ -362,13 +427,171 @@ fn board_parent(board_fp: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// Deterministic `latest` link to the NAMED run dir (upstream
+/// `_update_latest_symlink`, run.py:39-48; M2-B T3/F1) — replaces the M0
+/// newest-mtime scan (`rsi_board::ensure_latest_link`), which let any
+/// newer-mtime dir under the runs root hijack the link (`start --run-dir
+/// <older dir>` followed by `stop`/`tui` would resolve the wrong run).
+///
+/// Upstream links BOTH `run_dir.parent` and the repo runs dir, swallowing
+/// OSError per parent; mirrored here with `runs_root` standing in for the
+/// repo dir. `run_dir` must be absolute (canonicalized by
+/// `resolve_run_dirs`) so the link target resolves from anywhere.
+pub(crate) fn link_latest_run(runs_root: &Path, run_dir: &Path) {
+    let mut parents: Vec<&Path> = Vec::new();
+    if let Some(parent) = run_dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        parents.push(parent);
+    }
+    parents.push(runs_root);
+    for parent in parents {
+        let _ = std::fs::create_dir_all(parent);
+        let link = parent.join("latest");
+        // Unlink never follows links: a planted symlink at `latest` is
+        // removed, not traversed (same rule as the board write guards).
+        if std::fs::symlink_metadata(&link).is_ok() {
+            let _ = std::fs::remove_file(&link);
+        }
+        let _ = std::os::unix::fs::symlink(run_dir, &link);
+    }
+}
+
+/// Keypress action mapping (upstream gui.py:345-352): `q`/`Q`/ctrl-C
+/// detach, `l`/`L` toggle EN/中文. Upstream has NO arrow-key handling —
+/// the loop refreshes on the interval tick alone (the plan's "arrow
+/// parity" is: parity = no arrows; only these keys exist upstream).
+#[derive(Debug, PartialEq, Eq)]
+enum TuiKey {
+    Quit,
+    ToggleLang,
+    Ignore,
+}
+
+fn tui_key_action(ch: u8) -> TuiKey {
+    match ch {
+        b'q' | b'Q' | 0x03 => TuiKey::Quit,
+        b'l' | b'L' => TuiKey::ToggleLang,
+        _ => TuiKey::Ignore,
+    }
+}
+
+/// One keypress poll (upstream `_poll_keypress` = select with the refresh
+/// interval as timeout + `read(1)`). `fd` is injectable for tests.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyPoll {
+    Key(u8),
+    Timeout,
+    Eof,
+    Error,
+}
+
+fn poll_stdin_key(fd: i32, timeout: Duration) -> KeyPoll {
+    let timeout_ms = i32::try_from(timeout.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX);
+    let mut pfd = sys::PollFd {
+        fd,
+        events: sys::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd; the kernel validates the fd.
+    let rc = unsafe { sys::poll(&mut pfd, 1, timeout_ms) };
+    if rc == 0 {
+        return KeyPoll::Timeout;
+    }
+    if rc < 0 {
+        return KeyPoll::Error;
+    }
+    let mut buf = [0u8; 1];
+    // SAFETY: `buf` is one byte; read(2) never writes past `count`.
+    let n = unsafe { sys::read(fd, buf.as_mut_ptr().cast(), 1) };
+    if n == 1 {
+        KeyPoll::Key(buf[0])
+    } else if n == 0 {
+        KeyPoll::Eof
+    } else {
+        KeyPoll::Error
+    }
+}
+
+/// cbreak parity (upstream `tty.setcbreak`, gui.py:302-313): driving
+/// termios through FFI would hard-code the glibc `struct termios` layout
+/// (NCCS differs across libc versions), so the port saves/restores the
+/// real terminal settings via `stty(1)` instead — layout-agnostic.
+/// `-isig` routes ctrl-C into the key stream as `\x03` (upstream receives
+/// SIGINT → KeyboardInterrupt → gui.py:353-355 prints the same detached
+/// line and exits 0; trade-off: ctrl-Z suspend is disabled while the TUI
+/// holds the terminal — documented deviation).
+struct StdinRawMode {
+    active: bool,
+    saved: Option<String>,
+}
+
+impl StdinRawMode {
+    fn enter() -> Self {
+        let inactive = || StdinRawMode {
+            active: false,
+            saved: None,
+        };
+        // Upstream's non-tty gate (gui.py:298-299): no tty → plain
+        // interval sleeps, no key handling.
+        // SAFETY: isatty(2) is a total probe; errno irrelevant here.
+        if unsafe { sys::isatty(sys::STDIN_FD) } != 1 {
+            return inactive();
+        }
+        // `Command::output()` nulls the child's stdin — `stty` would lose
+        // the tty (ENOTTY), so inherit it explicitly.
+        let Ok(output) = std::process::Command::new("stty")
+            .arg("-g")
+            .stdin(Stdio::inherit())
+            .output()
+        else {
+            return inactive();
+        };
+        if !output.status.success() {
+            return inactive();
+        }
+        let Ok(text) = String::from_utf8(output.stdout) else {
+            return inactive();
+        };
+        let saved = text.trim().to_string();
+        if saved.is_empty() {
+            return inactive();
+        }
+        let applied = std::process::Command::new("stty")
+            .args(["-icanon", "-echo", "-isig", "min", "0", "time", "0"])
+            .status()
+            .is_ok_and(|s| s.success());
+        StdinRawMode {
+            active: applied,
+            saved: Some(saved),
+        }
+    }
+}
+
+impl Drop for StdinRawMode {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Some(saved) = &self.saved {
+            let words: Vec<&str> = saved.split_whitespace().collect();
+            if !words.is_empty() {
+                let _ = std::process::Command::new("stty").args(&words).status();
+            }
+        }
+    }
+}
+
 /// Terminal Kanban attach: a PURE board reader — the board file is the
 /// only channel, no IPC, no control-inbox writes (upstream's TUI contract,
-/// RD-2 §5). Deviations (task-10 report): no EN/中文 toggle (the port has
-/// no i18n layer yet) and no keypress polling (Ctrl+C exits via the
-/// default SIGINT disposition); `crates/tui` is an empty stub and adding
-/// the `rsi-tui` dependency would violate this task's manifest
-/// constraint, so the frame renderer lives here.
+/// RD-2 §5). Loop mode polls stdin for keypresses (upstream
+/// `_poll_keypress`): `q`/`Q`/ctrl-C detach with the upstream line and
+/// exit 0 (M2-B T3). Declared deviations: no EN/中文 toggle — `l`/`L` are
+/// consumed as no-ops because the port has no i18n layer yet; cbreak goes
+/// through `stty(1)` rather than termios FFI (layout-agnostic, see
+/// [`StdinRawMode`]); stdin EOF exits cleanly. `crates/tui` is an empty
+/// stub and adding the `rsi-tui` dependency would violate the manifest
+/// constraint, so the frame renderer + key loop live here.
 fn tui_execute(args: &TuiArgs) -> Result<()> {
     let board_fp = resolve_board_file(if args.run_dir.is_empty() {
         None
@@ -381,6 +604,8 @@ fn tui_execute(args: &TuiArgs) -> Result<()> {
         print!("{}", tui_frame(&board, &run_dir));
         return Ok(());
     }
+    let raw = StdinRawMode::enter();
+    let interval = Duration::from_secs_f64(args.interval.max(0.05));
     loop {
         // Upstream re-reads each tick and keeps the last frame when the
         // board is momentarily missing/unparsable (gui.py:329-336).
@@ -389,7 +614,25 @@ fn tui_execute(args: &TuiArgs) -> Result<()> {
             print!("\u{1b}[2J\u{1b}[H{}", tui_frame(&board, &run_dir));
             io::stdout().flush().ok();
         }
-        std::thread::sleep(Duration::from_secs_f64(args.interval.max(0.05)));
+        if !raw.active {
+            // Non-tty parity (gui.py:298-300): interval sleep, no keys.
+            std::thread::sleep(interval);
+            continue;
+        }
+        match poll_stdin_key(sys::STDIN_FD, interval) {
+            KeyPoll::Key(ch) => match tui_key_action(ch) {
+                TuiKey::Quit => {
+                    // Upstream gui.py:349-351 (brand-adjusted).
+                    println!("\nDetached rsi-serve Terminal TUI.");
+                    return Ok(());
+                }
+                // No i18n layer yet — consumed as a no-op (stub above).
+                TuiKey::ToggleLang | TuiKey::Ignore => {}
+            },
+            // stdin closed (e.g. piped input exhausted): clean exit.
+            KeyPoll::Eof => return Ok(()),
+            KeyPoll::Timeout | KeyPoll::Error => {}
+        }
     }
 }
 
@@ -546,5 +789,129 @@ mod tests {
         assert!(!pid_is_our_controller(&root, 4545, &run_dir));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// N-2 (pass2-fix-verification): the identity needle must be an EXACT
+    /// argv[0] basename / `/proc/<pid>/exe` compare / exact run-dir token —
+    /// a substring `contains("rsi-serve")` lets any developer process with
+    /// the repo path anywhere in argv pass the check.
+    #[test]
+    fn stop_identity_rejects_substring_needles() {
+        let root = std::env::temp_dir().join(format!("rsi-serve-n2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let run_dir = root.join("runs").join("r1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        // `tail -f <repo>/runs/latest/daemon.log` — the exact innocent
+        // process N-2 names: the path carries "rsi-serve" (repo name) but
+        // no argv token is the binary or the run dir. Substring accepted
+        // it; exact must not.
+        fake_proc_tree(
+            &root,
+            4646,
+            &[
+                "tail",
+                "-f",
+                &format!("{}/runs/latest/daemon.log", root.display()),
+            ],
+            'S',
+        );
+        assert!(
+            !pid_is_our_controller(&root, 4646, &run_dir),
+            "a substring 'rsi-serve' anywhere in argv must not pass"
+        );
+
+        // A token that merely CONTAINS the run-dir path (sibling dir) is
+        // not the run dir itself.
+        fake_proc_tree(
+            &root,
+            4747,
+            &[
+                "vim",
+                &format!("{}.bak/shared_board.json", run_dir.display()),
+            ],
+            'S',
+        );
+        assert!(
+            !pid_is_our_controller(&root, 4747, &run_dir),
+            "a run-dir SUPERSTRING token must not pass"
+        );
+
+        // argv[0] basename must be exact: a near-miss binary name fails.
+        fake_proc_tree(&root, 4848, &["/usr/bin/not-rsi-serve-helper"], 'S');
+        assert!(
+            !pid_is_our_controller(&root, 4848, &run_dir),
+            "near-miss argv[0] basename must not pass"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// F1 (task-10-review): `latest` must track the NAMED run dir even
+    /// when a sibling has a newer mtime (the M0 newest-mtime scan handed
+    /// the link to whoever wrote last).
+    #[test]
+    fn link_latest_tracks_named_dir_not_newest_mtime() {
+        let root = std::env::temp_dir().join(format!("rsi-latest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let runs = root.join("runs");
+        let named = runs.join("older");
+        std::fs::create_dir_all(&named).unwrap();
+
+        link_latest_run(&runs, &named);
+        let link = std::fs::read_link(runs.join("latest")).expect("latest link");
+        assert_eq!(link, named, "latest must link the NAMED run dir");
+
+        // A newer-mtime sibling must not steal the link — relink is
+        // idempotent and deterministic.
+        let newer = runs.join("zzz-newer");
+        std::fs::create_dir_all(&newer).unwrap();
+        link_latest_run(&runs, &named);
+        assert_eq!(
+            std::fs::canonicalize(runs.join("latest")).unwrap(),
+            std::fs::canonicalize(&named).unwrap()
+        );
+
+        // Upstream also drops a `latest` next to the run dir when it lives
+        // outside the runs root (run.py:39-48 links run_dir.parent too).
+        let outside = root.join("elsewhere").join("runX");
+        std::fs::create_dir_all(&outside).unwrap();
+        link_latest_run(&runs, &outside);
+        assert_eq!(
+            std::fs::read_link(outside.parent().unwrap().join("latest")).unwrap(),
+            outside
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tui_key_action_maps_upstream_keys() {
+        // gui.py:345-352: q/Q/ctrl-C detach, l/L toggle, everything else
+        // (incl. arrow-key ESC sequences) ignored — upstream has no
+        // arrow handling.
+        assert_eq!(tui_key_action(b'q'), TuiKey::Quit);
+        assert_eq!(tui_key_action(b'Q'), TuiKey::Quit);
+        assert_eq!(tui_key_action(0x03), TuiKey::Quit);
+        assert_eq!(tui_key_action(b'l'), TuiKey::ToggleLang);
+        assert_eq!(tui_key_action(b'L'), TuiKey::ToggleLang);
+        assert_eq!(tui_key_action(b'x'), TuiKey::Ignore);
+        assert_eq!(tui_key_action(0x1b), TuiKey::Ignore); // ESC (arrow prefix)
+    }
+
+    #[test]
+    fn poll_key_reads_one_byte_then_reports_eof() {
+        use std::os::unix::io::AsRawFd;
+        // Regular files are always POLLIN: the first poll reads the byte,
+        // the second hits EOF — pins the poll+read seam without a tty.
+        let path = std::env::temp_dir().join(format!("rsi-tuikey-{}", std::process::id()));
+        std::fs::write(&path, b"q").unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let fd = file.as_raw_fd();
+        let timeout = Duration::from_millis(50);
+        assert_eq!(poll_stdin_key(fd, timeout), KeyPoll::Key(b'q'));
+        assert_eq!(poll_stdin_key(fd, timeout), KeyPoll::Eof);
+        let _ = std::fs::remove_file(&path);
     }
 }

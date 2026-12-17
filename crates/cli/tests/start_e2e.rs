@@ -36,6 +36,18 @@ impl TempDir {
     fn path(&self) -> &Path {
         &self.0
     }
+
+    /// Private lock root: `TMPDIR` for every child invocation resolves the
+    /// accelerator lock (`rsi_runtime::accelerator_lock_path()` =
+    /// `temp_dir()/rsi-serve-accelerator.lock`) here instead of the shared
+    /// `/tmp` — the lease is now taken in ALL start modes (M2-B T3/CF1), so
+    /// parallel cargo tests must not collide (same hermeticity contract as
+    /// daemon_e2e.rs).
+    fn lock_dir(&self) -> PathBuf {
+        let dir = self.0.join("locks");
+        fs::create_dir_all(&dir).expect("create lock dir");
+        dir
+    }
 }
 
 impl Drop for TempDir {
@@ -65,11 +77,12 @@ fn rsi_serve() -> Command {
     cmd
 }
 
-fn start(cwd: &Path, extra: &[&str]) -> Output {
+fn start(cwd: &Path, lock_dir: &Path, extra: &[&str]) -> Output {
     rsi_serve()
         .args(["start", "--mock-engine"])
         .args(extra)
         .current_dir(cwd)
+        .env("TMPDIR", lock_dir)
         .output()
         .expect("spawn rsi-serve")
 }
@@ -109,7 +122,11 @@ fn newest_run_dir(runs: &Path) -> PathBuf {
 #[test]
 fn start_mock_engine_runs_two_rounds_and_writes_artifacts() {
     let tmp = TempDir::new("two-rounds");
-    let out = start(tmp.path(), &["--rounds", "2", "--runs-root", "runs"]);
+    let out = start(
+        tmp.path(),
+        &tmp.lock_dir(),
+        &["--rounds", "2", "--runs-root", "runs"],
+    );
     assert!(
         out.status.success(),
         "start must exit 0, got {:?}\nstdout:\n{}\nstderr:\n{}",
@@ -221,9 +238,18 @@ fn start_mock_engine_runs_two_rounds_and_writes_artifacts() {
 #[test]
 fn rerun_creates_second_run_dir_without_duplicates() {
     let tmp = TempDir::new("rerun");
-    let first = start(tmp.path(), &["--rounds", "2", "--runs-root", "runs"]);
+    let lock_dir = tmp.lock_dir();
+    let first = start(
+        tmp.path(),
+        &lock_dir,
+        &["--rounds", "2", "--runs-root", "runs"],
+    );
     assert!(first.status.success());
-    let second = start(tmp.path(), &["--rounds", "2", "--runs-root", "runs"]);
+    let second = start(
+        tmp.path(),
+        &lock_dir,
+        &["--rounds", "2", "--runs-root", "runs"],
+    );
     assert!(second.status.success());
 
     let runs = tmp.path().join("runs");
@@ -262,7 +288,11 @@ fn start_without_mock_engine_is_rejected() {
 #[test]
 fn four_rounds_alternate_verdicts_across_the_roster() {
     let tmp = TempDir::new("four-rounds");
-    let out = start(tmp.path(), &["--rounds", "4", "--runs-root", "runs"]);
+    let out = start(
+        tmp.path(),
+        &tmp.lock_dir(),
+        &["--rounds", "4", "--runs-root", "runs"],
+    );
     assert!(
         out.status.success(),
         "{:?}",
