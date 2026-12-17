@@ -39,7 +39,7 @@ left out of `m1-inner-loop` per the Task 7 brief.
 | `device_observer.py` | `rsi-runtime::observer` | M2 | External hardware sampling (JSONL) |
 | `diagnostics.py` | `rsi-team::diagnostics` | M1 *(candidate — deferred; pin in M2)* | Compact causal error evidence |
 | `direct_goal.py` | `rsi-team::direct_goal` | M1 *(candidate — deferred; pin in M2)* | Zero-leakage control arm (ablation) |
-| `doctor.py` | `rsi-serve` (cli) `::doctor` + `rsi-runtime` probes | **M0 done** | Golden-schema parity vs `fixtures/doctor_golden.json` (14 keys). **Tracked divergence — see §6.1** |
+| `doctor.py` | `rsi-serve` (cli) `::doctor` + `rsi-runtime` probes | **M0 done; M2 probe + §6.1 parity** | Golden-schema parity vs `fixtures/doctor_golden.json` (14 keys). §6.1 PLACEHOLDER_KEYS **resolved M2 Task 2** |
 | `engine.py` | `rsi-runtime` `trait EngineAdapter` | M2 | Mixin facade dissolves into one adapter trait (improvement #4) |
 | `engine_taxonomy.py` | `rsi-runtime::taxonomy` | M2 | Tier-1/2/3 classification + hot-reload patcher (spec: "via engine_taxonomy port") |
 | `fast_screen.py` | `rsi-scheduler::screen` | M1 *(candidate — deferred; pin in M2)* | ROI topic selection + fast screening |
@@ -116,9 +116,17 @@ script, `doctor.py`, and `run.py`.
 
 ## 6. Tracked divergences & M0 approximations
 
-### 6.1 `doctor` `PLACEHOLDER_KEYS` (carry-in from Task 5 review — must stay tracked)
+### 6.1 `doctor` `PLACEHOLDER_KEYS` (resolved in M2 Task 2)
 
-Upstream `doctor.py:32-40` `_PLACEHOLDER_KEYS` = `{"", "EMPTY", "sk-your-api-key",
+**RESOLVED (M2 Task 2):** Rust now carries the full upstream 5-key set —
+`""`, `"EMPTY"`, both marker literals (injected as `\xNN` hex escapes, decoded
+byte-exactly vs `od -An -tx1` of doctor.py:36-37; 15/28 bytes), and
+`"YOUR_API_KEY"`; the stale "mojibake redaction markers" comment is fixed.
+Correction to the root-cause note below: the two markers ARE real upstream
+tokens — only their *display* forms (`***` / phantom tokens) are redaction
+artifacts. History follows.
+
+Upstream `doctor.py:32-40` `_PLACEHOLDER_KEYS` = `{"", "EMPTY", "***",
 "sk-replace-with-your-api-key", "YOUR_API_KEY"}` (5 markers; tokens re-derived at byte
 level via `od -An -tx1` and each verified with `grep -c` = 1). Rust
 `crates/cli/src/commands/doctor.rs:30-32` keeps 3: `["EMPTY", "YOUR_API_KEY",

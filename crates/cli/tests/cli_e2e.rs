@@ -153,22 +153,24 @@ fn doctor_json_no_gpu_host_safe() {
     assert!(got["accelerator"]["has_accelerator"].is_boolean());
 }
 
-/// M0 deferral (controller ruling 2): `--check-api` never fabricates a probe
-/// result — `reachable` stays null with an honest deferral detail.
+/// M2 tri-state (upstream doctor.py:168-171): `--check-api` without a
+/// configured endpoint never probes — `reachable` stays null (null = not
+/// probed) with an empty detail. Probed outcomes against localhost mocks are
+/// covered by `crates/cli/tests/doctor_probe.rs`.
 #[test]
-fn doctor_check_api_is_honest_deferral() {
+fn doctor_check_api_unconfigured_stays_null() {
     let dir = TempDir::new("doctor-checkapi");
     let got = doctor_json(&dir.0, &["--check-api"]);
     let api = &got["llm_api"];
     assert!(
         api["reachable"].is_null(),
-        "reachable must be null in M0, got {}",
+        "reachable must be null when unconfigured, got {}",
         api["reachable"]
     );
     assert_eq!(
         api["reachability_detail"].as_str().unwrap_or_default(),
-        "http probe lands in M1",
-        "--check-api must defer honestly to M1"
+        "",
+        "unprobed --check-api must leave the detail empty"
     );
 }
 
