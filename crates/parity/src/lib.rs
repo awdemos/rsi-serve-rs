@@ -113,11 +113,31 @@ pub fn assert_schema_match(got: &Value, golden: &Value) -> Result<(), String> {
 /// (resolved via `CARGO_MANIFEST_DIR/../../fixtures`). Panics if the file is
 /// missing or unparsable — fixtures are immutable committed inputs.
 pub fn load_fixture(name: &str) -> Value {
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
-        .expect("CARGO_MANIFEST_DIR must be set by cargo when compiling rsi-parity");
+    // Hardened vs first-pass review (pass2-web-evolution-parity.md): the
+    // fixture name must be a bare filename (no traversal/absolute escape),
+    // the manifest dir is pinned at COMPILE time (a runtime CARGO_MANIFEST_DIR
+    // in the test process could be redirected), and reads are capped.
+    assert!(
+        !name.is_empty()
+            && !name.contains('/')
+            && !name.contains('\\')
+            && name != ".."
+            && !name.starts_with('.')
+            && std::path::Path::new(name).is_relative(),
+        "fixture name must be a bare relative filename: {name:?}"
+    );
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let path = PathBuf::from(manifest_dir)
         .join("../../fixtures")
         .join(name);
+    const MAX_FIXTURE_BYTES: u64 = 16 * 1024 * 1024;
+    let meta = std::fs::metadata(&path)
+        .unwrap_or_else(|e| panic!("failed to stat fixture {}: {e}", path.display()));
+    assert!(
+        meta.len() <= MAX_FIXTURE_BYTES,
+        "fixture {} exceeds {MAX_FIXTURE_BYTES} bytes",
+        path.display()
+    );
     let raw = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read fixture {}: {e}", path.display()));
     serde_json::from_str(&raw)
