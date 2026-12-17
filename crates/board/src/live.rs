@@ -326,8 +326,15 @@ impl LiveBoard {
             ensure_entry(&mut inner.board.agents, &rec.agent_id, &rec.role).submissions += 1;
         }
 
+        // HARDENED vs upstream `board.record_attempt` (adversarial-review
+        // HIGH-1, pass2-cross-crate.md): upstream folds `accepted=true` on
+        // metrics alone, so a mutated engine self-asserting acceptance
+        // fabricates ledger wins. The adapter-populated parity flags are
+        // enforced here: an "accepted" record without byte-exact + unit-test
+        // passes routes to the reject branch with a fixed reason.
+        let parity_ok = rec.byte_exact_passed && rec.unit_test_passed;
         let accepted_with_metrics =
-            rec.accepted && rec.after_ms.is_some() && rec.after_tok_s.is_some();
+            rec.accepted && parity_ok && rec.after_ms.is_some() && rec.after_tok_s.is_some();
         if accepted_with_metrics {
             let after_ms = rec.after_ms.unwrap_or(0.0);
             let after_tok = rec.after_tok_s.unwrap_or(0.0);
@@ -356,13 +363,18 @@ impl LiveBoard {
             inner.board.consecutive_gpu_no_gain = 0;
             ensure_entry(&mut inner.board.agents, &rec.agent_id, &rec.role).accepts += 1;
         } else {
+            let reason = if rec.accepted && !parity_ok {
+                "parity flags false"
+            } else {
+                rec.reject_reason.as_str()
+            };
             inner.board.rejected_recent.push(RejectedEntry {
                 seq_id: rec.seq_id.max(0) as u64,
                 agent_id: rec.agent_id.clone(),
                 role: rec.role.clone(),
                 apply_mode: rec.apply_mode.clone(),
                 gpu_eval_sec: round2(rec.gpu_eval_sec),
-                reject_reason: truncate_chars(&rec.reject_reason, 260),
+                reject_reason: truncate_chars(reason, 260),
             });
             // Upstream keeps every reject but exposes the last 30 (TUI window).
             if inner.board.rejected_recent.len() > 30 {
@@ -376,7 +388,7 @@ impl LiveBoard {
                     format!(
                         "already rejected in #{}: {}",
                         rec.seq_id,
-                        truncate_chars(&rec.reject_reason, 80)
+                        truncate_chars(reason, 80)
                     ),
                 );
                 if rec.apply_mode != "precheck_reject" {
@@ -696,6 +708,41 @@ mod tests {
                 .unwrap()
                 .contains("already accepted in #1")
         );
+    }
+
+    /// Adversarial-review HIGH-1: an "accepted" record whose parity flags
+    /// are false must NOT fold into the ledger/best — a mutated engine
+    /// self-asserting acceptance cannot fabricate wins.
+    #[test]
+    fn accepted_with_failed_parity_flags_is_rejected_not_folded() {
+        let (path, board) = temp_pair("parity");
+        let board = LiveBoard::new(path.clone(), board);
+        let mut r = rec(1, true, Some(1100.0));
+        r.byte_exact_passed = false;
+        board.record_attempt(&req("scope"), &r).unwrap();
+        let snap = board.snapshot();
+        assert_eq!(snap.current_best_tok_s, 1000.0); // baseline, unchanged
+        assert_eq!(snap.accepted_count, 0);
+        assert!(snap.accepted_ledger.is_empty());
+        assert_eq!(snap.rejected_count, 1);
+        assert_eq!(
+            snap.rejected_recent.last().unwrap().reject_reason,
+            "parity flags false"
+        );
+        assert!(snap.agents.is_empty() || snap.agents[0].accepts == 0);
+
+        // unit_test_passed=false takes the same branch.
+        let mut r2 = rec(2, true, Some(1200.0));
+        r2.unit_test_passed = false;
+        board.record_attempt(&req("scope2"), &r2).unwrap();
+        let snap2 = board.snapshot();
+        assert_eq!(snap2.accepted_count, 0);
+        assert_eq!(snap2.rejected_count, 2);
+
+        // Both flags true still folds (positive control).
+        let r3 = rec(3, true, Some(1300.0));
+        board.record_attempt(&req("scope3"), &r3).unwrap();
+        assert_eq!(board.snapshot().accepted_count, 1);
     }
 
     #[test]
