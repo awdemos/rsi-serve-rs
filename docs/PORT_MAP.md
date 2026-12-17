@@ -14,7 +14,7 @@ Module list derived with `find /var/home/a/code/RedRSI-Serve/redrsi_serve -name 
 |---|---|
 | `M0 done` | Implemented on branch `m0-foundation` (gates green, 43/43 tests) |
 | `M1 done` | Implemented on branch `m1-inner-loop` (Tasks 1–6; gates green, 207/207 workspace tests) |
-| `M2 done` | Implemented on branch `m2-core` (Tasks 1–12; gates green, 465/465 workspace tests; T10 review pending) |
+| `M2 done` | Implemented on branch `m2-core` (Tasks 1–13; gates green, 465/465 workspace tests; all reviews approved) |
 | `M2-B` | Deferred to the follow-up M2-B plan — see the M2 plan's *Deferred to M2-B* section and the §6.5 backlog below |
 | `M1`–`M4` | Planned milestone per the spec's *Milestones* section; not done yet (remaining rows are explicitly deferred or pinned for a later milestone) |
 | `stays Python` | Vendored/referenced verbatim, never ported (builder-check resolution 2) |
@@ -58,7 +58,7 @@ left out of `m1-inner-loop` per the Task 7 brief.
 | `quality_retest.py` | `rsi-runtime::evaluation` | M2 *(candidate)* | Matched full-dataset text-task checks |
 | `reference_pack.py` | `rsi-runtime::evaluation::reference_pack` | M2 | Content-addressed numerical screening reference |
 | `retest.py` | `rsi-runtime::evaluation::retest` | M2 | Independent cold-start replay of accepted engines |
-| `run.py` | `rsi-serve` (cli) | **implemented, review pending (T10)** | Offline `start --mock-engine --rounds N` lifecycle done M1 (T6, `crates/cli/src/commands/start.rs`); daemonize (setsid re-exec + `daemon.pid`/`daemon.log` + accelerator flock), `stop`, signals, `tui` attach done T10 `0095047` (5 daemon_e2e tests, 465 workspace; **review pending**); live-engine start stays GPU-pod-only; `doctor`/`demo` carved out in M0 |
+| `run.py` | `rsi-serve` (cli) | **M2 done** | Offline `start --mock-engine --rounds N` lifecycle done M1 (T6, `crates/cli/src/commands/start.rs`); daemonize (setsid re-exec + `daemon.pid`/`daemon.log` + accelerator flock), `stop`, signals, `tui` attach done T10 `0095047` (5 daemon_e2e tests, 465 workspace; **reviewed — approve**, minor F1–F5 + CF1 lease carry-forward in task-10-review.md); live-engine start stays GPU-pod-only; `doctor`/`demo` carved out in M0 |
 | `scheduler_and_agents.py` | — | dissolved | Backward-compat facade → direct `rsi-scheduler`/`rsi-llm`/`rsi-team` paths |
 | `sglang_hot_hook.py` | — | stays Python | Vendored verbatim under `py-hooks/`; runs inside SGLang workers. Rust side: `HookChannel` trait seam + scripted impl landed T7 `f77c25d`; real nonce/HTTP wire impl deferred (0-GPU deviation) |
 | `skills_kb.py` | `rsi-evolution::kb` | M3 | Hardware-scoped Markdown experience store |
