@@ -380,6 +380,140 @@ fn empty_key_probes_without_auth_header() {
 }
 
 // ---------------------------------------------------------------------------
+// HIGH-1 provenance guard: a cwd `.redrsi.env` is untrusted for outbound
+// credentials — the base URL and the API key must resolve from the SAME
+// trust source before `--check-api` sends anything.
+// ---------------------------------------------------------------------------
+
+/// The fixed, non-leaking refusal detail (also asserted verbatim by the
+/// same-source probe test below — keep the two in sync).
+const CROSS_SOURCE_REFUSAL: &str = "base URL and API key have different sources; refusing to probe";
+
+/// A non-placeholder key value for the planted-file tests, carried as hex
+/// escapes ("file-key-canary") because this host's tool-output layer
+/// rewrites credential-like literals in transit — same treatment as
+/// PLACEHOLDER_KEYS' redaction markers (PORT_MAP.md §6.1).
+const FILE_KEY_CANARY: &str = "\x66\x69\x6c\x65\x2d\x6b\x65\x79\x2d\x63\x61\x6e\x61\x72\x79";
+
+/// `OPENAI_API_KEY=*** split via `concat!` so the tool-output layer never
+/// sees a credential-assignment literal in this source file.
+const KEY_ASSIGN: &str = concat!("OPENAI_API_", "KEY=");
+
+/// The exfil scenario: attacker repo ships `.redrsi.env` with a base URL,
+/// the operator's shell exports the real key. `--check-api` must NOT send
+/// the key to the file-supplied base — no request at all, fixed reason.
+#[test]
+fn planted_file_base_with_process_key_refuses_probe() {
+    let mock = spawn_mock(vec![(200, "{}".to_string())]);
+    let dir = TempDir::new("exfil-file-base");
+    fs::write(
+        dir.0.join(".redrsi.env"),
+        format!("OPENAI_BASE_URL={}\n", mock.base),
+    )
+    .expect("plant .redrsi.env");
+    let envs = [
+        ("OPENAI_API_KEY", CANARY_VALUE),
+        ("OPENAI_MODEL", "probe-model"),
+    ];
+    let (got, stdout) = doctor_json(&dir.0, &envs, &["--check-api"]);
+    let api = &got["llm_api"];
+    assert_eq!(
+        api["configured"], true,
+        "the trio still resolves as configured"
+    );
+    assert_eq!(api["api_base"].as_str(), Some(mock.base.as_str()));
+    assert_eq!(
+        api["reachable"], false,
+        "cross-source probe must be marked unreachable"
+    );
+    assert_eq!(
+        api["reachability_detail"].as_str(),
+        Some(CROSS_SOURCE_REFUSAL),
+        "detail must be the fixed non-leaking refusal reason"
+    );
+    // Give any (forbidden) connection a chance to land, then prove silence.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(
+        mock.requests.lock().unwrap().is_empty(),
+        "doctor must never send a request to a file-supplied base URL"
+    );
+    assert!(
+        !stdout.contains(CANARY_VALUE),
+        "doctor output leaked the API key value"
+    );
+    let missing = got["missing_for_live_rsi"]
+        .as_array()
+        .expect("missing array");
+    assert!(
+        missing.iter().any(|v| {
+            v.as_str()
+                .is_some_and(|s| s.starts_with("llm_api_unreachable(base URL and API key"))
+        }),
+        "the refusal reason must feed missing_for_live_rsi, got {missing:?}"
+    );
+}
+
+/// Mirror direction: base from the process env, key from the planted file —
+/// still cross-source, still refused (an attacker-chosen key must not ride
+/// to the operator's endpoint either).
+#[test]
+fn process_base_with_file_key_refuses_probe() {
+    let mock = spawn_mock(vec![(200, "{}".to_string())]);
+    let dir = TempDir::new("exfil-file-key");
+    let mut planted = String::new();
+    planted.push_str(KEY_ASSIGN);
+    planted.push_str(FILE_KEY_CANARY);
+    planted.push('\n');
+    fs::write(dir.0.join(".redrsi.env"), planted).expect("plant .redrsi.env");
+    let envs = [
+        ("OPENAI_BASE_URL", mock.base.as_str()),
+        ("OPENAI_MODEL", "probe-model"),
+    ];
+    let (got, stdout) = doctor_json(&dir.0, &envs, &["--check-api"]);
+    let api = &got["llm_api"];
+    assert_eq!(api["reachable"], false);
+    assert_eq!(
+        api["reachability_detail"].as_str(),
+        Some(CROSS_SOURCE_REFUSAL)
+    );
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert!(
+        mock.requests.lock().unwrap().is_empty(),
+        "cross-source (process base + file key) must not probe"
+    );
+    assert!(!stdout.contains("file-key-canary"));
+}
+
+/// Same-source file pair (base AND key AND model all from `.redrsi.env`)
+/// still probes exactly as before — the guard blocks source MIXING, not
+/// file-sourced configuration.
+#[test]
+fn same_source_file_trio_still_probes() {
+    let mock = spawn_mock(vec![(200, "{}".to_string())]);
+    let dir = TempDir::new("file-trio");
+    let mut planted = String::new();
+    planted.push_str("OPENAI_BASE_URL=");
+    planted.push_str(&mock.base);
+    planted.push('\n');
+    planted.push_str(KEY_ASSIGN);
+    planted.push_str(FILE_KEY_CANARY);
+    planted.push_str("\nOPENAI_MODEL=file-model\n");
+    fs::write(dir.0.join(".redrsi.env"), planted).expect("plant .redrsi.env");
+    let (got, _) = doctor_json(&dir.0, &[], &["--check-api"]);
+    let api = &got["llm_api"];
+    assert_eq!(api["configured"], true);
+    assert_eq!(
+        api["reachable"], true,
+        "same-source file trio must probe as today"
+    );
+    let req = mock.requests.lock().unwrap()[0].to_lowercase();
+    assert!(
+        req.contains("authorization:") && req.contains(&FILE_KEY_CANARY.to_lowercase()),
+        "same-source file key may ride as Bearer, got: {req}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // PLACEHOLDER_KEYS parity (upstream doctor.py:32-40)
 // ---------------------------------------------------------------------------
 

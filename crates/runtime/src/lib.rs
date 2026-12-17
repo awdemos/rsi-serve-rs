@@ -21,7 +21,7 @@ pub use ablation::{
     CalibrationSample, GateResult, GateVerdict, GoldenMode, VERIFY_TIMEOUT, VerifyLosslessOptions,
     VerifyLosslessOutput, assemble_baseline, evaluate_gate, run_verify_lossless,
 };
-pub use envfile::{load_redrsi_env, parse_env_file};
+pub use envfile::{EnvSource, load_redrsi_env, load_redrsi_env_with_provenance, parse_env_file};
 pub use golden::{
     GateOutcome, GoldenError, GoldenInput, GoldenState, PackContext, TfDivergence,
     WorkloadContract, calibrate_tolerances, compute_tf_divergence, load_reference_pack,
