@@ -624,6 +624,63 @@ impl Drop for FakeWorktreeEngineAdapter {
     }
 }
 
+/// Mechanical containment for LLM-supplied edit paths at the worktree sink
+/// (adversarial review, fake-adapter item): `root.join(rel)` alone honours
+/// an absolute `rel` (discarding the root) and `..` escapes. Reject both,
+/// then require the resolved target (nearest existing parent canonicalized,
+/// remainder appended) to stay inside the canonicalized root — the same
+/// rule as the `rsi-runtime` candidate-source sink, kept local because the
+/// scheduler crate cannot depend on `rsi-runtime` (no Cargo.toml changes).
+/// Fixed message on `Err`; callers must not touch the filesystem on `Err`.
+const PATH_ESCAPE_MSG: &str = "edit path escapes the engine worktree";
+
+fn contained_worktree_path(root: &Path, rel: &str) -> Result<PathBuf, ApplyError> {
+    let relp = Path::new(rel);
+    if rel.trim().is_empty()
+        || relp.is_absolute()
+        || relp
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(ApplyError::Engine(PATH_ESCAPE_MSG.to_owned()));
+    }
+    let base =
+        fs::canonicalize(root).map_err(|_| ApplyError::Engine(PATH_ESCAPE_MSG.to_owned()))?;
+    let target = base.join(relp);
+    let mut existing = target.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(ApplyError::Engine(PATH_ESCAPE_MSG.to_owned()));
+        };
+        tail.push(name.to_os_string());
+        existing = existing
+            .parent()
+            .ok_or_else(|| ApplyError::Engine(PATH_ESCAPE_MSG.to_owned()))?;
+    }
+    let resolved = existing
+        .canonicalize()
+        .map_err(|_| ApplyError::Engine(PATH_ESCAPE_MSG.to_owned()))?;
+    let mut full = resolved;
+    for name in tail.iter().rev() {
+        full.push(name);
+    }
+    if !full.starts_with(&base) {
+        return Err(ApplyError::Engine(PATH_ESCAPE_MSG.to_owned()));
+    }
+    // Existing final component: writes follow symlinks, so a planted link
+    // must resolve inside the root as well.
+    if full.symlink_metadata().is_ok() {
+        let canon = full
+            .canonicalize()
+            .map_err(|_| ApplyError::Engine(PATH_ESCAPE_MSG.to_owned()))?;
+        if !canon.starts_with(&base) {
+            return Err(ApplyError::Engine(PATH_ESCAPE_MSG.to_owned()));
+        }
+    }
+    Ok(full)
+}
+
 impl EngineAdapter for FakeWorktreeEngineAdapter {
     fn engine_kind(&self) -> &str {
         "fake-worktree"
@@ -642,7 +699,7 @@ impl EngineAdapter for FakeWorktreeEngineAdapter {
                     file_path: edit.file_path.clone(),
                 });
             }
-            let path = self.root.join(&edit.file_path);
+            let path = contained_worktree_path(&self.root, &edit.file_path)?;
             let content = fs::read_to_string(&path).map_err(|_| ApplyError::FileNotFound {
                 path: edit.file_path.clone(),
             })?;
@@ -674,7 +731,7 @@ impl EngineAdapter for FakeWorktreeEngineAdapter {
         {
             let mut log = self.written.lock().expect("fake state poisoned");
             for (rel, new_content) in &planned {
-                let path = self.root.join(rel);
+                let path = contained_worktree_path(&self.root, rel)?;
                 if !log.iter().any(|(p, _)| p == &path) {
                     log.push((path.clone(), fs::read(&path).ok()));
                 }
@@ -826,6 +883,64 @@ mod tests {
             .unwrap()
             .trim()
             .to_owned()
+    }
+
+    #[test]
+    fn fake_worktree_apply_rejects_escaping_edit_paths() {
+        // Adversarial review (fake-adapter item): `root.join(file_path)`
+        // must not honor absolute paths or `..` — the sink sees raw
+        // LLM-supplied keys (the leading-'/'-trimming ACL gate is a
+        // preflight, not this sink).
+        let adapter = FakeWorktreeEngineAdapter::new(tree());
+        let abs_target =
+            std::env::temp_dir().join(format!("rsi-fake-abs-{}.py", std::process::id()));
+        let dotdot_target = adapter.root().parent().unwrap().join("rsi-fake-escape.py");
+        let deep_target = adapter.root().parent().unwrap().join("rsi-fake-deep.py");
+        for p in [&abs_target, &dotdot_target, &deep_target] {
+            let _ = fs::remove_file(p);
+        }
+        let bad = [
+            "../rsi-fake-escape.py",
+            abs_target.to_str().unwrap(),
+            "a/../../rsi-fake-deep.py",
+            "",
+        ];
+        for path in bad {
+            let mut req = edit_req("esc");
+            req.edits[0].file_path = path.to_owned();
+            let err = adapter
+                .apply_patch(&req)
+                .expect_err("escaping edit path must be rejected");
+            assert_eq!(err.to_string(), "edit path escapes the engine worktree");
+        }
+        assert!(adapter.pending_writes().is_empty());
+        assert!(adapter.applied_req_ids().is_empty());
+        assert_eq!(
+            fs::read_to_string(adapter.root().join("layer.py")).unwrap(),
+            "value = 1\n"
+        );
+        for p in [&abs_target, &dotdot_target, &deep_target] {
+            assert!(!p.exists(), "wrote outside the worktree at {}", p.display());
+            let _ = fs::remove_file(p);
+        }
+
+        // Legitimate nested paths still apply (containment is not
+        // over-blocking).
+        let nested = FakeWorktreeEngineAdapter::new({
+            let mut t = tree();
+            t.insert("python/nested/mod.py".to_owned(), "X = 1\n".to_owned());
+            t
+        });
+        let mut req = edit_req("nest");
+        req.edits[0].file_path = "python/nested/mod.py".to_owned();
+        req.edits[0].search_code = "X = 1".to_owned();
+        req.edits[0].replace_code = "X = 2".to_owned();
+        let out = nested.apply_patch(&req).expect("nested path must apply");
+        assert_eq!(out.edits_applied, 1);
+        assert_eq!(
+            fs::read_to_string(nested.root().join("python/nested/mod.py")).unwrap(),
+            "X = 2\n"
+        );
     }
 
     #[test]
