@@ -4,6 +4,8 @@ mod envfile;
 mod hardware;
 mod measurement;
 mod ownership;
+pub mod taxonomy;
+pub mod taxonomy_tables;
 
 pub use envfile::{load_redrsi_env, parse_env_file};
 pub use hardware::{
