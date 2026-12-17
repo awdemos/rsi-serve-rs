@@ -1,5 +1,6 @@
 //! runtime — see docs/PORT_MAP.md
 
+pub mod ablation;
 mod envfile;
 pub mod golden;
 mod hardware;
@@ -13,6 +14,11 @@ pub mod taxonomy;
 pub mod taxonomy_tables;
 pub mod workspace;
 
+pub use ablation::{
+    AblationError, AccuracySection, BaselineCalibration, BaselineError, BenchmarkSection,
+    CalibrationSample, GateResult, GateVerdict, GoldenMode, VERIFY_TIMEOUT, VerifyLosslessOptions,
+    VerifyLosslessOutput, assemble_baseline, evaluate_gate, run_verify_lossless,
+};
 pub use envfile::{load_redrsi_env, parse_env_file};
 pub use golden::{
     GateOutcome, GoldenError, GoldenInput, GoldenState, PackContext, TfDivergence,
@@ -29,7 +35,10 @@ pub use hotswap::{
     WarmupKind, WarmupSpec, apply_verify_and_commit_or_revert,
 };
 pub use launch_cfg::{LaunchCfg, LaunchDerivation, build_default_launch_cfg};
-pub use measurement::{IncompleteMeasurement, SpeedSample, require_complete_measurement};
+pub use measurement::{
+    IncompleteMeasurement, LabeledIncompleteMeasurement, SpeedSample, require_complete_measurement,
+    require_complete_measurement_labeled,
+};
 pub use ownership::{
     KillSignal, TerminationReport, enable_child_subreaper, os_kill, owned_processes,
     reap_zombie_children, terminate_owned,

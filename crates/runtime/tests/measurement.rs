@@ -6,7 +6,10 @@
 //! complete. Partial batches (rounded error rates, dropped requests, NaN
 //! timings, zero throughput) are rejected with upstream message parity.
 
-use rsi_runtime::{IncompleteMeasurement, SpeedSample, require_complete_measurement};
+use rsi_runtime::{
+    IncompleteMeasurement, SpeedSample, require_complete_measurement,
+    require_complete_measurement_labeled,
+};
 
 /// Upstream valid fixture: `{'latency_ms':100,'output_tok_s':1000,
 /// 'error_rate':0,'errors':0}` (test_measurement.py:27).
@@ -208,4 +211,43 @@ fn full_result_dict_sample_passes() {
         ..valid()
     };
     assert!(require_complete_measurement(&m).is_ok());
+}
+
+// ---------------------------------------------------------------------------
+// T4-review carry-forward (M2 Task 11): upstream measurement.py:5 takes a
+// `label` argument and workspace.py:541-544 passes per-sample labels
+// ('untimed_warmup', 'full_1', ...). The labeled sibling carries that label
+// into the message; the fixed-label API and its output are unchanged.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn labeled_reject_carries_sample_label() {
+    let m = SpeedSample {
+        errors: Some(2),
+        ..valid()
+    };
+    let err = require_complete_measurement_labeled(&m, "full_1").unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "full_1: request failures cannot define a performance reference"
+    );
+    // same kind, same check — only the label prefix differs from the default.
+    let default = require_complete_measurement(&m).unwrap_err();
+    assert_eq!(default.to_string(), MSG_FAILURES);
+    assert!(matches!(default, IncompleteMeasurement::RequestFailures));
+    assert!(matches!(err.kind, IncompleteMeasurement::RequestFailures));
+}
+
+#[test]
+fn labeled_invalid_value_uses_sample_label() {
+    let m = SpeedSample {
+        latency_ms: Some(f64::NAN),
+        ..valid()
+    };
+    let err = require_complete_measurement_labeled(&m, "untimed_warmup").unwrap_err();
+    assert_eq!(err.to_string(), "untimed_warmup: invalid latency_ms=nan");
+    assert!(matches!(
+        err.kind,
+        IncompleteMeasurement::InvalidValue { .. }
+    ));
 }
