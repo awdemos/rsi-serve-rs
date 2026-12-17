@@ -3,6 +3,8 @@
 mod envfile;
 pub mod golden;
 mod hardware;
+pub mod hook_channel;
+pub mod hotswap;
 pub mod launch_cfg;
 mod measurement;
 mod ownership;
@@ -20,6 +22,11 @@ pub use golden::{
 pub use hardware::{
     AcceleratorInfo, EngineInfo, accelerator_lock_path, detect_accelerators, detect_engines,
     disk_free_gb,
+};
+pub use hook_channel::{HookChannel, HookCmd, HookError, HookReply, ScriptedHookChannel};
+pub use hotswap::{
+    DEFAULT_MIN_GAIN_PCT, HotSwapState, TransactionMeasurements, TransactionResult, UnitTestReport,
+    WarmupKind, WarmupSpec, apply_verify_and_commit_or_revert,
 };
 pub use launch_cfg::{LaunchCfg, LaunchDerivation, build_default_launch_cfg};
 pub use measurement::{IncompleteMeasurement, SpeedSample, require_complete_measurement};
