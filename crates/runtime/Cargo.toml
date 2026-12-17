@@ -6,4 +6,6 @@ edition = "2024"
 [dependencies]
 anyhow = { workspace = true }
 libc = { workspace = true }
+rsi-governance = { path = "../governance" }
+rustpython-parser = "0.4.0"
 serde_json = { workspace = true }
