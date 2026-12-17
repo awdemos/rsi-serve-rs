@@ -1,0 +1,886 @@
+//! Integration tests for `rsi_runtime::golden` + `rsi_runtime::seam` — the
+//! Rust port of the two-level lossless golden gate
+//! (`redrsi_serve/runtime/evaluation.py:428-529`), TF divergence
+//! (:334-354), reference lock/calibration (:356-393), reference pack
+//! (`reference_pack.py`) and `_infer_one` HTTP shapes (:80-172), plus the
+//! upstream stub tests in `tests/test_reference_pack.py` and
+//! `tests/test_gpu_dispatch.py:98-105`.
+//!
+//! Contract: every gate decision, tolerance floor, and rejection string
+//! matches upstream byte-for-byte; inference is injected through
+//! [`InferenceSeam`] (scripted fake here; [`HttpSeam`] covered for
+//! URL/payload/parse construction only — no network on this 0-GPU host).
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use rsi_runtime::golden::{
+    GateOutcome, GoldenInput, GoldenState, WorkloadContract, calibrate_tolerances,
+    compute_tf_divergence, load_reference_pack, lock_verified_golden_reference,
+    run_golden_accuracy, save_reference_pack,
+};
+use rsi_runtime::seam::{
+    HttpSeam, InferBatch, InferResult, InferenceSeam, SeamError, build_sglang_payload,
+    build_vllm_payload, last_n_tf, parse_sglang_response, parse_token_id, parse_vllm_response,
+};
+
+// ---------------------------------------------------------------------------
+// Scripted fake seam (upstream stubs `_infer_one` / `_http_json` the same way:
+// test_reference_pack.py:69-79, test_commit_transaction.py:26-27).
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct FakeSeam {
+    infer: Mutex<VecDeque<Result<InferResult, String>>>,
+    tf: Mutex<VecDeque<Result<Vec<Vec<f64>>, String>>>,
+}
+
+impl FakeSeam {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self::default())
+    }
+    fn queue_infer(&self, r: Result<InferResult, String>) -> &Self {
+        self.infer.lock().unwrap().push_back(r);
+        self
+    }
+    fn queue_tf(&self, r: Result<Vec<Vec<f64>>, String>) -> &Self {
+        self.tf.lock().unwrap().push_back(r);
+        self
+    }
+}
+
+impl InferenceSeam for FakeSeam {
+    fn infer(&self, prompts: &[Vec<i64>], _max_new: usize) -> Result<InferBatch, SeamError> {
+        let _ = prompts;
+        let r = self
+            .infer
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| SeamError {
+                message: "fake seam: infer script exhausted".into(),
+            })?;
+        Ok(vec![r.map_err(|m| SeamError { message: m })?])
+    }
+
+    fn teacher_forced(
+        &self,
+        _prompts: &[Vec<i64>],
+        _tokens: &[Vec<i64>],
+    ) -> Result<Vec<Vec<f64>>, SeamError> {
+        self.tf
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| SeamError {
+                message: "fake seam: tf script exhausted".into(),
+            })?
+            .map_err(|m| SeamError { message: m })
+    }
+}
+
+fn res(text: &str, ids: Vec<i64>, lps: Vec<f64>) -> Result<InferResult, String> {
+    let n = ids.len() as u64;
+    Ok(InferResult {
+        text: text.to_string(),
+        output_ids: ids,
+        output_logprobs: lps,
+        input_ids: vec![],
+        input_logprobs: vec![],
+        completion_tokens: n,
+    })
+}
+
+/// One golden item mirroring the upstream test fixtures
+/// (test_reference_pack.py:16-21: inputs `([1,2,3],2)`, tokens `[[4,5]]`).
+fn state_one() -> GoldenState {
+    GoldenState {
+        inputs: vec![GoldenInput {
+            ids: vec![1, 2, 3],
+            max_new: 2,
+        }],
+        tokens: vec![vec![4, 5]],
+        first_lps: vec![-0.1],
+        tf_lps: None,
+        acc_bytes: b"answer|4,5".to_vec(),
+        tol_mean_p_diff: 0.025,
+        tol_p95_p_diff: 0.095,
+        tol_w_kl: 0.025,
+        speed_inputs: vec![vec![1, 2, 3], vec![7, 8, 9]],
+        probe_inputs: vec![vec![1, 2]],
+    }
+}
+
+fn check(state: &mut GoldenState, seam: &dyn InferenceSeam) -> GateOutcome {
+    run_golden_accuracy(state, false, true, seam).expect("gate divergence errors only")
+}
+
+fn record(state: &mut GoldenState, seam: &dyn InferenceSeam) -> GateOutcome {
+    run_golden_accuracy(state, true, true, seam).expect("gate divergence errors only")
+}
+
+// ---------------------------------------------------------------------------
+// Level 1 — byte-exact / strict mode (evaluation.py:484-502).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn record_then_byte_exact_pass() {
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("answer", vec![4, 5], vec![-0.1, -0.2]));
+    let mut state = GoldenState {
+        inputs: vec![GoldenInput {
+            ids: vec![1, 2, 3],
+            max_new: 2,
+        }],
+        ..Default::default()
+    };
+
+    let rec = record(&mut state, &*seam);
+    assert!(rec.ok);
+    assert_eq!(rec.reason, "ok");
+    assert_eq!(rec.packed_bytes, b"answer|4,5");
+    assert_eq!(rec.tokens, vec![vec![4, 5]]);
+    // record path freezes first-lps for the speculative fallback (evaluation.py:485-487)
+    assert_eq!(state.first_lps, vec![-0.1]);
+
+    // lock-style freeze, then the candidate check reproduces bytes exactly
+    state.tokens = rec.tokens.clone();
+    state.acc_bytes = rec.packed_bytes.clone();
+    seam.queue_infer(res("answer", vec![4, 5], vec![-0.1, -0.2]));
+    let out = check(&mut state, &*seam);
+    assert!(out.ok);
+    assert_eq!(out.reason, "byte_exact");
+}
+
+#[test]
+fn strict_mode_rejects_first_token_diff() {
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("answer", vec![4, 9], vec![-0.1, -0.2]));
+    let mut state = state_one();
+    let out = run_golden_accuracy(&mut state, false, false, &*seam).unwrap();
+    assert!(!out.ok);
+    // exact upstream string, evaluation.py:496-501
+    assert_eq!(
+        out.reason,
+        "Strict byte-exact mismatch on Golden #0 pos 1: 9 != 5"
+    );
+}
+
+#[test]
+fn strict_mode_utf8_only_diff_has_own_reason() {
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("other", vec![4, 5], vec![-0.1, -0.2]));
+    let mut state = state_one();
+    let out = run_golden_accuracy(&mut state, false, false, &*seam).unwrap();
+    assert!(!out.ok);
+    assert_eq!(out.reason, "UTF-8 output stream differs on host-only edit");
+}
+
+// ---------------------------------------------------------------------------
+// Level 2 — Δp vs frozen teacher-forced logprobs (:504-521, :334-354).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tf_divergence_within_tolerance_passes() {
+    let seam = FakeSeam::new();
+    // candidate tokens differ (no byte-exact) but TF logprobs identical
+    seam.queue_infer(res("answer", vec![4, 7], vec![-0.1, -0.2]));
+    seam.queue_tf(Ok(vec![vec![-0.1, -0.2]]));
+    let mut state = state_one();
+    state.tf_lps = Some(vec![vec![-0.1, -0.2]]);
+    let out = check(&mut state, &*seam);
+    assert!(out.ok);
+    assert_eq!(
+        out.reason,
+        "lossless_verified(prob_diff=0.0000,w_kl=0.0000)"
+    );
+}
+
+#[test]
+fn tf_divergence_over_tolerance_blocked_with_exact_reason() {
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("answer", vec![4, 7], vec![-0.1, -0.2]));
+    // single position: ref -0.1 vs cand -1.1 → prob_diff 0.5720, w_kl 0.9048
+    seam.queue_tf(Ok(vec![vec![-1.1, -1.1]]));
+    let mut state = state_one();
+    state.tf_lps = Some(vec![vec![-0.1, -0.1]]);
+    let out = check(&mut state, &*seam);
+    assert!(!out.ok);
+    assert_eq!(
+        out.reason,
+        "Precision degradation blocked: prob_diff=0.5720 (tol=0.025, p95=0.5720), weighted_KL=0.9048"
+    );
+}
+
+#[test]
+fn frozen_tf_cannot_downgrade_to_speculative_jaccard() {
+    // port of test_reference_pack.py:85-93: frozen TF present + candidate TF
+    // unavailable must fail with 'unavailable' even when the first-lp/spec
+    // fallback thresholds would have passed.
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("changed", vec![2, 1], vec![-0.1, -0.1]));
+    seam.queue_tf(Err("boom".into()));
+    let mut state = GoldenState {
+        inputs: vec![GoldenInput {
+            ids: vec![10],
+            max_new: 2,
+        }],
+        tokens: vec![vec![1, 2]],
+        acc_bytes: b"old".to_vec(),
+        first_lps: vec![-0.1],
+        tf_lps: Some(vec![vec![-0.1, -0.1]]),
+        ..Default::default()
+    };
+    let out = check(&mut state, &*seam);
+    assert!(!out.ok);
+    assert_eq!(
+        out.reason,
+        "Teacher-forced reference is frozen but candidate logprobs are unavailable"
+    );
+}
+
+#[test]
+fn missing_or_nonfinite_reference_positions_cannot_pass() {
+    // port of test_reference_pack.py:80-83
+    for (cand, msg) in [
+        (
+            vec![vec![f64::NAN]],
+            "Teacher-forced logprobs contain NaN/Inf",
+        ),
+        (
+            vec![vec![]],
+            "Teacher-forced comparison requires every reference position",
+        ),
+        (
+            vec![],
+            "Teacher-forced comparison requires every reference position",
+        ),
+    ] {
+        let err = compute_tf_divergence(&cand, &[vec![-0.1]]).unwrap_err();
+        assert_eq!(err.message, msg);
+    }
+    // NaN surfaces through the gate too (shape matches, values don't)
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("answer", vec![4, 7], vec![-0.1, -0.2]));
+    seam.queue_tf(Ok(vec![vec![f64::NAN, -0.1]]));
+    let mut state = state_one();
+    state.tf_lps = Some(vec![vec![-0.1, -0.2]]);
+    let err = run_golden_accuracy(&mut state, false, true, &*seam).unwrap_err();
+    assert_eq!(err.message, "Teacher-forced logprobs contain NaN/Inf");
+}
+
+#[test]
+fn tf_divergence_values_and_clamp() {
+    // hand-checked: ref -0.1 vs cand -1.1 → p=e^-0.1, p'=e^-1.1
+    let d = compute_tf_divergence(&[vec![-1.1]], &[vec![-0.1]]).unwrap();
+    let p_ref = (-0.1f64).exp();
+    let p_c = (-1.1f64).exp();
+    assert!((d.mean_p_diff - (p_ref - p_c).abs()).abs() < 1e-12);
+    assert!((d.w_kl - p_ref * 1.0).abs() < 1e-12);
+    assert_eq!(d.p95_p_diff, d.mean_p_diff); // single position
+    // clamp at -30: ref -40 vs -40 → both e^-30 → diff 0
+    let d = compute_tf_divergence(&[vec![-40.0]], &[vec![-40.0]]).unwrap();
+    assert_eq!(d.mean_p_diff, 0.0);
+    // p95 index = min(len-1, int(len*0.95)) (evaluation.py:352)
+    let mut cand = vec![];
+    let mut r#ref = vec![];
+    for i in 0..20 {
+        cand.push(vec![if i == 19 { -5.0 } else { -0.1 }]);
+        r#ref.push(vec![-0.1]);
+    }
+    let d = compute_tf_divergence(&cand, &r#ref).unwrap();
+    // int(20*0.95)=19 → the big diff (e^-0.1 - e^-5 ≈ 0.8981) sits exactly at p95
+    assert!((d.p95_p_diff - ((-0.1f64).exp() - (-5.0f64).exp())).abs() < 1e-12);
+    // all-empty rows are shape errors (checked above); equal non-empty → 0
+    let d = compute_tf_divergence(&[vec![-0.5, -0.6]], &[vec![-0.5, -0.6]]).unwrap();
+    assert_eq!((d.mean_p_diff, d.p95_p_diff, d.w_kl), (0.0, 0.0, 0.0));
+}
+
+#[test]
+fn calibration_uses_floors_and_2_5_multiplier() {
+    // upstream :390-392 — max(floor, cal*2.5 + offset), rounded to 4 decimals
+    let tiny = calibrate_tolerances(rsi_runtime::golden::TfDivergence {
+        mean_p_diff: 0.001,
+        p95_p_diff: 0.001,
+        w_kl: 0.001,
+    });
+    assert_eq!(tiny, (0.025, 0.095, 0.025));
+    let big = calibrate_tolerances(rsi_runtime::golden::TfDivergence {
+        mean_p_diff: 0.1,
+        p95_p_diff: 0.1,
+        w_kl: 0.1,
+    });
+    assert_eq!(big, (0.26, 0.275, 0.26));
+}
+
+// ---------------------------------------------------------------------------
+// Speculative fallback (:523-529): rel-err ≤ 0.08 AND Jaccard ≥ 0.35.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spec_fallback_passes_on_thresholds() {
+    let seam = FakeSeam::new();
+    // first lp -0.11 vs frozen -0.1 → rel err 0.01 (denominator max(1,|r|)=1)
+    // tokens share 4 of 8 distinct → jaccard 0.50
+    seam.queue_infer(res("a", vec![1, 2, 3, 4, 7, 8], vec![-0.11; 6]));
+    let mut state = GoldenState {
+        inputs: vec![GoldenInput {
+            ids: vec![10],
+            max_new: 6,
+        }],
+        tokens: vec![vec![1, 2, 3, 4, 5, 6]],
+        acc_bytes: b"a|1,2,3,4,5,6".to_vec(),
+        first_lps: vec![-0.1],
+        ..Default::default()
+    };
+    let out = check(&mut state, &*seam);
+    assert!(out.ok);
+    assert_eq!(out.reason, "spec_lossless(lp0_err=0.0100,jac=0.50)");
+}
+
+#[test]
+fn spec_fallback_fails_below_jaccard() {
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("a", vec![1, 2, 3, 7, 8, 9], vec![-0.11; 6]));
+    let mut state = GoldenState {
+        inputs: vec![GoldenInput {
+            ids: vec![10],
+            max_new: 6,
+        }],
+        tokens: vec![vec![1, 2, 3, 4, 5, 6]],
+        acc_bytes: b"a|1,2,3,4,5,6".to_vec(),
+        first_lps: vec![-0.1],
+        ..Default::default()
+    };
+    let out = check(&mut state, &*seam);
+    assert!(!out.ok);
+    assert_eq!(
+        out.reason,
+        "Speculative precision gate failed (lp0_err=0.0100, jaccard=0.33)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Per-item screens (:435-454).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn screens_length_mismatch() {
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("answer", vec![4, 5, 6], vec![-0.1; 3]));
+    let mut state = state_one();
+    let out = check(&mut state, &*seam);
+    assert!(!out.ok);
+    assert_eq!(out.reason, "Golden #0 length mismatch (3 != 2)");
+    assert!(out.tokens.is_empty() && out.packed_bytes.is_empty());
+}
+
+#[test]
+fn screens_http_error() {
+    let seam = FakeSeam::new();
+    seam.queue_infer(Err("connection refused".into()));
+    let mut state = state_one();
+    let out = check(&mut state, &*seam);
+    assert!(!out.ok);
+    assert_eq!(out.reason, "Golden #0 HTTP error: connection refused");
+}
+
+#[test]
+fn screens_utf8_corruption() {
+    // NUL byte
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("an\u{0}swer", vec![4, 5], vec![-0.1, -0.2]));
+    let mut state = state_one();
+    let out = check(&mut state, &*seam);
+    assert_eq!(out.reason, "Golden #0 UTF-8 byte corruption");
+    // > 4 replacement chars corrupt; 4 is tolerated (evaluation.py:446)
+    let seam = FakeSeam::new();
+    seam.queue_infer(res(
+        "\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
+        vec![4, 5],
+        vec![-0.1, -0.2],
+    ));
+    let mut state = state_one();
+    let out = check(&mut state, &*seam);
+    assert_eq!(out.reason, "Golden #0 UTF-8 byte corruption");
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("ans\u{fffd}wer", vec![4, 5], vec![-0.1, -0.2]));
+    let mut state = state_one();
+    state.acc_bytes = "ans\u{fffd}wer|4,5".as_bytes().to_vec();
+    let out = check(&mut state, &*seam);
+    assert!(out.ok && out.reason == "byte_exact");
+}
+
+#[test]
+fn screens_nan_or_huge_logprobs() {
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("answer", vec![4, 5], vec![f64::NAN, -0.2]));
+    let mut state = state_one();
+    let out = check(&mut state, &*seam);
+    assert_eq!(out.reason, "Golden #0 NaN/Inf detected in logprobs");
+
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("answer", vec![4, 5], vec![-0.1, 2e4]));
+    let mut state = state_one();
+    let out = check(&mut state, &*seam);
+    assert_eq!(out.reason, "Golden #0 NaN/Inf detected in logprobs");
+}
+
+#[test]
+fn screens_repetition_collapse_only_when_comparing() {
+    // frozen reference has 6 distinct tokens; candidate collapses to 2 (:450-452)
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("a", vec![7, 7, 7, 7, 7, 7], vec![-0.1; 6]));
+    let mut state = GoldenState {
+        inputs: vec![GoldenInput {
+            ids: vec![10],
+            max_new: 6,
+        }],
+        tokens: vec![vec![1, 2, 3, 4, 5, 6]],
+        acc_bytes: b"x".to_vec(),
+        first_lps: vec![-0.1],
+        ..Default::default()
+    };
+    let out = check(&mut state, &*seam);
+    assert!(!out.ok);
+    assert_eq!(out.reason, "Golden #0 repetition collapse detected");
+
+    // record_reference never triggers the collapse screen
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("a", vec![7, 7, 7, 7, 7, 7], vec![-0.1; 6]));
+    let mut state2 = GoldenState {
+        inputs: state.inputs.clone(),
+        ..Default::default()
+    };
+    let out = record(&mut state2, &*seam);
+    assert!(out.ok && out.reason == "ok");
+}
+
+// ---------------------------------------------------------------------------
+// Reference pack (reference_pack.py) + pack lock mode (evaluation.py:356-366).
+// ---------------------------------------------------------------------------
+
+fn model_dir(root: &std::path::Path) -> PathBuf {
+    let dir = root.join("model");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), "{\"a\": 1}").unwrap();
+    std::fs::write(dir.join("weights.safetensors"), b"0123456789").unwrap();
+    dir
+}
+
+fn ctx<'a>(model: &'a std::path::Path, head: &str) -> rsi_runtime::golden::PackContext<'a> {
+    rsi_runtime::golden::PackContext {
+        model_path: model,
+        git_head: head.to_string(),
+        workload: WorkloadContract {
+            requests: 2,
+            concurrency: 2,
+            input_len: 3,
+            output_len: 2,
+        },
+    }
+}
+
+#[test]
+fn pack_roundtrip_freezes_inputs_and_tolerances() {
+    // port of test_reference_pack.py:23-32
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let pack = td.join("reference.json");
+    let mut state = state_one();
+    let sha = save_reference_pack(&ctx(&model, "reference"), &state, &pack).unwrap();
+
+    state.tokens = vec![];
+    state.tol_p95_p_diff = 999.0;
+    let loaded = load_reference_pack(&ctx(&model, "reference"), &mut state, &pack).unwrap();
+    assert_eq!(loaded, sha);
+    assert_eq!(state.tokens, vec![vec![4, 5]]);
+    assert_eq!(state.tol_p95_p_diff, 0.095);
+
+    // workload contract mismatch (engine speed_concurrency=3 case)
+    let ctx2 = rsi_runtime::golden::PackContext {
+        model_path: &model,
+        git_head: "reference".into(),
+        workload: WorkloadContract {
+            requests: 2,
+            concurrency: 3,
+            input_len: 3,
+            output_len: 2,
+        },
+    };
+    let err = load_reference_pack(&ctx2, &mut state, &pack).unwrap_err();
+    assert_eq!(
+        err.message,
+        "Reference pack workload differs; start a separately identified protocol"
+    );
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn pack_rejects_corruption_and_changed_model() {
+    // port of test_reference_pack.py:34-42
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let pack = td.join("reference.json");
+    let state = state_one();
+    save_reference_pack(&ctx(&model, "reference"), &state, &pack).unwrap();
+
+    std::fs::write(model.join("config.json"), "{\"changed\": true}").unwrap();
+    let mut st = state.clone();
+    let err = load_reference_pack(&ctx(&model, "reference"), &mut st, &pack).unwrap_err();
+    assert_eq!(
+        err.message,
+        "Reference pack belongs to different model metadata/weight manifest"
+    );
+    std::fs::write(model.join("config.json"), "{\"a\": 1}").unwrap();
+
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pack).unwrap()).unwrap();
+    doc["payload"]["tolerances"][0] = serde_json::json!(99);
+    std::fs::write(&pack, serde_json::to_string(&doc).unwrap()).unwrap();
+    let err = load_reference_pack(&ctx(&model, "reference"), &mut st, &pack).unwrap_err();
+    assert_eq!(err.message, "Reference pack integrity/schema mismatch");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn pack_rejects_incomplete_numerical_reference() {
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let pack = td.join("reference.json");
+    let mut state = state_one();
+    state.tokens = vec![vec![4]]; // inconsistent with ([1,2,3], 2)
+    save_reference_pack(&ctx(&model, "reference"), &state, &pack).unwrap();
+    let mut st = GoldenState::default();
+    let err = load_reference_pack(&ctx(&model, "reference"), &mut st, &pack).unwrap_err();
+    assert_eq!(err.message, "Incomplete numerical reference");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn pack_lock_failure_raises_and_writes_validation_json() {
+    // upstream :356-366 + test_gpu_dispatch.py:98-105 spirit: failure raises,
+    // no recalibration, exact caveat string in reference_validation.json.
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let run = td.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let pack = td.join("reference.json");
+    let state = state_one();
+    let sha = save_reference_pack(&ctx(&model, "reference"), &state, &pack).unwrap();
+
+    let seam = FakeSeam::new();
+    seam.queue_infer(Err("connection refused".into()));
+    let mut st = GoldenState::default();
+    let err = lock_verified_golden_reference(
+        &ctx(&model, "reference"),
+        &mut st,
+        &*seam,
+        Some(&pack),
+        &run,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.message,
+        "Frozen numerical reference failed; no recalibration allowed: Golden #0 HTTP error: connection refused"
+    );
+
+    let doc: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(run.join("reference_validation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(doc["passed"], false);
+    assert_eq!(doc["reason"], "Golden #0 HTTP error: connection refused");
+    // exact upstream caveat string (evaluation.py:363)
+    assert_eq!(
+        doc["scope"],
+        "frozen numerical screen; not end-task qualification"
+    );
+    assert_eq!(doc["reference_pack_sha256"], sha.as_str());
+    assert!(doc["ts"].as_f64().unwrap() > 0.0);
+    // no recalibration: tolerances stay at pack values
+    assert_eq!(
+        (st.tol_mean_p_diff, st.tol_p95_p_diff, st.tol_w_kl),
+        (0.025, 0.095, 0.025)
+    );
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn pack_lock_success_writes_passed_validation() {
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let run = td.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let pack = td.join("reference.json");
+    let state = state_one();
+    let sha = save_reference_pack(&ctx(&model, "reference"), &state, &pack).unwrap();
+
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("answer", vec![4, 5], vec![-0.1, -0.2]));
+    let mut st = GoldenState::default();
+    let out_sha = lock_verified_golden_reference(
+        &ctx(&model, "reference"),
+        &mut st,
+        &*seam,
+        Some(&pack),
+        &run,
+    )
+    .unwrap();
+    assert_eq!(out_sha, sha);
+    let doc: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(run.join("reference_validation.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(doc["passed"], true);
+    assert_eq!(doc["reason"], "byte_exact");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+// ---------------------------------------------------------------------------
+// Fresh reference lock (:367-393): double pass, stability filter, calibration.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fresh_lock_double_pass_then_byte_exact_and_pack_written() {
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let run = td.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+
+    let seam = FakeSeam::new();
+    for _ in 0..2 {
+        // two identical passes → stable
+        seam.queue_infer(res("answer", vec![4, 5], vec![-0.1, -0.2]));
+        seam.queue_infer(res("other", vec![6, 7], vec![-0.3, -0.4]));
+    }
+    // calibration: identical TF batch-1 vs batch-6 → floor tolerances
+    seam.queue_tf(Ok(vec![vec![-0.1, -0.2], vec![-0.3, -0.4]]));
+    seam.queue_tf(Ok(vec![vec![-0.1, -0.2], vec![-0.3, -0.4]]));
+
+    let mut state = GoldenState {
+        inputs: vec![
+            GoldenInput {
+                ids: vec![1, 2, 3],
+                max_new: 2,
+            },
+            GoldenInput {
+                ids: vec![3, 2, 1],
+                max_new: 2,
+            },
+        ],
+        ..Default::default()
+    };
+    let sha = lock_verified_golden_reference(&ctx(&model, "head1"), &mut state, &*seam, None, &run)
+        .unwrap();
+    assert!(!sha.is_empty());
+    assert!(run.join("reference_pack.json").is_file());
+    assert_eq!(state.tokens, vec![vec![4, 5], vec![6, 7]]);
+    assert_eq!(state.acc_bytes, b"answer|4,5\nother|6,7");
+    assert_eq!(
+        (state.tol_mean_p_diff, state.tol_p95_p_diff, state.tol_w_kl),
+        (0.025, 0.095, 0.025)
+    );
+    assert!(state.tf_lps.is_some());
+
+    // post-lock candidate check is byte-exact
+    seam.queue_infer(res("answer", vec![4, 5], vec![-0.1, -0.2]));
+    seam.queue_infer(res("other", vec![6, 7], vec![-0.3, -0.4]));
+    let out = check(&mut state, &*seam);
+    assert!(out.ok && out.reason == "byte_exact");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn fresh_lock_pass1_failure_raises_with_prefix() {
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let run = td.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let seam = FakeSeam::new();
+    seam.queue_infer(Err("boom".into()));
+    let mut state = GoldenState {
+        inputs: vec![GoldenInput {
+            ids: vec![1],
+            max_new: 2,
+        }],
+        ..Default::default()
+    };
+    let err = lock_verified_golden_reference(&ctx(&model, "h"), &mut state, &*seam, None, &run)
+        .unwrap_err();
+    assert_eq!(
+        err.message,
+        "Failed initial Golden pass 1: Golden #0 HTTP error: boom"
+    );
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn fresh_lock_unstable_under_3_stable_keeps_pass1() {
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let run = td.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let seam = FakeSeam::new();
+    // pass1 and pass2 disagree on the only item → 1 stable < 3 → no filter,
+    // and upstream keeps the PASS-1 tokens (:374-381: tok1 is only reassigned
+    // on a successful filtered re-lock).
+    seam.queue_infer(res("a", vec![1, 1], vec![-0.1, -0.1]));
+    seam.queue_infer(res("a", vec![2, 2], vec![-0.1, -0.1]));
+    seam.queue_tf(Err("no tf".into())); // calibration unavailable → defaults kept
+    let mut state = GoldenState {
+        inputs: vec![GoldenInput {
+            ids: vec![1],
+            max_new: 2,
+        }],
+        ..Default::default()
+    };
+    lock_verified_golden_reference(&ctx(&model, "h"), &mut state, &*seam, None, &run).unwrap();
+    assert_eq!(state.tokens, vec![vec![1, 1]]);
+    assert!(state.tf_lps.is_none());
+    assert_eq!(
+        (state.tol_mean_p_diff, state.tol_p95_p_diff, state.tol_w_kl),
+        (0.025, 0.095, 0.025)
+    );
+    drop(std::fs::remove_dir_all(&td));
+}
+
+// ---------------------------------------------------------------------------
+// HttpSeam — URL/payload/parse construction only, NO network (0-GPU host).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn http_seam_endpoints_and_kinds() {
+    let sg = HttpSeam::new("sglang", 30000);
+    assert_eq!(sg.path_for(), "/generate");
+    assert_eq!(sg.endpoint("/generate"), "http://127.0.0.1:30000/generate");
+    // vLLM and vLLM-Ascend both use the OpenAI-compatible completions path
+    for kind in ["vllm", "vllm-ascend"] {
+        let v = HttpSeam::new(kind, 8000);
+        assert_eq!(v.path_for(), "/v1/completions");
+        assert_eq!(
+            v.endpoint("/v1/completions"),
+            "http://127.0.0.1:8000/v1/completions"
+        );
+    }
+}
+
+#[test]
+fn sglang_payload_shape() {
+    // evaluation.py:91-104 — temp 0.0, ignore_eos, ids or text, optional lsl
+    let p = build_sglang_payload(&[1, 2, 3], 32, true, None);
+    assert_eq!(p["sampling_params"]["temperature"], 0.0);
+    assert_eq!(p["sampling_params"]["max_new_tokens"], 32);
+    assert_eq!(p["sampling_params"]["ignore_eos"], true);
+    assert_eq!(p["return_logprob"], true);
+    assert_eq!(p["input_ids"], serde_json::json!([1, 2, 3]));
+    assert!(p.get("text").is_none());
+    assert!(p.get("logprob_start_len").is_none());
+    let p = build_sglang_payload(&[1], 8, true, Some(0));
+    assert_eq!(p["logprob_start_len"], 0);
+}
+
+#[test]
+fn vllm_payload_shape() {
+    // evaluation.py:124-135
+    let p = build_vllm_payload("m", &[1, 2], 32, true, None);
+    assert_eq!(p["model"], "m");
+    assert_eq!(p["prompt"], serde_json::json!([1, 2]));
+    assert_eq!(p["max_tokens"], 32);
+    assert_eq!(p["temperature"], 0.0);
+    assert_eq!(p["ignore_eos"], true);
+    assert_eq!(p["logprobs"], 1);
+    assert_eq!(p["return_tokens_as_token_ids"], true);
+    assert!(p.get("echo").is_none());
+    let p = build_vllm_payload("m", &[1, 2], 1, true, Some(1));
+    assert_eq!(p["echo"], true);
+}
+
+#[test]
+fn sglang_response_parsing_filters() {
+    // evaluation.py:106-121 — output/input token ids need (list, x[1] not None);
+    // logprob values only need x[0] not None; completion_tokens falls back.
+    let resp = serde_json::json!({
+        "text": "hello",
+        "meta_info": {
+            "output_token_logprobs": [[-0.1, 5], [-0.2, null], [-0.3, 7]],
+            "input_token_logprobs": [[-1.0, 1], [-2.0, 2]],
+            "completion_tokens": 2
+        }
+    });
+    let r = parse_sglang_response(&resp).unwrap();
+    assert_eq!(r.text, "hello");
+    assert_eq!(r.output_ids, vec![5, 7]);
+    assert_eq!(r.output_logprobs, vec![-0.1, -0.2, -0.3]);
+    assert_eq!(r.input_ids, vec![1, 2]);
+    assert_eq!(r.input_logprobs, vec![-1.0, -2.0]);
+    assert_eq!(r.completion_tokens, 2);
+    // missing completion_tokens → len(tok_ids); missing meta → empty lists
+    let resp = serde_json::json!({"text": "", "meta_info": {"output_token_logprobs": []}});
+    let r = parse_sglang_response(&resp).unwrap();
+    assert_eq!(r.output_ids, Vec::<i64>::new());
+    assert_eq!(r.completion_tokens, 0);
+}
+
+#[test]
+fn vllm_token_id_parse_and_echo_boundary() {
+    // test_reference_pack.py:65-78 — real ids via `token_id:(\d+)`, prompt
+    // boundary excludes the prompt from generated output.
+    assert_eq!(
+        parse_token_id(&serde_json::json!("token_id:42")).unwrap(),
+        42
+    );
+    assert_eq!(parse_token_id(&serde_json::json!(7)).unwrap(), 7);
+    let err = parse_token_id(&serde_json::json!("plain")).unwrap_err();
+    assert_eq!(
+        err.message,
+        "Completion server did not return real token IDs; teacher-forced validation cannot use hashes of token text"
+    );
+
+    let resp = serde_json::json!({"choices": [{"text": "abc", "logprobs": {
+        "tokens": ["token_id:1", "token_id:2", "token_id:3"],
+        "token_logprobs": [null, -0.2, -0.3]}}],
+        "usage": {"prompt_tokens": 2, "completion_tokens": 1}});
+    let r = parse_vllm_response(&resp, Some(2)).unwrap();
+    assert_eq!(r.input_ids, vec![1, 2]);
+    assert_eq!(r.input_logprobs, vec![-0.2]);
+    assert_eq!(r.output_ids, vec![3]);
+    assert_eq!(r.output_logprobs, vec![-0.3]);
+    assert_eq!(r.completion_tokens, 1);
+
+    // no logprob_start_len → everything is output, inputs empty
+    let r = parse_vllm_response(&resp, None).unwrap();
+    assert_eq!(r.output_ids, vec![1, 2, 3]);
+    assert!(r.input_ids.is_empty());
+    assert_eq!(r.output_logprobs, vec![-0.2, -0.3]);
+    assert_eq!(r.completion_tokens, 1);
+
+    // broken boundary
+    let resp = serde_json::json!({"choices": [{"text": "", "logprobs": {
+        "tokens": ["token_id:1"], "token_logprobs": [-0.1]}}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 0}});
+    let err = parse_vllm_response(&resp, Some(5)).unwrap_err();
+    assert_eq!(err.message, "Echo logprobs lack a valid prompt boundary");
+}
+
+#[test]
+fn teacher_forced_tail_slicing() {
+    // evaluation.py:322-323 — vals[-max_new:] iff len(vals) >= max_new
+    assert_eq!(last_n_tf(&[1.0, 2.0, 3.0], 2), Some(vec![2.0, 3.0]));
+    assert_eq!(last_n_tf(&[1.0], 2), None);
+    assert_eq!(last_n_tf(&[-0.5], 1), Some(vec![-0.5]));
+}
+
+fn tempfile_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "rsi-golden-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
