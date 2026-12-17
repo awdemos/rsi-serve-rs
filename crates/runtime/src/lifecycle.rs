@@ -59,7 +59,10 @@ use crate::hook_channel::{HookChannel, HookCmd};
 use crate::launch_cfg::LaunchCfg;
 use crate::ownership::{KillSignal, os_kill, owned_processes, terminate_owned};
 use crate::spawner::{ProcHandle, ProcessSpawner, SpawnError};
-use crate::workspace::{CliSchema, launch_module_args};
+use crate::workspace::{
+    CliSchema, MAX_ARTIFACT_READ, MAX_LOG_READ, launch_module_args, read_tail_capped,
+    read_text_capped, write_no_follow,
+};
 
 /// Upstream `_ADMIN_KEY` (runtime/hardware.py:39) — fixed public literal,
 /// not a secret; parity-required in the engine env.
@@ -423,12 +426,14 @@ pub fn pd_boot_timeout_s(baseline_startup_sec: f64) -> f64 {
 /// for a fatal marker; first matching line, stripped, ≤1800 chars.
 #[must_use]
 pub fn terminal_startup_failure(path: &Path) -> String {
-    const MAX_SCAN: usize = 1024 * 1024;
-    let Ok(bytes) = std::fs::read(path) else {
+    const MAX_SCAN: u64 = 1024 * 1024;
+    // M2-B T1 (MEDIUM-1): bounded tail read — same last-1-MiB window as
+    // before, but the file is never buffered whole (engine logs are
+    // attacker-writable and unbounded).
+    let Ok(bytes) = read_tail_capped(path, MAX_SCAN) else {
         return String::new();
     };
-    let start = bytes.len().saturating_sub(MAX_SCAN);
-    let text = String::from_utf8_lossy(&bytes[start..]).into_owned();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     for line in text.lines() {
         if FATAL_STARTUP_MARKERS.iter().any(|m| line.contains(*m)) {
             let trimmed = line.trim();
@@ -479,7 +484,10 @@ pub fn error_line_match(line: &str) -> Option<String> {
 pub fn summarize_log(path: &Path) -> String {
     const MAX_LINE: usize = 1800;
     const MAX_SUMMARY: usize = 26000;
-    let Ok(text) = std::fs::read_to_string(path) else {
+    // M2-B T1 (MEDIUM-1): capped read (engine log ≤ 64 MiB); overflow
+    // degrades to "" exactly like the old read failure. Documented
+    // deviation: logs above the cap no longer summarize (upstream uncapped).
+    let Ok(text) = read_text_capped(path, MAX_LOG_READ) else {
         return String::new();
     };
     let mut tail: std::collections::VecDeque<String> =
@@ -564,7 +572,7 @@ pub fn extract_traceback_frames(joined_log_text: &str, engine_dir: &Path) -> Vec
         let resolved = fp.canonicalize().unwrap_or_else(|_| fp.to_path_buf());
         if resolved.starts_with(&engine_resolved)
             && resolved.is_file()
-            && let Ok(src) = std::fs::read_to_string(&resolved)
+            && let Ok(src) = read_text_capped(&resolved, MAX_ARTIFACT_READ)
         {
             let lines: Vec<&str> = src.lines().collect();
             let lo = line.saturating_sub(5);
@@ -1490,7 +1498,7 @@ impl EngineLifecycle {
         if !cfg_file.is_file() {
             return false;
         }
-        let Ok(text) = std::fs::read_to_string(&cfg_file) else {
+        let Ok(text) = read_text_capped(&cfg_file, MAX_ARTIFACT_READ) else {
             return false;
         };
         let Ok(m_cfg) = serde_json::from_str::<Value>(&text) else {
@@ -1892,7 +1900,8 @@ impl EngineLifecycle {
             }
             let exited = self.proc.as_mut().and_then(|p| p.poll());
             if exited.is_some() {
-                let log_txt = std::fs::read_to_string(&log_path).unwrap_or_default();
+                // M2-B T1 (MEDIUM-1): capped log read; overflow degrades like a read failure.
+                let log_txt = read_text_capped(&log_path, MAX_LOG_READ).unwrap_or_default();
                 if boot_launch.get("weight_cache_mode").and_then(Value::as_str) == Some("client")
                     && (log_txt.contains("WeightCacheModelLoader")
                         || log_txt.contains("IpcModelLoader"))
@@ -1991,10 +2000,12 @@ impl EngineLifecycle {
                                     &self.generation_id.clone(),
                                 ) {
                                     Ok(()) => {
-                                        let _ = std::fs::write(
-                                            self.spec.run_dir.join("worker_identity.json"),
+                                        // M2-B T1 (MEDIUM-2): symlink-resistant write (shared run dir).
+                                        let _ = write_no_follow(
+                                            &self.spec.run_dir.join("worker_identity.json"),
                                             serde_json::to_string_pretty(&workers)
-                                                .unwrap_or_default(),
+                                                .unwrap_or_default()
+                                                .as_bytes(),
                                         );
                                         self.hook_supported = true;
                                     }

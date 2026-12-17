@@ -38,6 +38,9 @@ use rsi_governance::sha256_hex;
 use serde_json::{Value, json};
 
 use crate::seam::InferenceSeam;
+use crate::workspace::{
+    MAX_ARTIFACT_READ, MAX_PACK_READ, read_capped, read_text_capped, write_no_follow,
+};
 
 /// ValueError-equivalent carrying the exact upstream message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,6 +359,24 @@ pub fn run_golden_accuracy(
     if !allow_bf16_ulp {
         for (idx, (got, exp)) in all_tokens.iter().zip(state.tokens.iter()).enumerate() {
             if got != exp {
+                // M2-B T1 (MEDIUM-4): length mismatch first — upstream's
+                // `got[first_diff]` would IndexError on an empty/short
+                // candidate row (reachable with a max_new=0 pack); a typed
+                // rejection keeps the gate total. Documented deviation.
+                if got.len() != exp.len() {
+                    return Ok(GateOutcome {
+                        ok: false,
+                        reason: format!(
+                            "length mismatch at Golden #{idx} (len {} vs {})",
+                            got.len(),
+                            exp.len()
+                        ),
+                        tokens: all_tokens,
+                        packed_bytes,
+                    });
+                }
+                // Equal lengths and differing rows => a differing position
+                // exists; `position` cannot return None here.
                 let first_diff = got.iter().zip(exp).position(|(a, b)| a != b).unwrap_or(0);
                 return Ok(GateOutcome {
                     ok: false,
@@ -504,7 +525,8 @@ fn model_identity(model_path: &Path) -> Value {
             || name == "preprocessor_config.json"
             || name.ends_with(".index.json");
         if is_json && is_manifest {
-            if let Ok(bytes) = std::fs::read(&path) {
+            // M2-B T1 (MEDIUM-1): capped manifest read (operator model dir).
+            if let Ok(bytes) = read_capped(&path, MAX_ARTIFACT_READ) {
                 manifests.insert(name, json!(sha256_hex(&bytes)));
             }
         } else if name.ends_with(".safetensors") {
@@ -658,9 +680,16 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, GoldenError> {
         if c == '=' {
             break;
         }
+        // M2-B T1 (LOW-1): reject non-ASCII BEFORE the `u8` narrowing —
+        // `c as u8` truncation used to accept chars whose low byte lands in
+        // the alphabet ('Ł' U+0141 -> 0x41 'A'), diverging from upstream
+        // `b64decode(validate=True)` which rejects any non-alphabet char.
+        let Ok(byte) = u8::try_from(c) else {
+            return Err(GoldenError::new("Invalid base64 in reference pack"));
+        };
         let v = B64
             .iter()
-            .position(|&b| b == c as u8)
+            .position(|&b| b == byte)
             .ok_or_else(|| GoldenError::new("Invalid base64 in reference pack"))?;
         acc = (acc << 6) | v as u32;
         bits += 6;
@@ -720,7 +749,8 @@ pub fn save_reference_pack(
 
     let sha = digest(&Value::Object(payload.clone()));
     let document = json!({ "sha256": sha, "payload": payload });
-    std::fs::write(path, serde_json::to_string(&document)?)?;
+    // M2-B T1 (MEDIUM-2): symlink-resistant atomic write (run dir shared).
+    write_no_follow(path, serde_json::to_string(&document)?.as_bytes())?;
     Ok(sha)
 }
 
@@ -747,7 +777,8 @@ pub fn load_reference_pack(
     state: &mut GoldenState,
     path: &Path,
 ) -> Result<String, GoldenError> {
-    let text = std::fs::read_to_string(path)?;
+    // M2-B T1 (MEDIUM-1): stat-capped read before parsing (pack ≤ 64 MiB).
+    let text = read_text_capped(path, MAX_PACK_READ)?;
     let document: Value = serde_json::from_str(&text)
         .map_err(|_| GoldenError::new("Reference pack integrity/schema mismatch"))?;
     let data = document
@@ -838,9 +869,15 @@ pub fn load_reference_pack(
         Some((tols[0].as_f64()?, tols[1].as_f64()?, tols[2].as_f64()?))
     });
     if let Some((a, b, c)) = tol_vals {
-        state.tol_mean_p_diff = a;
-        state.tol_p95_p_diff = b;
-        state.tol_w_kl = c;
+        // M2-B T1 (MEDIUM-1, checked parsing): JSON numbers are finite by
+        // construction (serde_json rejects NaN/Inf literals and exponent
+        // overflow), but guard anyway so a hostile pack can never steer the
+        // gate with non-finite tolerances — fall back to the defaults.
+        if a.is_finite() && b.is_finite() && c.is_finite() {
+            state.tol_mean_p_diff = a;
+            state.tol_p95_p_diff = b;
+            state.tol_w_kl = c;
+        }
     }
     state.speed_inputs = speed_inputs
         .iter()
@@ -890,9 +927,10 @@ fn write_validation(
         "reference_pack_sha256": reference_pack_sha256,
         "scope": "frozen numerical screen; not end-task qualification",
     });
-    std::fs::write(
-        run_dir.join("reference_validation.json"),
-        serde_json::to_string_pretty(&doc)?,
+    // M2-B T1 (MEDIUM-2): symlink-resistant atomic write (shared run dir).
+    write_no_follow(
+        &run_dir.join("reference_validation.json"),
+        serde_json::to_string_pretty(&doc)?.as_bytes(),
     )?;
     Ok(())
 }
@@ -982,4 +1020,30 @@ pub fn lock_verified_golden_reference(
         }
     }
     save_reference_pack(ctx, state, &run_dir.join("reference_pack.json"))
+}
+
+// ---------------------------------------------------------------------------
+// M2-B T1 hardening unit tests (pass2-cross-crate LOW-1: b64 strictness)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn b64_decode_rejects_non_ascii_before_truncation() {
+        // LOW-1: `c as u8` truncation used to accept non-ASCII chars whose
+        // low byte lands in the alphabet ('Ł' U+0141 -> 0x41 'A'), diverging
+        // from upstream `b64decode(validate=True)`.
+        assert!(b64_decode("ŁQ==").is_err());
+        assert!(b64_decode("ĄQ==").is_err());
+        assert!(b64_decode("AŃB=").is_err());
+        // ASCII behavior unchanged (parity with b64_encode round-trip).
+        let cases: &[&[u8]] = &[b"ABC", b"A", b"", b"\x00\xff\x7f", b"hello, world!"];
+        for &data in cases {
+            let enc = b64_encode(data);
+            assert_eq!(b64_decode(&enc).unwrap(), data, "roundtrip {data:?}");
+        }
+        assert!(b64_decode("!!!!").is_err());
+    }
 }

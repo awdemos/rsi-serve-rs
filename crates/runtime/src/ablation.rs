@@ -41,6 +41,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
+use crate::workspace::{MAX_ARTIFACT_READ, read_tail_capped, read_text_capped};
+
 use crate::measurement::{
     LabeledIncompleteMeasurement, SpeedSample, require_complete_measurement_labeled,
 };
@@ -270,8 +272,17 @@ pub fn run_verify_lossless(
     })?;
     let status = wait_with_timeout(child, opts.timeout, python_exe)?;
     // Upstream `r.stderr or r.stdout` (:221): empty stderr selects stdout.
-    let stdout = fs::read_to_string(&captures.stdout_path).unwrap_or_default();
-    let stderr = fs::read_to_string(&captures.stderr_path).unwrap_or_default();
+    // M2-B T1 (MEDIUM-1): bounded tail reads — only the last 1000 chars are
+    // ever surfaced (tail_chars below), and a runaway child must not be able
+    // to balloon these buffers; overflow degrades like a read failure.
+    let read_tail = |p: &std::path::Path| -> String {
+        read_tail_capped(p, MAX_ARTIFACT_READ)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_default()
+    };
+    let stdout = read_tail(&captures.stdout_path);
+    let stderr = read_tail(&captures.stderr_path);
     // `captures` drops here — and on every early-return path above and
     // below (spawn failure, timeout, nonzero exit) — removing both files
     // (adversarial review LOW-3: the timeout path used to leak them).
@@ -284,9 +295,12 @@ pub fn run_verify_lossless(
         });
     }
     // :222 — json.loads(out_mode_json.read_text(...)): the file, not stdout.
-    let text = fs::read_to_string(&opts.output_json).map_err(|e| AblationError::OutputJson {
-        path: opts.output_json.clone(),
-        detail: e.to_string(),
+    // M2-B T1 (MEDIUM-1): stat-capped read (engine-written artifact).
+    let text = read_text_capped(&opts.output_json, MAX_ARTIFACT_READ).map_err(|e| {
+        AblationError::OutputJson {
+            path: opts.output_json.clone(),
+            detail: e.to_string(),
+        }
     })?;
     let value: Value = serde_json::from_str(&text).map_err(|e| AblationError::OutputJson {
         path: opts.output_json.clone(),
@@ -462,7 +476,8 @@ fn read_golden_anchor(path: &Path) -> Result<f64, AblationError> {
         path: path.to_path_buf(),
         detail,
     };
-    let text = fs::read_to_string(path).map_err(|e| golden_err(e.to_string()))?;
+    // M2-B T1 (MEDIUM-1): stat-capped read (golden reference artifact).
+    let text = read_text_capped(path, MAX_ARTIFACT_READ).map_err(|e| golden_err(e.to_string()))?;
     let value: Value = serde_json::from_str(&text).map_err(|e| golden_err(e.to_string()))?;
     Ok(value
         .get("anchor_score")

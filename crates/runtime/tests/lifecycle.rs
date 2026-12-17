@@ -1808,3 +1808,58 @@ fn real_spawner_empty_argv_fails() {
         .expect_err("empty argv");
     assert!(err.to_string().contains("empty argv"));
 }
+
+// ---------------------------------------------------------------------------
+// M2-B T1 hardening (pass2-cross-crate MEDIUM-1: bounded log reads)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn log_reads_are_bounded_and_tail_scans_parity() {
+    // terminal_startup_failure only ever scans the last 1 MiB (upstream
+    // diagnostics.py:22-40); a marker buried in the FIRST megabytes of a
+    // huge log must not be found, and the read itself must be bounded
+    // (sparse file: no disk cost).
+    let tmp = TempDir::new("boundedlog");
+    let log = tmp.0.join("engine.log");
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::File::create(&log).unwrap();
+        // 3 MiB of filler, then the marker, then 512 KiB more filler so the
+        // marker sits outside the last-1-MiB window.
+        let filler = vec![b'x'; 1024 * 1024];
+        for _ in 0..3 {
+            f.write_all(&filler).unwrap();
+        }
+        f.write_all(b"\nRuntimeError: Engine core initialization failed: oom\n")
+            .unwrap();
+        for _ in 0..1 {
+            f.write_all(&filler).unwrap();
+        }
+        f.set_len(6 * 1024 * 1024).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+    }
+    assert_eq!(terminal_startup_failure(&log), "");
+
+    // A marker inside the last 1 MiB window IS found (parity preserved).
+    let log2 = tmp.0.join("engine2.log");
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = std::fs::File::create(&log2).unwrap();
+        let filler = vec![b'y'; 1024 * 1024];
+        for _ in 0..4 {
+            f.write_all(&filler).unwrap();
+        }
+        f.write_all(b"RuntimeError: Engine core initialization failed: late oom\n")
+            .unwrap();
+        f.set_len(5 * 1024 * 1024).unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+    }
+    assert_eq!(
+        terminal_startup_failure(&log2),
+        "RuntimeError: Engine core initialization failed: late oom"
+    );
+
+    // summarize_log on a huge log: bounded read, no panic, result capped.
+    let summary = summarize_log(&log);
+    assert!(summary.len() <= 26_000 + 1800, "{}", summary.len());
+}

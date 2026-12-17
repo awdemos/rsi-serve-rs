@@ -18,16 +18,19 @@
 //!   output (aborting the run). Here a parse failure skips writing that file
 //!   (the "100% valid syntax before write" invariant is kept); likewise a
 //!   file read/write error skips rather than propagates.
-//! - `(engine_dir / rel).resolve()` is ported as `engine_dir.join(rel)`;
-//!   symlink canonicalization does not affect `is_file`/read behavior here.
+//! - Classification reads used to be a bare `engine_dir.join(rel)` with no
+//!   containment; M2-B T1 (pass2 MEDIUM-3) adds the read-side mirror of the
+//!   hotswap write containment ([`contained_engine_read`]).
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rustpython_parser::Mode;
 use rustpython_parser::ast::{self, *};
 use serde_json::{Map, Value};
+
+use crate::workspace::{MAX_ARTIFACT_READ, read_capped, read_text_capped, write_no_follow};
 
 use crate::taxonomy_tables::{
     GRAPH_SHARED_OUT_ANCHOR, GRAPH_SHARED_OUT_MARKER, GRAPH_SHARED_OUT_PATCH,
@@ -1196,6 +1199,78 @@ fn extract_runtime_caps_summary(runtime_context: Option<&Value>) -> RuntimeCaps 
 }
 
 // ---------------------------------------------------------------------------
+// Read-side candidate-source containment (M2-B T1 — pass2 MEDIUM-3)
+// ---------------------------------------------------------------------------
+
+/// Fixed rejection message — mirrors hotswap.rs `SOURCE_ESCAPE_MSG` (write
+/// side, owned by T4; that module is out of this task's scope, so the rule
+/// is re-implemented here rather than imported).
+const READ_ESCAPE_MSG: &str = "candidate source path escapes engine directory";
+
+/// Read-side mirror of hotswap.rs `resolve_engine_rel`: classification reads
+/// (`engine_dir.join(rel)`) must reject absolute paths and any `..`
+/// component, and a symlinked component must not redirect the read outside
+/// `engine_dir`. `Err` = escape — callers fail closed to ColdRestart and
+/// must not touch the filesystem; `Ok(None)` = contained but not an existing
+/// file (callers skip source-dependent work, parity with the old
+/// `is_file()` gate).
+fn contained_engine_read(engine_dir: &Path, rel_p: &str) -> Result<Option<PathBuf>, ()> {
+    let rel = Path::new(rel_p);
+    if rel_p.trim().is_empty()
+        || rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(());
+    }
+    let base = match fs::canonicalize(engine_dir) {
+        Ok(b) => b,
+        // engine_dir itself unreadable: nothing can be read — parity with
+        // the old join().is_file() == false path.
+        Err(_) => return Ok(None),
+    };
+    let target = base.join(rel);
+    // Walk down from the target to the first existing ancestor; the
+    // not-yet-created remainder is appended after canonicalizing that
+    // ancestor, so a symlinked parent inside `engine_dir` cannot smuggle
+    // the read outside `base` (same walk as the write side).
+    let mut existing = target.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return Err(());
+        };
+        tail.push(name.to_os_string());
+        existing = existing.parent().ok_or(())?;
+    }
+    let resolved = match existing.canonicalize() {
+        Ok(r) => r,
+        Err(_) => return Ok(None),
+    };
+    let mut full = resolved;
+    for name in tail.iter().rev() {
+        full.push(name);
+    }
+    if !full.starts_with(&base) {
+        return Err(());
+    }
+    // Existing final component: a symlink must not redirect the read
+    // outside `base` (same rule as the write side).
+    if full.symlink_metadata().is_ok() {
+        let canon = match full.canonicalize() {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
+        };
+        if !canon.starts_with(&base) {
+            return Err(());
+        }
+        full = canon;
+    }
+    Ok(Some(full))
+}
+
+// ---------------------------------------------------------------------------
 // classify_engine_modification (upstream :382-660)
 // ---------------------------------------------------------------------------
 
@@ -1318,13 +1393,26 @@ pub fn classify_engine_modification(
                 continue;
             }
 
-            let fp = engine_dir.join(rel_p);
+            // M2-B T1 (MEDIUM-3): read-side containment — fail closed to
+            // ColdRestart on escape (never read outside engine_dir).
+            let contained = match contained_engine_read(engine_dir, rel_p) {
+                Ok(fp) => fp,
+                Err(_) => {
+                    cold_blockers.push(format!(
+                        "file `{rel_p}` requires cold restart ({READ_ESCAPE_MSG})"
+                    ));
+                    continue;
+                }
+            };
             let new_src = srcs_v.get(rel_p);
             if let Some(new_src) = new_src
+                && let Some(fp) = contained.as_ref()
                 && fp.is_file()
                 && rel_low.ends_with(".py")
             {
-                let orig_src = fs::read(&fp)
+                // M2-B T1 (MEDIUM-1): capped source read; overflow degrades
+                // like a read failure (empty original, parity).
+                let orig_src = read_capped(fp, MAX_ARTIFACT_READ)
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
                     .unwrap_or_default();
                 let (ast_tier, file_syms, ast_cold) =
@@ -1527,14 +1615,27 @@ pub fn classify_engine_modification(
         }
 
         // 4B. AST diff when original & new source are available.
-        let fp = engine_dir.join(rel_p);
+        // M2-B T1 (MEDIUM-3): read-side containment — fail closed to
+        // ColdRestart on escape (never read outside engine_dir).
+        let contained = match contained_engine_read(engine_dir, rel_p) {
+            Ok(fp) => fp,
+            Err(_) => {
+                cold_blockers.push(format!(
+                    "file `{rel_p}` requires cold restart ({READ_ESCAPE_MSG})"
+                ));
+                continue;
+            }
+        };
         let new_src = srcs.get(rel_p);
         let mut file_syms: Vec<String> = Vec::new();
         if let Some(new_src) = new_src
+            && let Some(fp) = contained.as_ref()
             && fp.is_file()
             && rel_low.ends_with(".py")
         {
-            let orig_src = fs::read(&fp)
+            // M2-B T1 (MEDIUM-1): capped source read; overflow degrades
+            // like a read failure (empty original, parity).
+            let orig_src = read_capped(fp, MAX_ARTIFACT_READ)
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default();
             let (ast_tier, syms, ast_cold) = analyze_python_ast_diff(rel_p, &orig_src, new_src);
@@ -1791,14 +1892,15 @@ pub fn patch_sglang_source_for_hot_reload(engine_dir: &Path) -> PatcherReport {
         }
     }
     if mp_fp.is_file()
-        && let Ok(src) = fs::read_to_string(&mp_fp)
+        && let Ok(src) = read_text_capped(&mp_fp, MAX_ARTIFACT_READ)
         && !src.contains(MEMORY_POOL_MARKER)
         && src.contains("class ReqToTokenPool")
         && src.contains(MEMORY_POOL_ANCHOR)
     {
         let replacement = format!("{MEMORY_POOL_ANCHOR}{MEMORY_POOL_METHODS}");
         let candidate = src.replacen(MEMORY_POOL_ANCHOR, &replacement, 1);
-        if parse_valid(&candidate, mp_rel) && fs::write(&mp_fp, &candidate).is_ok() {
+        if parse_valid(&candidate, mp_rel) && write_no_follow(&mp_fp, candidate.as_bytes()).is_ok()
+        {
             patched_files.push(mp_rel.to_owned());
         }
     }
@@ -1814,12 +1916,14 @@ pub fn patch_sglang_source_for_hot_reload(engine_dir: &Path) -> PatcherReport {
         }
     }
     if gso_fp.is_file()
-        && let Ok(g_src) = fs::read_to_string(&gso_fp)
+        && let Ok(g_src) = read_text_capped(&gso_fp, MAX_ARTIFACT_READ)
         && !g_src.contains(GRAPH_SHARED_OUT_MARKER)
         && g_src.contains(GRAPH_SHARED_OUT_ANCHOR)
     {
         let candidate = g_src.replacen(GRAPH_SHARED_OUT_ANCHOR, GRAPH_SHARED_OUT_PATCH, 1);
-        if parse_valid(&candidate, gso_rel) && fs::write(&gso_fp, &candidate).is_ok() {
+        if parse_valid(&candidate, gso_rel)
+            && write_no_follow(&gso_fp, candidate.as_bytes()).is_ok()
+        {
             patched_files.push(gso_rel.to_owned());
         }
     }
@@ -1831,13 +1935,15 @@ pub fn patch_sglang_source_for_hot_reload(engine_dir: &Path) -> PatcherReport {
     ] {
         let mph_fp = engine_dir.join(mph_rel);
         if mph_fp.is_file() {
-            let m_src = fs::read_to_string(&mph_fp).unwrap_or_default();
+            let m_src = read_text_capped(&mph_fp, MAX_ARTIFACT_READ).unwrap_or_default();
             if !m_src.contains(MODEL_PATH_HOOK_MARKER) && m_src.contains(MODEL_PATH_HOOK_ANCHOR) {
                 let m_rep = format!(
                     "    {MODEL_PATH_HOOK_MARKER}\n    if cfg.weight_cache_mode == \"daemon\" and cfg.speculative_algorithm is not None:"
                 );
                 let m_cand = m_src.replacen(MODEL_PATH_HOOK_ANCHOR, &m_rep, 1);
-                if parse_valid(&m_cand, mph_rel) && fs::write(&mph_fp, &m_cand).is_ok() {
+                if parse_valid(&m_cand, mph_rel)
+                    && write_no_follow(&mph_fp, m_cand.as_bytes()).is_ok()
+                {
                     patched_files.push(mph_rel.to_owned());
                 }
             }
@@ -1852,13 +1958,15 @@ pub fn patch_sglang_source_for_hot_reload(engine_dir: &Path) -> PatcherReport {
     ] {
         let ipc_fp = engine_dir.join(ipc_rel);
         if ipc_fp.is_file() {
-            let i_src = fs::read_to_string(&ipc_fp).unwrap_or_default();
+            let i_src = read_text_capped(&ipc_fp, MAX_ARTIFACT_READ).unwrap_or_default();
             if !i_src.contains(IPC_MARKER) && i_src.contains(IPC_ANCHOR) {
                 let i_rep = format!(
                     "            if result.get(\"status\") != \"ok\":\n                daemon_config = result.get(\"daemon_config\", {{}})\n                {IPC_MARKER}\n                if self.weight_cache_mode == \"client\":\n                    logger.info(\"[IpcModelLoader] Client config/draft arch differs from daemon (%s vs %s); falling back to RAM PageCache loader.\", engine_config.model_arch, daemon_config.get(\"model_arch\"))\n                    return None"
                 );
                 let i_cand = i_src.replacen(IPC_ANCHOR, &i_rep, 1);
-                if parse_valid(&i_cand, ipc_rel) && fs::write(&ipc_fp, &i_cand).is_ok() {
+                if parse_valid(&i_cand, ipc_rel)
+                    && write_no_follow(&ipc_fp, i_cand.as_bytes()).is_ok()
+                {
                     patched_files.push(ipc_rel.to_owned());
                 }
             }
