@@ -252,6 +252,13 @@ impl CentralScheduler {
         self.inner.adapter.engine_kind()
     }
 
+    /// Whether the engine's hot control channel is live (upstream
+    /// `eng._hook_supported` / `_vllm_control_enabled`) — the nested
+    /// workflow's CPU preflight classifies with this (M2-B T4, T12 minor).
+    pub fn hot_channel_active(&self) -> bool {
+        self.inner.adapter.hot_channel_active()
+    }
+
     /// In-flight (pending) fingerprints — dedupe/capacity accounting.
     pub fn pending_count(&self) -> usize {
         self.inner.lock_state().pending.len()

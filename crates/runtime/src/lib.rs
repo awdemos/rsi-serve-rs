@@ -27,16 +27,20 @@ pub use envfile::{EnvSource, load_redrsi_env, load_redrsi_env_with_provenance, p
 pub use golden::{
     GateOutcome, GoldenError, GoldenInput, GoldenState, PackContext, TfDivergence,
     WorkloadContract, calibrate_tolerances, compute_tf_divergence, load_reference_pack,
-    lock_verified_golden_reference, run_golden_accuracy, save_reference_pack,
+    lock_verified_golden_reference, pack_payload_digest, run_golden_accuracy, save_reference_pack,
 };
 pub use hardware::{
     AcceleratorInfo, EngineInfo, accelerator_lock_path, detect_accelerators, detect_engines,
     disk_free_gb,
 };
-pub use hook_channel::{HookChannel, HookCmd, HookError, HookReply, ScriptedHookChannel};
+pub use hook_channel::{
+    HookChannel, HookCmd, HookError, HookReply, RealHookChannel, RealHookChannelConfig,
+    ScriptedHookChannel, real_hook_channel_for_lifecycle,
+};
 pub use hotswap::{
-    DEFAULT_MIN_GAIN_PCT, HotSwapState, TransactionMeasurements, TransactionResult, UnitTestReport,
-    WarmupKind, WarmupSpec, apply_verify_and_commit_or_revert,
+    DEFAULT_MIN_GAIN_PCT, GoldenGate, GoldenGateMeasurements, HotSwapState,
+    TransactionMeasurements, TransactionResult, UnitTestReport, WarmupKind, WarmupSpec,
+    apply_verify_and_commit_or_revert,
 };
 pub use launch_cfg::{LaunchCfg, LaunchDerivation, build_default_launch_cfg};
 pub use lifecycle::{
