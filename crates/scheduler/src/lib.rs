@@ -15,5 +15,5 @@ pub use adapter::{
     ApplyError, ApplyOutcome, EngineAdapter, EvalError, EvalOutcome, FakeWorktreeEngineAdapter,
     MockEngineAdapter, MockEvalScript,
 };
-pub use precheck::{CostClass, PrecheckDecision, run_cpu_precheck};
+pub use precheck::{CostClass, PrecheckDecision, protected_env_reject, run_cpu_precheck};
 pub use scheduler::{CentralScheduler, SchedulerConfig};

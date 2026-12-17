@@ -15,6 +15,7 @@ mod manager;
 pub mod mock;
 mod notes;
 mod prompts;
+mod sanitize;
 pub mod workflow;
 
 pub use autoscale::{

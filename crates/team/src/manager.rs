@@ -343,40 +343,51 @@ impl AgentTeamManager {
         }
 
         // Resolve role/mission/agent_id.
-        let (role, default_mission): (&'static str, &str) =
-            match req.preset.as_deref().map(str::trim) {
-                Some(preset_key) if !preset_key.is_empty() => {
-                    match crate::prompts::online_agent_presets().get(preset_key) {
-                        None => {
-                            let mut valid: Vec<&str> = crate::prompts::online_agent_presets()
-                                .keys()
-                                .copied()
-                                .collect();
-                            valid.sort_unstable();
-                            return fail(format!(
-                                "Unknown preset '{preset_key}'; valid: [{}]",
-                                valid.join(", ")
-                            ));
-                        }
-                        Some(spec) => (spec.role, spec.mission),
+        let (role, default_mission): (&'static str, &str) = match req
+            .preset
+            .as_deref()
+            .map(str::trim)
+        {
+            Some(preset_key) if !preset_key.is_empty() => {
+                match crate::prompts::online_agent_presets().get(preset_key) {
+                    None => {
+                        let mut valid: Vec<&str> = crate::prompts::online_agent_presets()
+                            .keys()
+                            .copied()
+                            .collect();
+                        valid.sort_unstable();
+                        return fail(format!(
+                            "Unknown preset '{preset_key}'; valid: [{}]",
+                            valid.join(", ")
+                        ));
                     }
+                    Some(spec) => (spec.role, spec.mission),
                 }
-                _ => {
-                    let role = req.role.as_deref().map(str::trim).unwrap_or("");
-                    if role_acl(role).is_none() || role == "global_coordinator" {
-                        return fail(format!("Invalid specialist role '{role}'"));
-                    }
-                    let role_static =
-                        static_role(role).expect("governed role missing from static table");
-                    let default_mission = AGENT_TEAM_SPECS
-                        .iter()
-                        .find(|s| s.role == role)
-                        .map(|s| s.mission)
-                        // Upstream falls back to the ACL label.
-                        .unwrap_or_else(|| role_acl(role).map(|acl| acl.label).unwrap_or(""));
-                    (role_static, default_mission)
+            }
+            _ => {
+                let role = req.role.as_deref().map(str::trim).unwrap_or("");
+                if role_acl(role).is_none() || role == "global_coordinator" {
+                    return fail(format!("Invalid specialist role '{role}'"));
                 }
-            };
+                // LOW-2 (pass2-cross-crate): governance's ACL table and
+                // the local static table are two hand-maintained
+                // enumerations of the same closed set. Drift between
+                // them is a controller bug, not a reason to panic a
+                // running system — surface it as a typed spawn failure.
+                let Some(role_static) = static_role(role) else {
+                    return fail(format!(
+                        "Invalid specialist role '{role}' (governance ACL exists but the static role table is out of sync)"
+                    ));
+                };
+                let default_mission = AGENT_TEAM_SPECS
+                    .iter()
+                    .find(|s| s.role == role)
+                    .map(|s| s.mission)
+                    // Upstream falls back to the ACL label.
+                    .unwrap_or_else(|| role_acl(role).map(|acl| acl.label).unwrap_or(""));
+                (role_static, default_mission)
+            }
+        };
 
         let aid_req = req
             .agent_id
