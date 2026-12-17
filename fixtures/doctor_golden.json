@@ -1,11 +1,11 @@
 {
   "schema_version": "1.0",
-  "repo_root": "/var/home/a/code/RedRSI-Serve",
+  "repo_root": "<UPSTREAM>",
   "python": {
-    "control_python": "/var/home/a/.hermes/installs/87c1b95341e6c2e4/environments/37362909aa74468699658eb0f47b9c6a/venv/bin/python3",
+    "control_python": "<VENV_PYTHON>",
     "version": "3.14.9",
     "ok": true,
-    "serving_python": "/var/home/a/.hermes/installs/87c1b95341e6c2e4/environments/37362909aa74468699658eb0f47b9c6a/venv/bin/python3"
+    "serving_python": "<VENV_PYTHON>"
   },
   "accelerator": {
     "has_accelerator": true,
@@ -51,7 +51,7 @@
     "detail": "Not provided (pass --model /path/to/local/model to validate)"
   },
   "disk": {
-    "cwd": "/var/home/a/code/RedRSI-Serve",
+    "cwd": "<UPSTREAM>",
     "free_gb": 208.5,
     "ok": true
   },
