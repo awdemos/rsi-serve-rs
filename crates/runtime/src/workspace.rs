@@ -173,8 +173,10 @@ fn run_captured_code(
             }
         }
     };
-    let stdout = fs::read_to_string(&out_path).unwrap_or_default();
-    let stderr = fs::read_to_string(&err_path).unwrap_or_default();
+    // M2-B T1 (MEDIUM-1): capped reads — a runaway child must not be able
+    // to balloon these buffers; overflow degrades like a read failure.
+    let stdout = read_text_capped(&out_path, MAX_ARTIFACT_READ).unwrap_or_default();
+    let stderr = read_text_capped(&err_path, MAX_ARTIFACT_READ).unwrap_or_default();
     cleanup();
     Ok((status.code(), stdout, stderr))
 }
@@ -366,7 +368,7 @@ pub fn resolve_clean_source_engine(
     let mut archs: Vec<String> = Vec::new();
     let cfg_file = model_path.join("config.json");
     if cfg_file.is_file()
-        && let Ok(txt) = fs::read_to_string(&cfg_file)
+        && let Ok(txt) = read_text_capped(&cfg_file, MAX_ARTIFACT_READ)
         && let Ok(c) = serde_json::from_str::<Value>(&txt)
     {
         let tc = c.get("text_config").filter(|v| v.is_object());
@@ -391,7 +393,7 @@ pub fn resolve_clean_source_engine(
             return true;
         }
         for mf in py_files_under_models_dirs(repo) {
-            let txt = fs::read(&mf)
+            let txt = read_capped(&mf, MAX_ARTIFACT_READ)
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default();
             if archs.iter().any(|a| txt.contains(&format!("class {a}"))) {
@@ -989,7 +991,7 @@ pub struct PreparedWorkspace {
 }
 
 fn read_model_config(model_path: &Path) -> Value {
-    fs::read_to_string(model_path.join("config.json"))
+    read_text_capped(&model_path.join("config.json"), MAX_ARTIFACT_READ)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .unwrap_or_else(|| Value::Object(Map::new()))
@@ -1147,7 +1149,9 @@ pub fn restore_resume_snapshots(
         }
     }
     let acc = engine_dir.join("orsi_accepted_launch.json");
-    if let Ok(txt) = fs::read_to_string(&acc)
+    // M2-B T1 (MEDIUM-1): engine_dir is attacker-writable (mutated engine
+    // tree) — cap the snapshot reads; overflow degrades like malformed JSON.
+    if let Ok(txt) = read_text_capped(&acc, MAX_ARTIFACT_READ)
         && let Ok(obj) = serde_json::from_str::<Map<String, Value>>(&txt)
     {
         for (k, v) in obj {
@@ -1158,7 +1162,7 @@ pub fn restore_resume_snapshots(
     }
     let mut overrides = ResumeOverrides::default();
     let stage = engine_dir.join("orsi_accepted_stage_overrides.json");
-    if let Ok(txt) = fs::read_to_string(&stage)
+    if let Ok(txt) = read_text_capped(&stage, MAX_ARTIFACT_READ)
         && let Ok(obj) = serde_json::from_str::<Value>(&txt)
         && obj.is_object()
     {
@@ -1175,4 +1179,196 @@ pub fn restore_resume_snapshots(
         }
     }
     overrides
+}
+
+// ---------------------------------------------------------------------------
+// Shared IO hardening helpers (M2-B T1 — adv-review pass2 MEDIUM-1/MEDIUM-2)
+// ---------------------------------------------------------------------------
+
+/// Read caps for attacker-writable artifacts (adv-review MEDIUM-1): board-
+/// class JSON (output_json, golden anchors, resume snapshots, model config,
+/// engine source files) 8 MiB; reference packs and engine logs 64 MiB.
+/// Upstream reads these uncapped; every call site below degrades exactly
+/// like the old read failure did, so behavior is unchanged for legitimate
+/// artifacts.
+pub(crate) const MAX_ARTIFACT_READ: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_PACK_READ: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_LOG_READ: u64 = 64 * 1024 * 1024;
+
+/// Stat-then-read cap: refuse files above `cap` BEFORE buffering, and bound
+/// the read itself (`cap + 1` probe) so a file that grows between stat and
+/// read cannot exhaust memory. Error messages name the path and the cap.
+pub(crate) fn read_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let meta = fs::metadata(path)?;
+    if meta.len() > cap {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "{}: {} bytes exceeds {}-byte read cap",
+                path.display(),
+                meta.len(),
+                cap
+            ),
+        ));
+    }
+    let mut file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.by_ref().take(cap + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "{}: grew past {}-byte read cap during read",
+                path.display(),
+                cap
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Strict-UTF-8 capped text read (parity with `read_to_string`, plus cap).
+pub(crate) fn read_text_capped(path: &Path, cap: u64) -> io::Result<String> {
+    String::from_utf8(read_capped(path, cap)?)
+        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
+}
+
+/// Bounded tail read: at most `cap` bytes, taken from the end of the file
+/// (for diagnostics that only scan the last megabyte of a log).
+pub(crate) fn read_tail_capped(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > cap {
+        file.seek(SeekFrom::End(-(cap as i64)))?;
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Symlink-resistant atomic write (M2-B T1 / MEDIUM-2), mirroring
+/// `crates/board/src/store.rs` (`refuse_symlink` + `create_tmp_exclusive` +
+/// fsync/rename/fsync-parent) and the `O_EXCL` capture pattern in
+/// `ablation.rs`: refuse a symlink at the target, write via an `O_EXCL`
+/// tmp in the same directory (stale residue unlinked once, retry fails with
+/// `EEXIST` rather than redirecting), `fsync`, `rename` over the target,
+/// best-effort parent `fsync`. Tmp is removed on any failure. Regular-file
+/// behavior (create, overwrite) is unchanged.
+pub(crate) fn write_no_follow(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!("refusing to write {}: path is a symlink", path.display()),
+        ));
+    }
+    let tmp = {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        path.with_file_name(format!("{name}.tmp"))
+    };
+    let result = (|| -> io::Result<()> {
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+                if fs::symlink_metadata(&tmp).is_ok() {
+                    fs::remove_file(&tmp)?;
+                }
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?
+            }
+            Err(err) => return Err(err),
+        };
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Ok(dir) = fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
+// M2-B T1 hardening unit tests (shared IO helpers, pass2 MEDIUM-1/2)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rsi-io-hardening-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn read_capped_refuses_oversized_without_buffering() {
+        let dir = tmpdir("cap");
+        let big = dir.join("big.json");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(9 * 1024 * 1024).unwrap(); // sparse
+        drop(f);
+        let err = read_capped(&big, MAX_ARTIFACT_READ).unwrap_err();
+        assert!(err.to_string().contains("cap"), "{err}");
+        // Within cap: exact bytes.
+        let small = dir.join("small.json");
+        fs::write(&small, b"{}").unwrap();
+        assert_eq!(read_capped(&small, MAX_ARTIFACT_READ).unwrap(), b"{}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_tail_capped_returns_only_tail() {
+        let dir = tmpdir("tail");
+        let p = dir.join("log");
+        fs::write(&p, b"0123456789").unwrap();
+        assert_eq!(read_tail_capped(&p, 4).unwrap(), b"6789");
+        assert_eq!(read_tail_capped(&p, 100).unwrap(), b"0123456789");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_no_follow_refuses_symlink_and_writes_regular() {
+        let dir = tmpdir("sink");
+        let victim = dir.join("victim.json");
+        fs::write(&victim, b"intact").unwrap();
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let err = write_no_follow(&link, b"pwned").unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(fs::read(&victim).unwrap(), b"intact");
+        // Regular target: atomic write, content exact.
+        let out = dir.join("out.json");
+        write_no_follow(&out, b"{\"a\":1}").unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"{\"a\":1}");
+        // Overwrite works too.
+        write_no_follow(&out, b"{\"a\":2}").unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"{\"a\":2}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

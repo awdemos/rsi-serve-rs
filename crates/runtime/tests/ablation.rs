@@ -590,3 +590,28 @@ fn legacy_predictable_capture_name_is_never_opened() {
     let _ = fs::remove_file(&legacy);
     assert_eq!(before, capture_residue(), "no capture residue allowed");
 }
+
+// ---------------------------------------------------------------------------
+// M2-B T1 hardening (pass2-cross-crate MEDIUM-1: capped artifact reads)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oversized_golden_anchor_is_refused_before_buffering() {
+    // A hostile 65-MiB golden anchor file must be rejected by the size cap,
+    // not buffered into memory. Sparse file: instant to create.
+    let _guard = serial();
+    let tmp = TempDir::new("biganchor");
+    let golden = tmp.join("golden.json");
+    let f = fs::File::create(&golden).unwrap();
+    f.set_len(65 * 1024 * 1024).unwrap();
+    drop(f);
+    let out = tmp.join("out.json");
+    let o = opts("cmp-ok", out, Some(GoldenMode::Compare(golden)));
+    let err = run_verify_lossless("http://stub-cmp-ok", &o, PY).unwrap_err();
+    match err {
+        AblationError::Golden { detail, .. } => {
+            assert!(detail.contains("cap"), "{detail}");
+        }
+        other => panic!("expected capped-read rejection, got {other:?}"),
+    }
+}

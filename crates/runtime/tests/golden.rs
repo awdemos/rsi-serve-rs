@@ -884,3 +884,107 @@ fn tempfile_dir() -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
+
+// ---------------------------------------------------------------------------
+// M2-B T1 hardening (pass2-cross-crate: MEDIUM-1/2/4, LOW-1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn strict_gate_length_mismatch_is_typed_rejection_not_panic() {
+    // MEDIUM-4: a candidate token row whose length differs from the frozen
+    // row (empty row via a max_new=0 pack) must be a typed rejection —
+    // upstream `got[first_diff]` would IndexError on the empty row.
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("", vec![], vec![]));
+    let mut state = GoldenState {
+        inputs: vec![GoldenInput {
+            ids: vec![1, 2, 3],
+            max_new: 0,
+        }],
+        tokens: vec![vec![1, 2, 3]],
+        acc_bytes: b"frozen".to_vec(),
+        ..Default::default()
+    };
+    let out = run_golden_accuracy(&mut state, false, false, &*seam).unwrap();
+    assert!(!out.ok);
+    assert_eq!(out.reason, "length mismatch at Golden #0 (len 0 vs 3)");
+
+    // shorter-but-nonempty row: same typed rejection, not a guessed position
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("x", vec![4, 9], vec![-0.1, -0.2]));
+    let mut state = GoldenState {
+        inputs: vec![GoldenInput {
+            ids: vec![1, 2, 3],
+            max_new: 2,
+        }],
+        tokens: vec![vec![1, 2, 3]],
+        acc_bytes: b"frozen".to_vec(),
+        ..Default::default()
+    };
+    let out = run_golden_accuracy(&mut state, false, false, &*seam).unwrap();
+    assert!(!out.ok);
+    assert_eq!(out.reason, "length mismatch at Golden #0 (len 2 vs 3)");
+}
+
+#[test]
+fn pack_load_rejects_oversized_file() {
+    // MEDIUM-1: a hostile oversized reference pack is refused by stat before
+    // any buffering (sparse file: no disk cost in the test).
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let pack = td.join("reference.json");
+    let f = std::fs::File::create(&pack).unwrap();
+    f.set_len(65 * 1024 * 1024).unwrap();
+    drop(f);
+    let mut st = GoldenState::default();
+    let err = load_reference_pack(&ctx(&model, "reference"), &mut st, &pack).unwrap_err();
+    assert!(err.message.contains("cap"), "{}", err.message);
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn save_reference_pack_refuses_symlink_target() {
+    // MEDIUM-2: a planted symlink at the reference-pack sink must not be
+    // written through.
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let victim = td.join("victim.json");
+    std::fs::write(&victim, "intact").unwrap();
+    let pack = td.join("reference.json");
+    std::os::unix::fs::symlink(&victim, &pack).unwrap();
+    let state = state_one();
+    let err = save_reference_pack(&ctx(&model, "reference"), &state, &pack).unwrap_err();
+    assert!(err.message.contains("symlink"), "{}", err.message);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "intact");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn lock_validation_write_refuses_symlink() {
+    // MEDIUM-2: the validation-JSON sink in a shared run dir must refuse a
+    // planted symlink instead of truncating the victim.
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let pack = td.join("reference.json");
+    let state = state_one();
+    save_reference_pack(&ctx(&model, "reference"), &state, &pack).unwrap();
+    let run = td.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let victim = td.join("victim.json");
+    std::fs::write(&victim, "intact").unwrap();
+    std::os::unix::fs::symlink(&victim, run.join("reference_validation.json")).unwrap();
+    let seam = FakeSeam::new();
+    seam.queue_infer(Err("connection refused".into()));
+    let mut st = GoldenState::default();
+    let err = lock_verified_golden_reference(
+        &ctx(&model, "reference"),
+        &mut st,
+        &*seam,
+        Some(&pack),
+        &run,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("symlink"), "{}", err.message);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "intact");
+    drop(std::fs::remove_dir_all(&td));
+}

@@ -1038,3 +1038,40 @@ fn restore_resume_snapshots_merges_and_filters_underscore_keys() {
     assert_eq!(overrides.env.get("K").map(String::as_str), Some("V"));
     assert_eq!(overrides.env.get("2").map(String::as_str), Some("3"));
 }
+
+// ---------------------------------------------------------------------------
+// M2-B T1 hardening (pass2-cross-crate MEDIUM-1: capped resume-snapshot reads)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn oversized_resume_snapshots_are_ignored() {
+    // Hostile oversized resume snapshots must be refused by the size cap
+    // (not buffered). The payload is VALID JSON above the cap, so the only
+    // thing standing between it and the launch cfg is the cap itself.
+    let t = TempDir::new("bigresume");
+    let engine = t.path();
+    let pad = "x".repeat(9 * 1024 * 1024);
+    for (name, body) in [
+        (
+            "orsi_accepted_launch.json",
+            format!(r#"{{"tp_size": 4, "pad": "{pad}"}}"#),
+        ),
+        (
+            "orsi_accepted_stage_overrides.json",
+            format!(r#"{{"prefill": {{"chunked_prefill_size": 1}}, "pad": "{pad}"}}"#),
+        ),
+    ] {
+        let mut f = fs::File::create(engine.join(name)).unwrap();
+        use std::io::Write;
+        f.write_all(body.as_bytes()).unwrap();
+        drop(f);
+    }
+    let mut cfg = LaunchCfg::new();
+    cfg.set("tp_size", json!(1));
+    let overrides = restore_resume_snapshots(engine, &mut cfg, &[]);
+    // Cap hit -> snapshot ignored -> cfg untouched, overrides empty.
+    assert_eq!(cfg.get("tp_size"), Some(&json!(1)));
+    assert!(overrides.prefill.is_empty());
+    assert!(overrides.decode.is_empty());
+    assert!(overrides.env.is_empty());
+}
