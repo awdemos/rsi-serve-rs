@@ -610,3 +610,247 @@ fn tui_once_renders_daemonized_run_board() {
         "unresolvable board must mirror the upstream error"
     );
 }
+
+// ---------------------------------------------------------------------------
+// (e) Security regressions (adv-review 2026-12-17, cli-tui slice):
+//     stop pid identity, doctor lock flock-probe, TUI sanitization,
+//     daemon.log symlink refusal.
+// ---------------------------------------------------------------------------
+
+/// HIGH: `stop` must NEVER SIGTERM a pidfile PID that is not an rsi-serve
+/// controller — a recycled pid pointing at an innocent process gets the
+/// stale treatment (pidfile removed, one line printed, process untouched).
+#[test]
+fn stop_never_signals_recycled_foreign_pid() {
+    let tmp = TempDir::new("foreign-pid");
+    let runs = tmp.path().join("runs");
+    let run_dir = runs.join("foreign-run");
+    fs::create_dir_all(&run_dir).expect("run dir");
+    fs::write(
+        run_dir.join("shared_board.json"),
+        "{\"status\": \"initializing\"}",
+    )
+    .expect("board");
+    let abs_run = fs::canonicalize(&run_dir).unwrap();
+    std::os::unix::fs::symlink(&abs_run, runs.join("latest")).expect("latest link");
+
+    // A live innocent process occupying the "daemon" slot.
+    let mut sleeper = Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn sleeper");
+    let foreign_pid = sleeper.id();
+    fs::write(run_dir.join("daemon.pid"), format!("{foreign_pid}\n")).expect("pidfile");
+
+    let mut stop_cmd = rsi_serve();
+    let out = stop_cmd
+        .current_dir(tmp.path())
+        .arg("stop")
+        .output()
+        .expect("spawn rsi-serve stop");
+    // The innocent process must survive the whole stop run.
+    let still_running = sleeper.try_wait().ok().flatten().is_none();
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+
+    assert!(out.status.success(), "stale-identity stop must exit 0");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("rsi-serve daemon PID {foreign_pid}")),
+        "stop must name the pid: {stdout}"
+    );
+    assert!(
+        stdout.contains("not an rsi-serve controller"),
+        "foreign pid must be called out as stale: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Sent SIGTERM"),
+        "a foreign pid must NEVER be signalled: {stdout}"
+    );
+    assert!(still_running, "the innocent process must survive stop");
+    assert!(
+        !run_dir.join("daemon.pid").exists(),
+        "stale pidfile must be removed"
+    );
+}
+
+/// MEDIUM: doctor's `accelerator_lock.held` must reflect a REAL flock,
+/// not file existence — a stale lock file must never permanently block
+/// readiness (the DoS this replaces), and a live lease holder must still
+/// read as held.
+#[test]
+fn doctor_lock_held_tracks_real_flock_not_existence() {
+    let tmp = TempDir::new("lockheld");
+    let lock_dir = tmp.lock_dir();
+    let lock_fp = lock_dir.join("rsi-serve-accelerator.lock");
+
+    let held = || -> bool {
+        let mut cmd = rsi_serve();
+        let out = cmd
+            .current_dir(tmp.path())
+            .args(["doctor", "--json"])
+            .env("TMPDIR", &lock_dir)
+            .output()
+            .expect("spawn doctor");
+        assert!(
+            out.status.success(),
+            "doctor must exit 0: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let got: Value = serde_json::from_slice(&out.stdout).expect("doctor json");
+        assert_eq!(
+            got["accelerator_lock"]["path"].as_str(),
+            Some(lock_fp.to_str().unwrap()),
+            "doctor must probe the TMPDIR-scoped lock"
+        );
+        got["accelerator_lock"]["held"]
+            .as_bool()
+            .expect("held bool")
+    };
+
+    // Stale lock file, no holder: must NOT read as held.
+    fs::write(&lock_fp, b"").expect("stale lock file");
+    assert!(
+        !held(),
+        "a stale lock file must not read as held (readiness DoS)"
+    );
+
+    // A live worker holding the lease: held must flip to true ...
+    let a_log = tmp.path().join("a.log");
+    let a_log_file = fs::File::create(&a_log).expect("create worker log");
+    let mut a = rsi_serve();
+    let mut a_child: Child = a
+        .current_dir(tmp.path())
+        .args([
+            "start",
+            "--mock-engine",
+            "--rounds",
+            "400",
+            "--runs-root",
+            "runs",
+            "--run-dir",
+            "runs/runA",
+            "--__worker",
+        ])
+        .env("TMPDIR", &lock_dir)
+        .stdout(Stdio::from(a_log_file.try_clone().expect("clone log")))
+        .stderr(Stdio::from(a_log_file))
+        .spawn()
+        .expect("spawn worker A");
+    wait_until(
+        Duration::from_secs(60),
+        "worker A to hold the lease",
+        || {
+            fs::read_to_string(&a_log)
+                .map(|t| t.contains("Baseline locked!"))
+                .unwrap_or(false)
+        },
+    );
+    assert!(held(), "a live lease holder must read as held");
+
+    // ... and after the holder dies, the SAME stale file must read as
+    // not held again (the permanent-DoS regression this probe replaces).
+    let _ = a_child.kill();
+    let _ = a_child.wait();
+    wait_until(
+        Duration::from_secs(10),
+        "lease to drop after holder death",
+        || !held(),
+    );
+}
+
+/// LOW/MED: the TUI frame must never pass terminal-control bytes from
+/// board-sourced strings to the operator's terminal (ANSI screen
+/// reprogramming / OSC-52 clipboard injection via a hostile run dir).
+#[test]
+fn tui_sanitizes_control_chars_from_hostile_board() {
+    let tmp = TempDir::new("tui-sanitize");
+    let run_dir = tmp.path().join("runs").join("r1");
+    fs::create_dir_all(&run_dir).expect("run dir");
+    let hostile = serde_json::json!({
+        "status": "ok\u{1b}]52;c;PLANTER\u{7}",
+        "stop_reason": "boom\u{1b}[2J",
+        "model_name": "m\u{0}odel",
+        "gpu_name": "g\u{1b}[H",
+    });
+    fs::write(
+        run_dir.join("shared_board.json"),
+        serde_json::to_vec(&hostile).expect("board json"),
+    )
+    .expect("board");
+
+    let mut t = rsi_serve();
+    let out = t
+        .current_dir(tmp.path())
+        .args(["tui", "--once", "--run-dir", run_dir.to_str().unwrap()])
+        .output()
+        .expect("spawn tui");
+    assert!(out.status.success(), "tui must exit 0");
+    assert!(
+        !out.stdout.contains(&0x1b),
+        "ESC from board data must not reach the terminal"
+    );
+    assert!(
+        !out.stdout.contains(&0x07),
+        "BEL from board data must not reach the terminal"
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("ok]52;c;PLANTER"),
+        "sanitized literal must survive: {text}"
+    );
+    assert!(
+        text.contains("model    : model on g"),
+        "NUL/ESC must be stripped from model fields: {text}"
+    );
+}
+
+/// MEDIUM: `start --daemon` must refuse a symlinked daemon.log instead of
+/// appending the whole controller log into an arbitrary victim file.
+#[test]
+fn daemon_log_symlink_is_refused() {
+    let tmp = TempDir::new("daemonlog");
+    let lock_dir = tmp.lock_dir();
+    let run_dir = tmp.path().join("runs").join("pre");
+    fs::create_dir_all(&run_dir).expect("run dir");
+    let victim = tmp.path().join("victim.txt");
+    fs::write(&victim, b"PRECIOUS").expect("victim");
+    std::os::unix::fs::symlink(&victim, run_dir.join("daemon.log")).expect("planted link");
+
+    let mut cmd = rsi_serve();
+    let out = cmd
+        .current_dir(tmp.path())
+        .args([
+            "start",
+            "--mock-engine",
+            "--rounds",
+            "1",
+            "--daemon",
+            "--runs-root",
+            "runs",
+            "--run-dir",
+            "runs/pre",
+        ])
+        .env("TMPDIR", &lock_dir)
+        .output()
+        .expect("spawn start --daemon");
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "a symlinked daemon.log must fail the start"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("daemon.log") && stderr.contains("symlink"),
+        "error must name the refused sink: {stderr}"
+    );
+    assert_eq!(
+        fs::read(&victim).unwrap(),
+        b"PRECIOUS",
+        "the victim file must be untouched"
+    );
+    assert!(
+        !run_dir.join("daemon.pid").exists(),
+        "no worker may spawn when the log sink is refused"
+    );
+}

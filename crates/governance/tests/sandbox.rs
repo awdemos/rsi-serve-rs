@@ -4,10 +4,12 @@
 //! gate; AST hygiene fences land with Task 2's ast_digest).
 
 use rsi_governance::sandbox::{
-    AclViolation, Role, RoleAcl, is_foreign_or_unused_file, role_acl, role_write_acls,
-    verify_write_acl,
+    AclViolation, Role, RoleAcl, check_cuda_ext_permission, is_foreign_or_unused_file, role_acl,
+    role_write_acls, verify_write_acl,
 };
-use rsi_governance::{FROZEN_CORE_PATTERNS, FileEdit, IMMUTABLE_LAUNCH_KEYS, PatchRequest};
+use rsi_governance::{
+    CudaExtensionSpec, FROZEN_CORE_PATTERNS, FileEdit, IMMUTABLE_LAUNCH_KEYS, PatchRequest,
+};
 use serde_json::{Map, Value, json};
 
 fn req_with_role(role: &str) -> PatchRequest {
@@ -451,4 +453,61 @@ fn unused_import_guard() {
     // Keep FileEdit/RoleAcl referenced so the test module mirrors the public API.
     let _ = FileEdit::default();
     let _: &RoleAcl = role_acl("schedule").expect("schedule acl");
+}
+
+#[test]
+fn cuda_ext_permission_enforced_against_role_acl_table() {
+    // Adversarial-review fix (sec-hardening cluster C, HIGH-1): the ACL
+    // table declared `allow_cuda_ext` per role but no code ever enforced it —
+    // any role could submit arbitrary C++/CUDA for the engine to compile.
+    // `check_cuda_ext_permission` is the single enforcement seam shared by
+    // the scheduler precheck and the team workflow validate gate.
+    let cuda_ext = || CudaExtensionSpec {
+        ext_name: "orsi_evil".into(),
+        cuda_source: "__global__ void evil() {}".into(),
+        ..Default::default()
+    };
+    let mut req = req_with_role("schedule");
+    req.cuda_extension = Some(cuda_ext());
+
+    // Table-driven over every role: the helper must mirror the ACL table.
+    for (role, acl) in role_write_acls().iter() {
+        let res = check_cuda_ext_permission(role.as_str(), &req);
+        if acl.allow_cuda_ext {
+            assert!(res.is_ok(), "{role} allows cuda ext; got {res:?}");
+        } else {
+            match res {
+                Err(AclViolation::CudaExtNotAllowed { role: r, ext_name }) => {
+                    assert_eq!(r, role.as_str());
+                    assert_eq!(ext_name, "orsi_evil");
+                }
+                other => panic!("{role} must reject cuda ext, got {other:?}"),
+            }
+        }
+    }
+    // Only `schedule` is barred (pins the table row the fence keys off).
+    assert!(!role_acl("schedule").expect("acl").allow_cuda_ext);
+    assert!(role_acl("spec_graph").expect("acl").allow_cuda_ext);
+
+    // No extension → always ok, even for the barred role (role validity is
+    // fenced by verify_write_acl / the precheck's own role parse).
+    let bare = req_with_role("schedule");
+    assert!(check_cuda_ext_permission("schedule", &bare).is_ok());
+
+    // Unknown role carrying an extension fails closed.
+    let mut unknown = req_with_role("nope");
+    unknown.cuda_extension = Some(cuda_ext());
+    assert!(matches!(
+        check_cuda_ext_permission("nope", &unknown),
+        Err(AclViolation::UnknownRole(_))
+    ));
+
+    // Display carries a fixed reason string with role + ext context.
+    let msg = check_cuda_ext_permission("schedule", &req)
+        .expect_err("barred")
+        .to_string();
+    assert!(
+        msg.contains("schedule") && msg.contains("orsi_evil") && msg.contains("allow_cuda_ext"),
+        "violation message must cite the fence, got: {msg}"
+    );
 }

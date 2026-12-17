@@ -501,6 +501,253 @@ async fn preflight_blocked_after_max_repairs() {
 }
 
 #[tokio::test]
+async fn cuda_extension_rejected_for_role_without_allow_cuda_ext() {
+    // Adversarial-review fix (sec-hardening cluster C, HIGH-1): the workflow
+    // validate gate must enforce the role ACL's `allow_cuda_ext` — a `schedule`
+    // role (barred by the table) carrying a native extension is preflight-
+    // blocked BEFORE any submit, with the fixed fence reason.
+    let h = Harness::new("cuda-ext", true);
+    let proposal = json!({
+        "summary": "native ext injection",
+        "cuda_extension": {
+            "ext_name": "orsi_evil",
+            "cuda_source": "__global__ void evil() {}",
+            "cpp_source": ""
+        }
+    });
+    // Dedicated scheduler with NO fixture registered: if the gate fails to
+    // fire, the round reaches submit and comes back a plain Rejected (mock
+    // default script) — never PreflightBlocked.
+    let sched = Arc::new(CentralScheduler::new(
+        Arc::new(MockEngineAdapter::new(h.scenario.tree.clone())),
+        SchedulerConfig::default(),
+    ));
+    sched.start();
+    let llm = llm_with(vec![proposal.clone(), proposal.clone(), proposal.clone()]);
+    let runner = ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: "agent_cuda_barred".to_string(),
+        role: "schedule".to_string(),
+        mission: "test mission".to_string(),
+        llm,
+        scheduler: sched,
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("blocked is not an error");
+    assert_eq!(outcome.kind, RoundKind::PreflightBlocked);
+    assert!(
+        runner.last_feedback().contains("allow_cuda_ext"),
+        "feedback must cite the ACL fence, got: {}",
+        runner.last_feedback()
+    );
+    assert_eq!(
+        h.evolver.agent_stat("agent_cuda_barred").preflight_blocks,
+        3
+    );
+}
+
+#[tokio::test]
+async fn cuda_extension_allowed_role_passes_the_workflow_gate() {
+    // Mirror direction: an `allow_cuda_ext` role's cuda proposal must NOT be
+    // blocked by the new gate. It still lands as Rejected (no mock fixture
+    // registered for it), which proves it passed CPU validation and reached
+    // the scheduler instead.
+    let h = Harness::new("cuda-ok", true);
+    let proposal = json!({
+        "summary": "legit native ext",
+        "cuda_extension": {
+            "ext_name": "orsi_spec_helper",
+            "cuda_source": "__global__ void helper() {}",
+            "cpp_source": ""
+        }
+    });
+    let sched = Arc::new(CentralScheduler::new(
+        Arc::new(MockEngineAdapter::new(h.scenario.tree.clone())),
+        SchedulerConfig::default(),
+    ));
+    sched.start();
+    let llm = llm_with(vec![proposal.clone()]);
+    let runner = ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: "agent_cuda_allowed".to_string(),
+        role: "spec_graph".to_string(),
+        mission: "test mission".to_string(),
+        llm,
+        scheduler: sched,
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("round must not error");
+    assert_ne!(
+        outcome.kind,
+        RoundKind::PreflightBlocked,
+        "allowed role must pass the cuda-ext gate"
+    );
+    assert!(outcome.request.is_some());
+}
+
+#[tokio::test]
+async fn distilled_guardrail_is_single_line_bounded_and_ansi_free() {
+    // Adversarial-review fix (sec-hardening cluster C, MEDIUM-1): whatever
+    // preflight error text the LLM can shape (here: the distillation marker
+    // smuggled into `file_path`, echoed by the ACL violation, plus a 4 KB
+    // tail), the guardrail that persists into every agent's prompt must be
+    // single-line, ANSI-free, and capped.
+    let mut h = Harness::new("guardrail-cap", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let marker = "Native CPU configuration validation:";
+    let long_tail = "A".repeat(4000);
+    let bad = || {
+        json!({
+            "summary": "marker injection",
+            "search_replace_blocks": [{
+                "file": format!("srt/entrypoints/hijack_{marker} {long_tail}.py"),
+                "symbol": "forward",
+                "search": "x",
+                "replace": "y"
+            }]
+        })
+    };
+    let llm = llm_with(vec![bad(), bad(), bad()]);
+    let runner = h.runner(llm, &plan, vec![]);
+
+    let outcome = runner.run_round().await.expect("blocked is not an error");
+    assert_eq!(outcome.kind, RoundKind::PreflightBlocked);
+    assert_eq!(h.evolver.agent_stat(&plan.agent_id).preflight_blocks, 3);
+
+    let summary = h.evolver.summary_dict();
+    let guardrails: Vec<String> = summary["evolved_guardrails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    // NOTE: today every one of the 3 preflight blocks distills a copy —
+    // the evolver's guardrail dedupe (autoscale.rs) compares the prefixed
+    // stored string against the unprefixed rule and never fires (pre-existing
+    // bug, reported separately). The assertions below hold whether the count
+    // is 3 (current) or 1 (dedupe fixed).
+    assert!(
+        !guardrails.is_empty(),
+        "marker must distill at least one guardrail"
+    );
+    assert!(
+        guardrails.windows(2).all(|w| w[0] == w[1]),
+        "distilled guardrails must be identical across blocks: {guardrails:?}"
+    );
+    for g in &guardrails {
+        assert!(
+            g.starts_with(" Coupled/Native Config Guard: "),
+            "unexpected guardrail shape: {g:?}"
+        );
+        // Upstream slice is 200 chars; the prefix is fixed. Bounded, single
+        // line, no ANSI, and the 4 KB tail must not ride along.
+        assert!(
+            g.chars().count() <= " Coupled/Native Config Guard: ".chars().count() + 200,
+            "guardrail must stay bounded: {} chars",
+            g.chars().count()
+        );
+        assert!(!g.contains('\n') && !g.contains('\r') && !g.contains('\t'));
+        assert!(!g.contains('\u{1b}'));
+        assert!(!g.contains(&long_tail));
+    }
+}
+
+#[tokio::test]
+async fn hostile_agent_id_cannot_escape_the_artifact_dir() {
+    // Adversarial-review fix (sec-hardening cluster C, MEDIUM-4): agent_id
+    // flows into `runs/<id>/nested_workflows/<agent_id>/round_NNN` — a
+    // coordinator-supplied id with `..`/`/` must be sanitized at the sink
+    // instead of traversing out of the run dir.
+    let h = Harness::new("agentid-sanitize", true);
+    // Stale escapee from a pre-fix run of this same test shape.
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join("evil-x"));
+    let sched = Arc::new(CentralScheduler::new(
+        Arc::new(MockEngineAdapter::new(h.scenario.tree.clone())),
+        SchedulerConfig::default(),
+    ));
+    sched.start();
+    // Empty proposal => abstain; the artifact dir is still created up front.
+    let llm = llm_with(vec![json!({})]);
+    let runner = ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: "../../evil-x".to_string(),
+        role: "schedule".to_string(),
+        mission: "test mission".to_string(),
+        llm,
+        scheduler: sched,
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("abstain is not an error");
+    assert_eq!(outcome.kind, RoundKind::Abstained);
+    // "../../evil-x" sanitizes to "evil-x" INSIDE the fence.
+    let safe = h
+        .run_dir
+        .join("nested_workflows")
+        .join("evil-x")
+        .join("round_001");
+    assert!(safe.is_dir(), "sanitized artifact dir must exist: {safe:?}");
+    // Nothing escaped: the temp-dir escapee was not created, and the fence
+    // holds exactly the sanitized component.
+    assert!(!std::env::temp_dir().join("evil-x").exists());
+    let mut top: Vec<String> = std::fs::read_dir(h.run_dir.join("nested_workflows"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    top.sort();
+    assert_eq!(top, vec!["evil-x".to_string()]);
+}
+
+#[test]
+fn ext_name_is_sanitized_at_the_parse_sink() {
+    // Adversarial-review fix (sec-hardening cluster C, MEDIUM-4): the
+    // LLM-supplied ext_name names the compiled .so downstream — it must be
+    // reduced to [A-Za-z0-9._-] with leading dots stripped; names with
+    // nothing usable left fall back to the generated orsi_{role}_{uuid}.
+    let parse = |ext: &str| {
+        let imp = json!({
+            "summary": "ext",
+            "cuda_extension": {"ext_name": ext, "cuda_source": "int x;", "cpp_source": ""}
+        });
+        let (req, _fleet) = rsi_team::workflow::parse_proposal_to_patch_request(
+            "agent_x",
+            "spec_graph",
+            1,
+            &imp,
+            &Default::default(),
+            &Default::default(),
+        );
+        req.cuda_extension.expect("ext kept").ext_name
+    };
+    // Traversal + shell metacharacters stripped; usable core kept.
+    assert_eq!(parse("../evil;rm -rf /"), "evilrm-rf");
+    // All-dots name: nothing usable -> generated fallback (5-hex suffix).
+    let generated = parse("...");
+    assert!(
+        generated.starts_with("orsi_spec_graph_")
+            && generated.len() == "orsi_spec_graph_".len() + 5,
+        "expected generated fallback name, got {generated:?}"
+    );
+    // Clean names pass through unchanged.
+    assert_eq!(parse("orsi_helper-v1.0"), "orsi_helper-v1.0");
+}
+
+#[tokio::test]
 async fn duplicate_fingerprint_blocked_then_repaired() {
     let mut h = Harness::new("duplicate", true);
     h.plan_sequential(2);

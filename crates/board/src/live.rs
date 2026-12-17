@@ -523,10 +523,20 @@ impl LiveBoard {
 
     /// Append one `journal.jsonl` line (design improvement #5: every round's
     /// proposal + request + verdict). Serialized through the board mutex, so
-    /// concurrent rounds cannot interleave partial lines.
+    /// concurrent rounds cannot interleave partial lines. A symlink planted
+    /// at the journal path is refused (same hostile-run-dir class as the
+    /// board tmp writes — adv-review MEDIUM); regular files append as before.
     pub fn append_journal_line(&self, line: &Value) -> Result<()> {
         let _inner = self.lock();
         let path = self.run_dir().join("journal.jsonl");
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            anyhow::bail!(
+                "refusing to append to {}: journal is a symlink",
+                path.display()
+            );
+        }
         let mut file = std::fs::OpenOptions::new()
             .append(true)
             .create(true)

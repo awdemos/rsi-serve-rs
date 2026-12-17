@@ -1,7 +1,7 @@
 # AGENTS.md — rsi-serve-rs reproduction protocol
 
 Machine-readable operating interface for coding agents working in this repo.
-Upstream reference `/var/home/a/code/RedRSI-Serve` is **read-only**. Binary: `rsi-serve`
+Upstream reference `<UPSTREAM>` is **read-only**. Binary: `rsi-serve`
 (cargo package `rsi-serve`, never `-p cli`).
 
 ## Protocol (0-GPU host, M0 + M1)
@@ -80,7 +80,7 @@ scripted-mock values, never as live-optimized results.
 ## Guardrails
 
 - **Never edit `fixtures/`** — golden schema authority produced from the Python original.
-- **Never modify `/var/home/a/code/RedRSI-Serve`** (or any upstream path).
+- **Never modify `<UPSTREAM>`** (or any upstream path).
 - **Report only numbers read from artifacts** (`runs/latest/shared_board.json`, gate
   output); never invent or extrapolate metrics.
 - **Never print API keys** or `.redrsi.env` contents.

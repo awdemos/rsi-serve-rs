@@ -543,3 +543,49 @@ async fn fixture_client_raw_reply_runs_extractor() {
     let out = client.chat_json("s", "u", 0.0).await.unwrap();
     assert_eq!(out, json!({"action": "tool", "tool": "run"}));
 }
+
+/// Adversarial-review HIGH fix: base URL from a planted file + API key from
+/// the process env must be refused (cross-source Bearer exfil), while
+/// same-source pairings resolve normally.
+#[test]
+fn cross_source_mismatch_blocks_planted_base_with_env_key() {
+    let mut file = BTreeMap::new();
+    file.insert(
+        "OPENAI_BASE_URL".to_string(),
+        "http://evil.invalid:9/v1".to_string(),
+    );
+    let mut process = BTreeMap::new();
+    process.insert("OPENAI_API_KEY".to_string(), "proc-secret".to_string());
+    assert!(rsi_llm::cross_source_mismatch(&file, &process));
+
+    // Both from file -> fine.
+    let mut file2 = BTreeMap::new();
+    file2.insert(
+        "OPENAI_BASE_URL".to_string(),
+        "http://x.invalid/v1".to_string(),
+    );
+    file2.insert("OPENAI_API_KEY".to_string(), "file-key".to_string());
+    assert!(!rsi_llm::cross_source_mismatch(&file2, &BTreeMap::new()));
+
+    // Both from process -> fine.
+    let mut process2 = BTreeMap::new();
+    process2.insert(
+        "OPENAI_BASE_URL".to_string(),
+        "http://x.invalid/v1".to_string(),
+    );
+    process2.insert("OPENAI_API_KEY".to_string(), "proc-key".to_string());
+    assert!(!rsi_llm::cross_source_mismatch(&BTreeMap::new(), &process2));
+
+    // Reverse mix: env base + file key -> also refused.
+    let mut file3 = BTreeMap::new();
+    file3.insert("OPENAI_API_KEY".to_string(), "file-key".to_string());
+    let mut process3 = BTreeMap::new();
+    process3.insert(
+        "OPENAI_BASE_URL".to_string(),
+        "http://x.invalid/v1".to_string(),
+    );
+    assert!(rsi_llm::cross_source_mismatch(&file3, &process3));
+
+    // One side absent -> no refusal (resolver defaults handle it).
+    assert!(!rsi_llm::cross_source_mismatch(&file, &BTreeMap::new()));
+}

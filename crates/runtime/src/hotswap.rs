@@ -728,6 +728,75 @@ impl Phases {
 }
 
 // ---------------------------------------------------------------------------
+// Candidate-source path containment (adversarial review MEDIUM-1)
+// ---------------------------------------------------------------------------
+
+/// Fixed sink-level violation message — never echo attacker-controlled
+/// path content back into a transaction result.
+const SOURCE_ESCAPE_MSG: &str = "candidate source path escapes engine directory";
+
+/// Mechanical write containment for caller/LLM-supplied candidate-source
+/// keys: `engine_dir.join(rel_p)` alone discards `engine_dir` for absolute
+/// keys and honours `..` escapes, turning the transaction's
+/// `create_dir_all`/`fs::write` into an arbitrary-file-write sink. Reject
+/// absolute paths and any `..` component, then require the resolved target
+/// (nearest existing parent canonicalized + remainder appended, so even
+/// not-yet-created paths are checked) to stay inside the canonicalized
+/// `engine_dir` — including the final component when it already exists (a
+/// planted symlink must not redirect the write). Fixed message on `Err`;
+/// callers must not touch the filesystem on `Err`.
+fn resolve_engine_rel(engine_dir: &Path, rel_p: &str) -> Result<PathBuf> {
+    let rel = Path::new(rel_p);
+    if rel_p.trim().is_empty()
+        || rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!(SOURCE_ESCAPE_MSG);
+    }
+    let base = fs::canonicalize(engine_dir).map_err(|_| anyhow!(SOURCE_ESCAPE_MSG))?;
+    let target = base.join(rel);
+    // Walk down from the target to the first existing ancestor; the
+    // not-yet-created remainder is appended after canonicalizing that
+    // ancestor, so a symlinked parent inside `engine_dir` cannot smuggle
+    // the write outside `base`.
+    let mut existing = target.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            bail!(SOURCE_ESCAPE_MSG);
+        };
+        tail.push(name.to_os_string());
+        existing = existing
+            .parent()
+            .ok_or_else(|| anyhow!(SOURCE_ESCAPE_MSG))?;
+    }
+    let resolved = existing
+        .canonicalize()
+        .map_err(|_| anyhow!(SOURCE_ESCAPE_MSG))?;
+    let mut full = resolved;
+    for name in tail.iter().rev() {
+        full.push(name);
+    }
+    if !full.starts_with(&base) {
+        bail!(SOURCE_ESCAPE_MSG);
+    }
+    // Existing final component: `fs::write` follows symlinks (and a broken
+    // one would create its target on the next write), so it must resolve
+    // inside `base` as well.
+    if full.symlink_metadata().is_ok() {
+        let canon = full
+            .canonicalize()
+            .map_err(|_| anyhow!(SOURCE_ESCAPE_MSG))?;
+        if !canon.starts_with(&base) {
+            bail!(SOURCE_ESCAPE_MSG);
+        }
+    }
+    Ok(full)
+}
+
+// ---------------------------------------------------------------------------
 // Snapshot + rollback (upstream :305-317, :344-374)
 // ---------------------------------------------------------------------------
 
@@ -747,9 +816,13 @@ impl Snapshot {
     fn capture(state: &HotSwapState, sources: &BTreeMap<String, String>) -> Self {
         let mut orig_files = Vec::new();
         for rel_p in sources.keys() {
-            // Upstream resolves (`.resolve()`); plain join is equivalent
-            // for the transaction's own worktree (no symlink rels).
-            let fp = state.engine_dir.join(rel_p);
+            // Containment (review MEDIUM-1): an escaping key is never
+            // snapshotted — its bytes must not be read back out of the
+            // engine dir nor written back by a rollback. The apply step
+            // rejects the transaction with the fixed message.
+            let Ok(fp) = resolve_engine_rel(&state.engine_dir, rel_p) else {
+                continue;
+            };
             if fp.is_file()
                 && let Ok(bytes) = fs::read(&fp)
             {
@@ -1002,7 +1075,10 @@ where
 
     // -- apply candidate sources (hotswap.py:380-383) --------------------
     for (rel_p, new_src) in sources_map {
-        let fp = ctx.state.engine_dir.join(rel_p);
+        // Containment at the sink (review MEDIUM-1): never write through
+        // an escaping caller-supplied key; `Err` lands in the exception
+        // path with the fixed message and nothing has been created.
+        let fp = resolve_engine_rel(&ctx.state.engine_dir, rel_p)?;
         if let Some(parent) = fp.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -1159,11 +1235,12 @@ where
             // mid-flight hot_sched escalation (upstream has no guard).
             let mut modules: Vec<Value> = Vec::new();
             for (rel_p, new_src) in sources_map {
+                let resolved = resolve_engine_rel(&ctx.state.engine_dir, rel_p).ok();
                 let original = ctx
                     .snap
                     .orig_files
                     .iter()
-                    .find(|(fp, _)| fp == &ctx.state.engine_dir.join(rel_p))
+                    .find(|(fp, _)| resolved.as_deref().is_some_and(|r| r == fp.as_path()))
                     .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
                     .unwrap_or_default();
                 modules.push(json!({

@@ -12,6 +12,18 @@ use std::path::Path;
 /// Process-env variables that overlay (and win over) file contents.
 const OVERLAY_KEYS: [&str; 3] = ["OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"];
 
+/// Provenance of a resolved env value: the process environment versus a
+/// `.redrsi.env` file on disk. Callers that pair credentials with endpoints
+/// (e.g. the doctor API probe) MUST NOT mix sources across the pair — a
+/// cwd-supplied file is untrusted for outbound credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EnvSource {
+    /// The value came from the process environment (`std::env`).
+    Process,
+    /// The value came from a `.redrsi.env` file (cwd-untrusted).
+    File,
+}
+
 /// Parse env-file text into a map.
 ///
 /// Handles `KEY=*** `KEY="v"`, `KEY='***'`, `export KEY=***
@@ -67,21 +79,41 @@ fn strip_matching_quotes(value: &str) -> &str {
 /// Never fails and never surfaces file contents in any message: an
 /// unreadable or malformed file degrades to "no file contents".
 pub fn load_redrsi_env(repo_root: &Path) -> BTreeMap<String, String> {
+    load_redrsi_env_with_provenance(repo_root).0
+}
+
+/// Same as [`load_redrsi_env`], but also reports WHERE each value came
+/// from: [`EnvSource::File`] for contents parsed out of
+/// `<repo_root>/.redrsi.env`, [`EnvSource::Process`] for the overlay keys
+/// read from the process environment (which win over the file).
+///
+/// Callers that pair a credential with an endpoint (the doctor `--check-api`
+/// probe being the critical one) MUST verify both sides resolve from the
+/// same source before sending anything outbound: a cwd-supplied `.redrsi.env`
+/// is attacker-controlled in a cloned repo, and mixing a file-supplied base
+/// URL with a process-env API key turns the probe into key exfiltration.
+pub fn load_redrsi_env_with_provenance(
+    repo_root: &Path,
+) -> (BTreeMap<String, String>, BTreeMap<String, EnvSource>) {
     let mut map = match fs::read_to_string(repo_root.join(".redrsi.env")) {
         Ok(text) => parse_env_file(&text),
         Err(_) => BTreeMap::new(),
     };
+    let mut sources: BTreeMap<String, EnvSource> =
+        map.keys().map(|k| (k.clone(), EnvSource::File)).collect();
     for key in OVERLAY_KEYS {
         if let Ok(value) = std::env::var(key) {
             map.insert(key.to_string(), value);
+            sources.insert(key.to_string(), EnvSource::Process);
         }
     }
-    map
+    (map, sources)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{load_redrsi_env, parse_env_file};
+    use super::{EnvSource, load_redrsi_env, load_redrsi_env_with_provenance, parse_env_file};
+    use std::fs;
     use std::path::Path;
 
     #[test]
@@ -152,5 +184,63 @@ mod tests {
                 Err(_) => assert!(!map.contains_key(k)),
             }
         }
+    }
+
+    #[test]
+    fn provenance_marks_file_and_process_sources() {
+        let dir = std::env::temp_dir().join(format!(
+            "rsi-envfile-prov-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        // A chain-external name (never overlaid) plus OPENAI_MODEL, whose
+        // source depends on whether the host env sets it — both outcomes
+        // are asserted deterministically below.
+        fs::write(
+            dir.join(".redrsi.env"),
+            "RSI_PROV_UNIQUE=file-value\nOPENAI_MODEL=file-model\n",
+        )
+        .unwrap();
+        let (map, sources) = load_redrsi_env_with_provenance(&dir);
+        assert_eq!(
+            map.get("RSI_PROV_UNIQUE").map(String::as_str),
+            Some("file-value")
+        );
+        assert_eq!(
+            sources.get("RSI_PROV_UNIQUE"),
+            Some(&EnvSource::File),
+            "file-only keys must report File provenance"
+        );
+        match std::env::var("OPENAI_MODEL") {
+            Ok(v) => {
+                assert_eq!(
+                    map.get("OPENAI_MODEL").map(String::as_str),
+                    Some(v.as_str())
+                );
+                assert_eq!(
+                    sources.get("OPENAI_MODEL"),
+                    Some(&EnvSource::Process),
+                    "overlay keys set in the process env must report Process"
+                );
+            }
+            Err(_) => {
+                assert_eq!(
+                    map.get("OPENAI_MODEL").map(String::as_str),
+                    Some("file-model")
+                );
+                assert_eq!(
+                    sources.get("OPENAI_MODEL"),
+                    Some(&EnvSource::File),
+                    "overlay keys absent from the process env keep File provenance"
+                );
+            }
+        }
+        // The legacy loader stays behavior-identical to the new one's map.
+        assert_eq!(load_redrsi_env(&dir), map);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

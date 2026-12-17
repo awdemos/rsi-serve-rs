@@ -11,7 +11,10 @@
 
 use std::collections::BTreeSet;
 
-use rsi_governance::{AclViolation, PatchRequest, is_immutable_launch_key, verify_write_acl};
+use rsi_governance::{
+    AclViolation, PatchRequest, is_immutable_launch_key, sandbox::check_cuda_ext_permission,
+    verify_write_acl,
+};
 
 /// Cost class of a queued item — upstream `_cost_key` priority buckets,
 /// which drive the default estimated service times.
@@ -48,6 +51,26 @@ impl CostClass {
 /// 636) — devices/runtime-path vars plus the `OPEN_RSI_` controller namespace.
 /// Carried from the task-1 review: governance's `verify_write_acl` port does
 /// not enforce these, so the scheduler precheck (the M1 dispatch gate) does.
+///
+/// HARDENED vs upstream `sandbox.py:636` — deliberate deviation:
+/// upstream's exact 6-key list blocks `LD_PRELOAD` but lets the equivalent
+/// loader/interpreter-hijack family through. The adversarial review
+/// (2026-12-17, HIGH-1) showed an LLM-proposed
+/// `{"env_updates": {"LD_LIBRARY_PATH": "/tmp/evil"}}` passes the fence and,
+/// on an M2 cold restart, loads attacker libraries — code execution equal to
+/// the blocked `LD_PRELOAD`. We therefore extend the denylist with:
+/// - `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`: dynamic-loader search path
+///   hijack (Linux / macOS parity with upstream intent — the upstream comment
+///   scopes the set to "devices/runtime-path vars");
+/// - `DYLD_INSERT_LIBRARIES`: direct library injection (macOS `LD_PRELOAD`
+///   equivalent);
+/// - `PYTHONHOME` / `PYTHONSTARTUP` / `PYTHONEXECUTABLE`: interpreter
+///   startup/redirection hijack.
+///
+/// Skipped deliberately: `PYTHONNOUSERSITE` (harmless — only disables the
+/// user site-packages dir). Proxy/TLS-interception vars (`HTTPS_PROXY`,
+/// `SSL_CERT_FILE`, …) remain a known gap tracked separately; flipping to an
+/// allowlist is the upstream-style endgame.
 const FORBIDDEN_ENV: &[&str] = &[
     "CUDA_VISIBLE_DEVICES",
     "ASCEND_RT_VISIBLE_DEVICES",
@@ -55,6 +78,13 @@ const FORBIDDEN_ENV: &[&str] = &[
     "PYTHONPATH",
     "PATH",
     "LD_PRELOAD",
+    // --- HARDENED additions (sec-hardening; see block above) ---
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
+    "PYTHONEXECUTABLE",
 ];
 
 /// Result of the CPU precheck: enqueue with a cost class, or reject with the
@@ -85,8 +115,8 @@ fn merged_launch_keys(req: &PatchRequest) -> BTreeSet<&str> {
 }
 
 /// Run the CPU precheck gates in upstream order:
-/// empty modification → protected env → role/ACL per edit (which also covers
-/// immutable launch keys) → cost-class classification.
+/// empty modification → protected env → native-extension ACL → role/ACL per
+/// edit (which also covers immutable launch keys) → cost-class classification.
 ///
 /// Classification (M1 fallback for upstream's engine-taxonomy step): any
 /// `env_updates` or launch-key change means a cold restart; edits-only means
@@ -124,7 +154,16 @@ pub fn run_cpu_precheck(req: &PatchRequest) -> PrecheckDecision {
         }
     }
 
-    // 3. Role + write-ACL + immutable launch keys (upstream
+    // 3. Native-extension ACL fence (sec-hardening, adversarial-review
+    //    HIGH-1): `allow_cuda_ext` was declared per role but enforced
+    //    nowhere — a barred role (e.g. `schedule`) could submit arbitrary
+    //    C++/CUDA for the engine to compile. Shared seam with the team
+    //    workflow's validate gate; unknown roles fail closed.
+    if let Err(v) = check_cuda_ext_permission(&req.role, req) {
+        return PrecheckDecision::Reject(v.to_string());
+    }
+
+    // 4. Role + write-ACL + immutable launch keys (upstream
     //    `verify_role_write_acl_and_hygiene`, authorization subset). Per-edit
     //    checks also validate the role and the merged launch-key surface.
     for edit in &edits {
@@ -151,7 +190,7 @@ pub fn run_cpu_precheck(req: &PatchRequest) -> PrecheckDecision {
         }
     }
 
-    // 4. Cost-class classification (upstream `_cost_key` priorities).
+    // 5. Cost-class classification (upstream `_cost_key` priorities).
     let is_cold = !req.env_updates.is_empty() || !launch_keys.is_empty();
     if is_cold {
         PrecheckDecision::Enqueue {
