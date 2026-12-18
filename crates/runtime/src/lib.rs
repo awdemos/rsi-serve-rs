@@ -8,6 +8,7 @@ pub mod deliverable;
 pub mod device_observer;
 pub mod direct_goal;
 mod envfile;
+pub mod fast_screen;
 pub mod golden;
 mod hardware;
 pub mod hook_channel;
@@ -70,6 +71,12 @@ pub use direct_goal::{
     strip_eval_record, system_prompt,
 };
 pub use envfile::{EnvSource, load_redrsi_env, load_redrsi_env_with_provenance, parse_env_file};
+pub use fast_screen::{
+    CANDIDATE_CATEGORIES, FastScreenError, FastScreenResult, FastScreener, MicrobenchProc,
+    MicrobenchRunner, ShortWindowProbe, SubprocessMicrobenchRunner, UnavailableMicrobenchRunner,
+    classify_candidate_category, estimate_verification_cost_sec, score_candidate_roi,
+    validate_microbench_protocol, validate_topology_memory_coupling,
+};
 pub use golden::{
     GateOutcome, GoldenError, GoldenInput, GoldenState, PackContext, TfDivergence,
     WorkloadContract, calibrate_tolerances, compute_tf_divergence, load_reference_pack,
