@@ -16,6 +16,7 @@ Module list derived with `find <UPSTREAM>/redrsi_serve -name '*.py'`
 | `M1 done` | Implemented on branch `m1-inner-loop` (Tasks 1–6; gates green, 207/207 workspace tests) |
 | `M2 done` | Implemented on branch `m2-core` (Tasks 1–13; gates green, 465/465 workspace tests; all reviews approved) |
 | `M2-B done` | Tasks 1–9 landed on branch `m2b` (2026-12-17; gates green, 664/664 workspace tests; spark GPU-pod probe PASS). Backlog closed in §6.5; open carryovers re-pinned to M3+ |
+| `M3 done` | Implemented on branch `m3` (2026-12-17; tasks T1–T7 + 6 prereq/gap clusters; gates green, 864/864 workspace tests). Backlog closed in §6.6; honest open list there |
 | `M1`–`M4` | Planned milestone per the spec's *Milestones* section; not done yet (remaining rows are explicitly deferred or pinned for a later milestone) |
 | `stays Python` | Vendored/referenced verbatim, never ported (builder-check resolution 2) |
 | `dissolved` | Python facade re-export with no Rust counterpart; replaced by the cargo workspace |
@@ -35,7 +36,7 @@ left out of `m1-inner-loop` per the Task 7 brief.
 | `async_benchmark.py` | `rsi-runtime::async_benchmark` | **M2-B done** | Bounded-concurrency dispatch + speed aggregation (T7a `bc28c79`, 14 tests); transport behind `InferenceSeam` |
 | `board.py` | `rsi-board` (`types`, `store`) | **M0 done** | Typed `SharedBoard` (35 golden keys), atomic tmp+rename writes, `runs/latest` symlink; M1 adds `live.rs` `LiveBoard` (mutex-serialized claims/journal/finalize, T6) |
 | `bootstrap.py` | `rsi-team` | M1 *(candidate — deferred; pin in M2)* | Bounded evidence-driven bring-up recovery arm |
-| `compare.py` | `rsi-evolution` | M3 *(candidate)* | Matched-budget Latin-square search-arm comparison |
+| `compare.py` | `rsi-runtime::compare` | **M3 done** | Matched-budget Latin-square search-arm comparison (gap cluster `2d6a4fd`, +23 tests; landed in **runtime**, not evolution — parity vs read-only importlib execution on synthetic inputs incl. upstream's own reference-pack fixture, IEEE float-threshold probe, 6 `main()` e2e under fake `Popen`; deviations: baseline-0 → INFINITY speedup, compact `--launch-json` (frozen lock)). T11 ablation lows closed same cluster `ff0927d` |
 | `deliverable.py` | `rsi-runtime::deliverable` | **M2-B done** | Self-contained bundle (`engine.patch`, scripts, `VERIFICATION_REPORT.json`) (T7b `15379d0`, 9 tests); additive `MANIFEST.json` sha256 sidecar (documented) |
 | `demo.py` | `rsi-serve` (cli) `::demo` | **M0 done** | 0-GPU synthetic board; strict schema parity vs `fixtures/board_golden.json` |
 | `device_observer.py` | `rsi-runtime::device_observer` | **M2-B done** | External hardware sampling (T7b `15379d0`, 11 tests); GB10 unified-mem / container-invisibility quirks documented, never synthesized |
@@ -45,30 +46,30 @@ left out of `m1-inner-loop` per the Task 7 brief.
 | `engine.py` | `rsi-runtime` `trait EngineAdapter` | **M2 done** | Mixin facade dissolves into one adapter trait (improvement #4); trait v2 = full upstream union + `run_transaction` (T7 `f77c25d`, 26 tests); M2-B adds `hot_channel_active()` (T4 `abe867d`) |
 | `engine_taxonomy.py` | `rsi-runtime::taxonomy` + `taxonomy_tables` | **M2 done** | Tier classification + CPython-ast diff (rustpython-parser) + contract gate + hot-reload patcher; tables byte-verified vs `engine_taxonomy.py` (T5 `5bc70ec`, 25 tests) |
 | `fast_screen.py` | `rsi-scheduler::screen` | M1 *(candidate — deferred; pin in M2)* | ROI topic selection + fast screening |
-| `gui.py` | `rsi-tui` | M3 | ratatui kanban; fixture-diffable `--once` frames, not pixel-identical (resolution 5); M3 plan stub: 2026-12-17-m3-plan.md |
+| `gui.py` | `rsi-tui` | open (re-pin M4) | ratatui kanban — **not taken by M3** (the plan scoped web observatory + KB + evolve; `rsi-tui` remains a one-line stub). The M3 dashboard deliverable is the web observatory (`web_dashboard.py` row below) |
 | `investigator.py` | `rsi-team` | M1 *(deferred; pin in M2)* | Bounded investigative coding agent; the step-2 ReAct investigate loop it implies is an M2 prerequisite (§6.3) |
 | `launch_preflight.py` | `rsi-scheduler::precheck` | M1 *(candidate — deferred; pin in M2)* | CPU rejection filter (spec: "CPU precheck pool") |
 | `measurement.py` | `rsi-runtime::measurement` | **M2 done** | Completeness gate before baseline/win claims (T4 `5c0ffd6`, 13/13) |
 | `native_environment.py` | `rsi-runtime::native_env` | M2 | Ascend library recovery; M0 covers only `.redrsi.env` discovery (`envfile`) |
 | `nested_workflow.py` | `rsi-team::workflow` | **M1 done** | 6-step runner, one tokio task **per specialist** — the six steps are sequential `await` points inside each task (improvement #2; T6). M1-inert gaps: §6.3-1/2 closed T1 `664907a`, §6.3-4 closed T12 `dc8286a`; §6.3-3/5/6 open — not taken by M2-B task scope, unplaned (§6.5 scope note) |
 | `operator_probe.py` | `rsi-runtime::operator_probe` | **M2-B done** | Spec validation/identity/preconditions/callback semantics (T7b `15379d0`, 20 tests); GPU body stays engine-side (`orsi_operator_probe.py`); scheduler plumbing = M3 prerequisite |
-| `outer_evolution.py` | `rsi-evolution` | M3 | Trajectory auditor + monotonic Pareto rollback; powers `evolve` (KB-fed; M3 plan stub) |
+| `outer_evolution.py` | `rsi-evolution::outer` | **M3 done** | Trajectory auditor + monotonic Pareto rollback (T6 `3a77baf`): Pareto gate + rollback reason strings byte-parity, probe-golden `summarize`, 561-byte distill golden, self-referential audit JSON; KB-fed auditor prompt via T4/T5's bounded untrusted-data path; CLI `evolve` real (`--run-dir`/`--llm-audit`/`--kb-dir`/`--scenario-id`); `--llm-audit` loud (`AuditorUnavailable`) until an `AuditorLlm` client is wired (§6.6) |
 | `process_ownership.py` | `rsi-runtime::ownership` | **M2 done** | Subreaper, recycle-safe terminate, `owned_processes` three-proof identity (T3 `4850db3`, 10/10) |
-| `profile_trace.py` | `rsi-runtime::profiling` | **M2-B done (core)** | `hardware_hotspots` real (T7a `bc28c79`); `export_ascend_traces` subprocess leg + gzip decode → M3/dep |
-| `quality_retest.py` | `rsi-runtime::quality_retest` | **M2-B done** | Matched text-task rechecks, Decimal-exact scoring (T6 `2420ade`, 18 tests); `QualityInference` seam — HttpSeam adapter = M3 |
-| `reference_pack.py` | `rsi-runtime::golden` | **M2 done + M2-B anchoring** | Content-addressed screening reference; `.sha256` sidecar pin + bounded tolerances (T4 `abe867d`); out-of-band anchor = M3+ |
+| `profile_trace.py` | `rsi-runtime::profiling` | **M2-B done (core) + M3 gzip** | `hardware_hotspots` real (T7a `bc28c79`); gzip trace decode landed M3 (`21cb8c6`, flate2 — approved manifest exception); `export_ascend_traces` subprocess leg + live pulse loop still open (§6.6) |
+| `quality_retest.py` | `rsi-runtime::quality_retest` | **M2-B done** | Matched text-task rechecks, Decimal-exact scoring (T6 `2420ade`, 18 tests); `QualityInference` seam — HttpSeam adapter still open (§6.6; needs `ignore_eos=false` + `finish_reason` extraction) |
+| `reference_pack.py` | `rsi-runtime::golden` | **M2 done + M2-B anchoring + M3 out-of-band** | Content-addressed screening reference; `.sha256` sidecar pin + bounded tolerances (T4 `abe867d`); out-of-band anchor `<repo_root>/.redrsi/anchors` landed M3 (`f9c8fee`; gate delegation + boot threading `7ba80e5`; honest `anchor_strength` stamping `1efabe3`) — pin mismatch = hard reject, missing pin = loud `WeakSidecar` (never silent); caveat: anchor dir is the boot cwd → plantable-in-clone, loud-degradation mitigation only (§6.6) |
 | `retest.py` | `rsi-runtime::retest` | **M2-B done** | Cold-start AB/BA replay (T6 `2420ade`, 17 tests); ledger cross-check (5% default) = port choice |
-| `run.py` | `rsi-serve` (cli) | **M2 done** | Offline `start --mock-engine --rounds N` lifecycle done M1 (T6, `crates/cli/src/commands/start.rs`); daemonize (setsid re-exec + `daemon.pid`/`daemon.log` + accelerator flock), `stop`, signals, `tui` attach done T10 `0095047` (5 daemon_e2e tests, 465 workspace; **reviewed — approve**; F1–F5 + CF1 lease carry-forward closed by M2-B T3 `031cc77`); live-engine start stays GPU-pod-only (M3); `doctor`/`demo` carved out in M0 |
+| `run.py` | `rsi-serve` (cli) | **M2 done** | Offline `start --mock-engine --rounds N` lifecycle done M1 (T6, `crates/cli/src/commands/start.rs`); daemonize (setsid re-exec + `daemon.pid`/`daemon.log` + accelerator flock), `stop`, signals, `tui` attach done T10 `0095047` (5 daemon_e2e tests, 465 workspace; **reviewed — approve**; F1–F5 + CF1 lease carry-forward closed by M2-B T3 `031cc77`); live-engine start path landed M3 (`e87c3dc`: bare `start` = fail-closed preflight in upstream order → workspace → boot → generation-bound hook channel → `HttpSeam` → anchored golden gate → baseline → real-LLM rounds; needs `--model` + `--reference-pack` + a serving engine — GPU-pod-only in practice); `doctor`/`demo` carved out in M0 |
 | `scheduler_and_agents.py` | — | dissolved | Backward-compat facade → direct `rsi-scheduler`/`rsi-llm`/`rsi-team` paths |
-| `sglang_hot_hook.py` | — | stays Python | Vendored verbatim under `py-hooks/`; runs inside SGLang workers. Rust side: `HookChannel` trait seam + scripted impl T7 `f77c25d`; real nonce-file/HTTP wire impl landed M2-B T5 `006737e` (loopback-proven; 1P1D SSH fan-out + vLLM control channel still open) |
-| `skills_kb.py` | `rsi-evolution::kb` | M3 | Hardware-scoped Markdown experience store; M3 plan stub: 2026-12-17-m3-plan.md (KB path-traversal + prompt-injection items bind) |
+| `sglang_hot_hook.py` | — | stays Python | Vendored verbatim under `py-hooks/`; runs inside SGLang workers. Rust side: `HookChannel` trait seam + scripted impl T7 `f77c25d`; real nonce-file/HTTP wire impl landed M2-B T5 `006737e` (loopback-proven); 1P1D prefill/decode fan-out + vLLM `_vllm_control` channel landed M3 (`fa3a29c`) behind the `HookPeerTransport` seam — SSH legs typed-not-available pending live wiring (§6.6) |
+| `skills_kb.py` | `rsi-evolution::kb` | **M3 done** | Hardware-scoped experience store (T4 `f6a45ad`: JSONL ledger mirrored — upstream is `scenario_experience.jsonl`, **not** Markdown, deviation recorded; `build_role_context` byte-exact vs frozen-clock goldens; contained joins, O_EXCL atomic writes, 1 MiB/entry · 64 MiB/store · 64 KiB/field · 4096-entry caps) + prompt-injection containment (T5 `0f3382a`: sanitize-before-persist on team rules — stricter C1 fold, provenance `kind`+`ts`+`scenario_id` no fabricated generation, 4096-char context cap, re-sanitized read side) |
 | `source_control.py` | `rsi-runtime::workspace` | **M2 done** | Clone-independent snapshots (`git -c core.hooksPath= clone --no-local`), auto-bootstrap, clean-ref derivation (T8 `44fe907`, 45 tests) |
 | `stagnation_doctor.py` | `rsi-team` | M1 *(candidate — deferred; pin in M2)* | LLM stagnation diagnosis on no-gain rounds; the adapter seam waits for the M2 profiler (`workflow.rs` module doc) |
-| `vllm_entrypoint.py` | — | stays Python | Vendored under `py-hooks/`; vLLM control-channel wire still open (M3+; see `sglang_hot_hook.py` row) |
-| `vllm_worker_extension.py` | — | stays Python | Vendored under `py-hooks/`; vLLM control-channel wire still open (M3+; see `sglang_hot_hook.py` row) |
-| `web_dashboard.py` | `rsi-web` | M3 | axum + vendored observatory HTML + JSON API over the board; M3 plan stub: 2026-12-17-m3-plan.md (pass-2 hardening checklist binds) |
+| `vllm_entrypoint.py` | — | stays Python | Vendored under `py-hooks/`; controller-side `_vllm_control` channel landed M3 (`fa3a29c`: flat body, generation bearer, `min(timeout, 65s)`, first-bad-worker fold); lifecycle boot wiring (`real_vllm_control_channel_for_lifecycle`) still open (§6.6) |
+| `vllm_worker_extension.py` | — | stays Python | Vendored under `py-hooks/`; controller-side `_vllm_control` channel landed M3 (`fa3a29c`); lifecycle boot wiring still open (§6.6; see `sglang_hot_hook.py` row) |
+| `web_dashboard.py` | `rsi-web` | **M3 done** | Loopback-only axum skeleton + constant-time token auth + Host/Origin gate (T1 `05f85d3`, +15 hostile tests), read-only board JSON API `/api/board` (+ `/api/status` alias) behind T1 gates with 8 MiB in/out caps + fixed 503s (T2 `1f8c9ef`, +17), vendored `observatory.html` served byte-verbatim (sha256-pinned) + hash-only page CSP (T3 `0c14d47`, +14). Open: CLI `web` wiring (command still exit-2) + `_normalize_cluster_payload` fidelity + bearer-carrying fetch (§6.6) |
 | `workflow_evolution.py` | `rsi-team::autoscale` | **M1 done** | Inner-loop fleet co-evolution (+Add/−Prune) (T5; `get_agent_workflow_config` verbatim, dead-symbol last-20 insertion-order window fixed in T6); outer-loop counterpart is `outer_evolution.py` → `rsi-evolution` M3 |
-| `workload_observation.py` | `rsi-runtime::profiling` | open (M3+ candidate) | Passive sampled worker evidence from engine logs — outside M2-B task scope |
+| `workload_observation.py` | `rsi-runtime::profiling` | open (M4 candidate; unplaned) | Passive sampled worker evidence from engine logs — not taken by M3 (§6.6) |
 
 ## 2. `redrsi_serve/governance/` (4 files)
 
@@ -256,47 +257,60 @@ Review carry-forwards — status after M2-B:
   still open (minor).
 - **T4 → T9 verdict-honesty note**: gate + anchoring **DONE (T4 `abe867d`)**; board/golden
   schemas intentionally unchanged (no `lossless_verified` field exists — upstream uses the
-  string only as a gate reason, `evaluation.py:515`). **STILL OPEN (M3)**: journal/verdict
-  stamping from `GoldenGateMeasurements::pack_sha()` + gate verdict, `record_attempt`
-  parity-flag rejection (HIGH-1 bullet 1), `accepted_ledger` untrusted-input treatment —
-  these fire at live-run sinks, which need the M3 live-engine start path.
+  string only as a gate reason, `evaluation.py:515`). Journal/verdict stamping +
+  `record_attempt` parity-flag rejection **CLOSED (M3)**: `LosslessStamp` +
+  `append_stamped_journal_line` (`21cb8c6`), live-sink wiring fail-closed from the REAL
+  per-round gate result (`1efabe3`), parity flags wired at the live sinks (`e87c3dc`).
+  `accepted_ledger` untrusted-input treatment — **STILL OPEN** (§6.6).
 - **T6 Lows**: `decode_chunked` overflow **fixed** (pass-2; `seam.rs` `checked_add` + size
-  cap, loopback-verified). **STILL OPEN**: four untested golden-gate branches (≥3-stable
-  re-lock failure, initial Golden pass 2, incomplete workload, empty `tf_lps`); `HttpSeam`
-  transport runtime tests (arg-construction only, per 0-GPU constraint).
-- **T11 Lows**: open (compare-with-golden / golden-absent argv branches assert only flag
-  presence; timeout/observation paths leak one `/tmp/rsi-verify-lossless-*` pair).
-- **T8 low**: open (vLLM stale-`sitecustomize` removal gap in bootstrap).
+  cap, loopback-verified). Four untested golden-gate branches **CLOSED (M3 `f9c8fee`)**
+  (pass-2 failure, ≥3-stable re-lock failure, incomplete workload, empty `tf_lps`, exact
+  strings + hostile packs); `HttpSeam` transport runtime tests **CLOSED (M3 `e87c3dc`)**
+  — loopback fake-engine acceptance (`seam_config.rs` +8, `seam_acceptance.rs` +2), still
+  no real-network coverage by design.
+- **T11 Lows**: **CLOSED (M3 `ff0927d`)** — timeout-capture leak was already fixed in base
+  `c5f4f7c` (drop guard); the missing acceptance landed (retry-after-timeout succeeds,
+  zero `/tmp/rsi-verify-lossless-*` residue, empirically 0 post-suite) and the
+  compare/golden-absent argv branches now assert full token vectors
+  (`run_3way_ablation.py:204-217`).
+- **T8 low**: **CLOSED (M3 `21cb8c6`)** — `sweep_stale_hook_site` ported
+  (`workspace.py:384-389`/`:411-417` semantics) + wired into `stop_server`; symlink/dir
+  refused, capped content compare.
 - **T9(M2) LOW-2** (`crates/runtime/src/lifecycle.rs:93-101` + call site `:1988`):
-  open — `verify_vllm_workers` peer branch passes `peer_hosts.len()` where upstream computes
-  `n_nodes = 1 + len(peer_hosts)` (`lifecycle.py:233`) — off by one node in the eff_dp
-  formula. Fully latent (any non-empty `peer_hosts` raises "deferred" before the boot
-  loop), but **must** be fixed in the 2-node vLLM work or worker-count verification will
-  reject valid boots.
+  **CLOSED (M3 `21cb8c6`)** — `n_nodes = 1 + len(peer_hosts)` exact upstream arithmetic,
+  membership semantics (`lifecycle.py:225-245`), 2-node pass/fail matrix tested (16 workers
+  Ok / 8, 15, duplicates Err; red watched pre-fix).
 
-Open items carried to M3+ (honest list — none is claimed done):
+Open items carried to M3+ — **M3 status (2026-12-17, branch `m3`; §6.6)**:
 
-1. **Out-of-band reference-pack anchoring** — an attacker with run-dir write access can
-   rewrite the `.sha256` pin too; full authenticity needs an out-of-band anchor (T4 report
-   §1.2; `golden.rs` module doc).
-2. **`HttpSeam` production construction at boot + live-engine start** — `start.rs` still
-   rejects live engines (exit 2); construction point pattern exists
-   (`real_hook_channel_for_lifecycle`) (T4 report §5; M3).
-3. **Profiling live pulse loop** — quiesce barrier, SSH trace retrieval,
-   `export_ascend_traces` subprocess leg (T7a report; M3).
-4. **gzip trace decode** — needs a Cargo dependency change (frozen lock) (T7a report).
-5. **`QualityInference` HttpSeam adapter** — `ignore_eos=false` + `finish_reason`
-   extraction; the existing `InferenceSeam` cannot express the quality protocol (T6
-   report).
-6. **Engine-side probe orchestration** — `lifecycle.py:178-220` hook dispatch,
-   `operator_probe_<id>.*.json` artifact wait, `recovery_required` → `_server_dirty`
-   (T7b report).
-7. **Retest ledger 5% tolerance** — port choice, not upstream semantics; re-rule or give
-   the record a board field (T6 report).
+1. **Out-of-band reference-pack anchoring** — **CLOSED (M3 `f9c8fee` + `7ba80e5` +
+   `1efabe3`)**: `<repo_root>/.redrsi/anchors` pin, hard reject on mismatch, loud
+   `WeakSidecar` on missing pin, honest strength stamping. Residual caveat re-pinned:
+   the anchor dir is the boot cwd → plantable-in-clone; the loud-degradation mitigation
+   is the only defense until a trusted anchor root exists (§6.6).
+2. **`HttpSeam` production construction at boot + live-engine start** — **CLOSED
+   (M3 `e87c3dc`)**: `HttpSeam::from_config` (loopback-only, bearer-injection guard,
+   redacting Debug) + bare `start` live flow replacing the exit-2 stub; `record_attempt`
+   parity flags wired at the live sinks; journal `LosslessStamp` sink wired fail-closed
+   (`1efabe3`).
+3. **Profiling live pulse loop** — **STILL OPEN** (quiesce barrier, SSH trace retrieval,
+   `export_ascend_traces` subprocess leg); the gzip decode half landed M3 (item 4).
+4. **gzip trace decode** — **CLOSED (M3 `21cb8c6`, flate2 — approved manifest
+   exception)**.
+5. **`QualityInference` HttpSeam adapter** — **STILL OPEN** (item 5 below unchanged).
+6. **Engine-side probe orchestration** — **STILL OPEN** (`lifecycle.py:178-220` hook
+   dispatch, artifact wait, `recovery_required` → `_server_dirty`).
+7. **Retest ledger 5% tolerance** — **CLOSED (M3 `f9c8fee`)**: upstream has no ledger
+   check (`summarize` never reads the board) → kept as a port-added guard, re-ruled:
+   5% default documented as a port-level choice, configurable, provenance stamped into
+   `status.json` `ledger_check`.
 
-Other tracked carryovers (unchanged): T5 scope limits (1P1D SSH-staged nonce fan-out,
-vLLM `_vllm_control` channel); `workload_observation.py` (open M3+ candidate);
-`current_launch_map` tp_size projection.
+Other tracked carryovers — **M3 status**: 1P1D SSH-staged nonce fan-out — **logic
+CLOSED (M3 `fa3a29c`)** behind `HookPeerTransport`, but `SshTransport` is
+typed-not-available (live wiring open, §6.6); vLLM `_vllm_control` channel — **logic
+CLOSED (M3 `fa3a29c`)**, `real_vllm_control_channel_for_lifecycle` boot wiring open
+(§6.6); `workload_observation.py` — **STILL OPEN** (unplaned); `current_launch_map`
+tp_size projection — **STILL OPEN** (minor).
 
 **Scope note:** the M2 plan's *Deferred to M2-B* list also carried module ports
 (§6.3-3/5/6, the M1-candidate modules, `workflow_helpers` D6, taxonomy prompt-guide
@@ -304,6 +318,69 @@ consumer wiring) that the M2-B plan did not task — M2-B scoped hardening + the
 observability/evaluation module ports above. Those remain open and unplaned; the M3 plan
 stub ([plans/2026-12-17-m3-plan.md](superpowers/plans/2026-12-17-m3-plan.md)) covers web
 observatory + evolution KB + the open items listed here, and nothing else.
+
+### 6.6 M3 backlog — **CLOSED 2026-12-17** (branch `m3`; gates green, 864/864 workspace tests)
+
+Plan: [plans/2026-12-17-m3-plan.md](superpowers/plans/2026-12-17-m3-plan.md) (stub, T1–T7,
+activated + expanded with 6 prereq/gap clusters under the user's "do more at once"
+rulings). Per-task evidence: `.superpowers/sdd/2026-12-17-m3/task-t{1..6}*.md` +
+prereq/gap reports + ledger `progress.md` (gitignored process dir). Hardening
+checklist (bind/auth/origin, body caps, KB traversal, prompt-injection persistence,
+sandboxed rendering) landed with a hostile-input test per item.
+
+| Task | Commit | What landed (evidence) |
+|---|---|---|
+| T1 web skeleton | `05f85d3` | Loopback-only axum bind (typed `NonLoopbackBind` refusal), fail-closed `WebConfig`, constant-time Bearer auth → opaque 401, Host/Origin loopback gate before auth (DNS-rebinding 403s), `/healthz`, 1 MiB request + 8 MiB served caps, security headers; +15 hostile tests; axum 0.8 minimal-feature delta (approved), audit clean |
+| T4 KB store | `f6a45ad` | `rsi-evolution::kb` mirroring `skills_kb.py` — JSONL ledger (upstream is `scenario_experience.jsonl`, not Markdown; deviation recorded), `build_role_context` byte-exact vs frozen-clock goldens, contained joins + `UnsafeScenarioId`, O_EXCL unique-tmp atomic writes, 1 MiB/entry · 64 MiB/store · 64 KiB/field · 4096-entry caps; +31 tests, zero new deps |
+| prereq carryovers | `21cb8c6` | `verify_vllm_workers` off-by-one (T9(M2) LOW-2), stale-`sitecustomize` sweep (T8 low), gzip trace decode via flate2 (approved manifest exception), `LosslessStamp` + stamped journal line in `rsi-board`; +12 tests |
+| prereq anchoring | `f9c8fee` | Out-of-band pack pin `<repo_root>/.redrsi/anchors` (mismatch = hard reject, missing = loud `WeakSidecar`), 4 golden-gate branch tests + hostile packs, retest-tolerance re-rule w/ `ledger_check` provenance; golden 40→52, retest 17→21 |
+| prereq HttpSeam + live-start | `e87c3dc` | `HttpSeam::from_config` (loopback-only, bearer-injection guard, redacting Debug) + bare `start` live-engine flow replacing exit-2 (fail-closed preflight in upstream order; `--model`/`--reference-pack`/engine probe); +14 tests |
+| T2 board JSON API | `1f8c9ef` | `GET /api/board` typed `SharedBoard` view behind T1 gates; 8 MiB cap in+out, fixed 503 bodies, read-side symlink refusal, GET-only 405; upstream `web_dashboard.py:547-571` shape mirrored w/ documented port deviations; +17 tests |
+| T5 KB containment | `0f3382a` | Sanitize-before-persist (team rules ported, stricter C1 fold), provenance `kind`+`ts`+`scenario_id` (no fabricated generation), 4096-char context cap w/ deterministic tail truncation, re-sanitized read side; +11 tests |
+| integration threads | `7ba80e5` + `1efabe3` | `GoldenGate::lock` → anchored delegation + `anchor_strength`/diagnostic stamping + repo-root boot threading; `LosslessStamp` live journal sink (fail-closed, real per-round gate result); cargo audit 0.22.2 clean (242 deps, 0 vulns); +8 tests |
+| T11 lows + compare.py | `ff0927d` + `2d6a4fd` | Timeout-retry acceptance (zero `/tmp` residue) + full argv token vectors; `compare.py` → `rsi-runtime::compare` (Latin-square arm comparison; parity vs read-only importlib execution incl. upstream reference-pack fixture + IEEE float-threshold probe + 6 `main()` e2e); +23 tests |
+| hook channels 1P1D/vLLM | `fa3a29c` | 1P1D prefill/decode fan-out (`hotswap.py:123-172`) + vLLM `_vllm_control` (`lifecycle.py:164-167`) behind `HookPeerTransport` seam; single-host `RealHookChannel` byte-unchanged (regression pin); +20 tests |
+| T3 observatory | `0c14d47` | Vendored `observatory.html` byte-identical (sha256-pinned + wire-diff test), zero server-side substitution, `/api/status` alias = template's verbatim fetch URL; hash-only page CSP (no `unsafe-inline`) as compensating sandbox for the template's unescaped `innerHTML` interpolation; fail-closed boot on template drift; +14 tests |
+| T6 evolve | `3a77baf` | `rsi-evolution::outer` = `outer_evolution.py` parity (Pareto gate + monotonic rollback, probe-golden summarize, 561-byte distill golden) + KB-fed auditor prompt through T4/T5's bounded path; CLI `evolve` replaces exit-2 stub; compare.py seam documented (runtime port not imported); +19 tests |
+| T7 docs closeout | this commit | PORT_MAP/README closeout + AGENTS.md draft-in-report (protected gate; apply only w/ user consent) |
+
+Open items after M3 (honest list — none is claimed done):
+
+1. **Out-of-band anchor root is the boot cwd** — plantable-in-clone by a clone-write
+   attacker; mitigation is the loud `WeakSidecar` degradation only (never silent), until
+   a trusted anchor root exists (integration-threads report).
+2. **`SshTransport` typed-not-available** — 1P1D fan-out logic is real and loopback-
+   proven, but the SSH legs need live wiring (`fa3a29c`; `workspace.rs` deferred-seam
+   precedent). Sequential legs are documented vs upstream's concurrent futures
+   (transaction-equivalent via fan-out `revert`; a decode-side effect after prefill
+   failure is impossible here).
+3. **`real_vllm_control_channel_for_lifecycle` wiring** — channel logic landed
+   (`fa3a29c`), live-boot construction point not yet called.
+4. **`AuditorLlm` client for `evolve --llm-audit`** — flag accepted for parity, loud
+   `AuditorUnavailable` until an LLM client is wired (T6 report; temp 0.2 / max_tokens
+   2048 pinned as consts).
+5. **`--reference-pack` required at live boot** — until server-side golden tokenization
+   (`_tokenize_golden_texts_via_server`, `evaluation.py:231-305`) lands, a fresh
+   self-calibrating lock can't run without one (prereq-httpseam report §2).
+6. **T3 render-fidelity gaps** — `_normalize_cluster_payload` fidelity port (typed board
+   ≠ upstream normalized snapshot shape; template degrades gracefully) + verbatim fetch
+   carries no bearer (T1 auth inherent → empty state in a plain browser) (T3 report).
+7. **Engine-side probe orchestration** — `lifecycle.py:178-220` hook dispatch,
+   `operator_probe_<id>.*.json` artifact wait, `recovery_required` → `_server_dirty`
+   (§6.5 item 6, unchanged).
+8. **`QualityInference` HttpSeam adapter** — `ignore_eos=false` + `finish_reason`
+   extraction (§6.5 item 5, unchanged).
+9. **Profiling live pulse loop** — quiesce barrier + SSH trace retrieval +
+   `export_ascend_traces` subprocess leg (§6.5 item 3 remainder).
+10. **`workload_observation.py` + nested-workflow §6.3-3/5/6** — unplaned (needs the
+    `investigator.py` port, live `DemandContext`, real LLM transcript).
+11. **1P1D sequential-vs-concurrent-legs note** — see item 2; keep visible until a
+    live multi-host pod can exercise it.
+12. Minor/unplanned residue: `accepted_ledger` untrusted-input treatment (§6.5 T4→T9
+    note); `current_launch_map` tp_size projection; CLI `web` subcommand wiring (the
+    `rsi-web` crate is complete + tested, but `rsi-serve web` still exits 2 —
+    `crates/cli` carries no `rsi-web` dep); `SendLifecycle` `unsafe impl Send`
+    adversarial review; `gui.py`/`rsi-tui` kanban re-pinned to M4.
 
 ## 7. Upstream tests (appendix — all 24)
 
