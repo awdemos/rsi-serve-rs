@@ -8,8 +8,22 @@
 //! loopback-only Host/Origin (DNS-rebinding defense), capped bodies, and
 //! fixed-string error bodies. The read-only board JSON API (`/api/board`)
 //! is T2 (see `board.rs`); T3 vendors the observatory template at `/`
-//! (see `observatory.rs`) and aliases the template's verbatim fetch URL
-//! `/api/status` to the same board handler.
+//! (see `observatory.rs`) and serves the collector snapshot — the typed
+//! board projected into the template's expected shape (`clusters` /
+//! `summary` / `poll_count` / `report_benchmarks`, M4 group A parity
+//! `web_dashboard.py:144-357` + `:461-510`, see `collector.rs`) — at the
+//! template's verbatim fetch URL `/api/status`.
+//!
+//! M4 group A auth ruling (M3 adv-review M-1): the pinned template's
+//! `fetch('/api/status')` carries no `Authorization` header and its bytes +
+//! sha256 pin + hash-only CSP are untouchable, so a browser can never
+//! present a bearer. Every 401 therefore carries a
+//! `WWW-Authenticate: Basic` challenge and the same bearer token is also
+//! accepted as RFC 7617 Basic (password = token, constant-time compare) —
+//! the browser's credential dialog supplies it once and then auto-attaches
+//! it to same-origin fetches. No unauthenticated bootstrap, no session
+//! state, no token in any URL or log; bearer + Host/Origin gates and every
+//! 401 body shape are unchanged.
 
 use std::future::Future;
 use std::net::TcpListener;
@@ -22,6 +36,7 @@ use axum::routing::get;
 use axum::{Router, middleware};
 
 use crate::WebError;
+use crate::collector::ObservatoryCollector;
 use crate::config::WebConfig;
 
 /// Request bodies larger than this are refused with 413 before buffering
@@ -46,6 +61,14 @@ const BODY_FORBIDDEN: &str = r#"{"error":"forbidden"}"#;
 const BODY_NOT_FOUND: &str = r#"{"error":"not found"}"#;
 const BODY_TOO_LARGE: &str = r#"{"error":"payload too large"}"#;
 const BODY_HEALTH: &str = r#"{"status":"ok"}"#;
+const BODY_STATUS_TOO_LARGE: &str = r#"{"error":"status too large"}"#;
+const BODY_STATUS_UNAVAILABLE: &str = r#"{"error":"status unavailable"}"#;
+
+/// The 401 challenge (M4 group A T2 ruling): the browser credential dialog
+/// is the only way the pinned template's credential-less fetch gets
+/// authenticated. Fixed header-safe value; it reveals the scheme only,
+/// never config or the token.
+const BASIC_CHALLENGE: &str = r#"Basic realm="rsi-serve""#;
 
 // ---------------------------------------------------------------------------
 // Bind guard
@@ -173,7 +196,10 @@ pub(crate) struct AppState {
 }
 
 /// `Authorization: Bearer <token>` — scheme case-insensitive per RFC 9110,
-/// token exact (constant-time). Any other shape is a uniform 401.
+/// token exact (constant-time). M4 group A adds the Basic transport (same
+/// token as the password) so the pinned template's credential-less browser
+/// fetch can authenticate via the 401 challenge — see module docs. Any
+/// other shape is a uniform 401.
 fn authorized(req: &Request, state: &AppState) -> bool {
     let Some(value) = req
         .headers()
@@ -182,13 +208,75 @@ fn authorized(req: &Request, state: &AppState) -> bool {
     else {
         return false;
     };
-    let Some((scheme, token)) = value.split_once(' ') else {
+    let Some((scheme, credential)) = value.split_once(' ') else {
         return false;
     };
-    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
+    if credential.is_empty() {
         return false;
     }
-    constant_time_eq(token, &state.token)
+    if scheme.eq_ignore_ascii_case("bearer") {
+        return constant_time_eq(credential, &state.token);
+    }
+    if scheme.eq_ignore_ascii_case("basic") {
+        return basic_credential_matches(credential, &state.token);
+    }
+    false
+}
+
+/// RFC 7617 Basic: `base64(user:password)`, username ignored (the password
+/// IS the bearer token — documented ruling), strict base64 decode,
+/// constant-time password compare. Any malformed shape is a plain reject.
+fn basic_credential_matches(credential: &str, token: &str) -> bool {
+    let Some(decoded) = b64_decode(credential.as_bytes()) else {
+        return false;
+    };
+    let Ok(text) = String::from_utf8(decoded) else {
+        return false;
+    };
+    let Some((_username, password)) = text.split_once(':') else {
+        return false;
+    };
+    constant_time_eq(password, token)
+}
+
+/// Strict RFC 4648 base64 decode (the CSP module hand-rolls the encoder;
+/// the lock is frozen so the decoder lives here). Trailing `=` padding is
+/// optional but, when present, must be 1-2 chars on a multiple-of-4 length;
+/// non-alphabet bytes, interior padding, and 4k+1 data lengths are rejected.
+fn b64_decode(input: &[u8]) -> Option<Vec<u8>> {
+    let mut end = input.len();
+    let mut pad = 0usize;
+    while end > 0 && input[end - 1] == b'=' {
+        end -= 1;
+        pad += 1;
+    }
+    if pad > 2 || (pad > 0 && !input.len().is_multiple_of(4)) {
+        return None;
+    }
+    let data = &input[..end];
+    if data.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len().div_ceil(4) * 3);
+    let mut acc = 0u32;
+    let mut bits = 0u32;
+    for &b in data {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -234,6 +322,47 @@ async fn not_found() -> Response {
     json(StatusCode::NOT_FOUND, BODY_NOT_FOUND)
 }
 
+/// The 401 with the Basic challenge (M4 group A T2 ruling). Body/shape are
+/// the fixed T1 response; only the challenge header is added.
+fn unauthorized() -> Response {
+    let mut res = json(StatusCode::UNAUTHORIZED, BODY_UNAUTHORIZED);
+    res.headers_mut().insert(
+        header::WWW_AUTHENTICATE,
+        HeaderValue::from_static(BASIC_CHALLENGE),
+    );
+    res
+}
+
+/// `GET /api/status` — the collector snapshot (M4 group A): poll the
+/// configured board(s), then serve the template-shaped projection
+/// (`summary`/`clusters`/`poll_count`/`report_benchmarks`). Same read caps
+/// and fixed-body failure classes as `/api/board`; the serialization cap
+/// applies to the assembled snapshot.
+async fn status(collector: Arc<ObservatoryCollector>) -> Response {
+    let snapshot = collector.poll_and_snapshot();
+    let body = match serde_json::to_vec(&snapshot) {
+        Ok(b) => b,
+        // Unreachable by construction (finite-guarded numerics, fixed
+        // strings); fail closed with the fixed body class, never the error.
+        Err(_) => return json(StatusCode::SERVICE_UNAVAILABLE, BODY_STATUS_UNAVAILABLE),
+    };
+    if body.len() as u64 > MAX_SERVED_BODY {
+        return json(StatusCode::SERVICE_UNAVAILABLE, BODY_STATUS_TOO_LARGE);
+    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::X_FRAME_OPTIONS, "DENY"),
+            (header::CONTENT_SECURITY_POLICY, CSP),
+        ],
+        body,
+    )
+        .into_response()
+}
+
 // ---------------------------------------------------------------------------
 // Guard middleware: Host/Origin gate → body cap → auth (health exempt)
 // ---------------------------------------------------------------------------
@@ -273,9 +402,11 @@ async fn guard_impl(
     {
         return json(StatusCode::PAYLOAD_TOO_LARGE, BODY_TOO_LARGE);
     }
-    // 4. Auth — every route except the no-auth health endpoint.
+    // 4. Auth — every route except the no-auth health endpoint. The 401
+    //    carries the Basic challenge (M4 group A T2 ruling) so the pinned
+    //    template's browser fetch can authenticate.
     if req.uri().path() != "/healthz" && !authorized(&req, &state) {
-        return json(StatusCode::UNAUTHORIZED, BODY_UNAUTHORIZED);
+        return unauthorized();
     }
     let mut res = next.run(req).await;
     security_headers(&mut res);
@@ -309,20 +440,33 @@ where
     let state = AppState {
         token: Arc::from(config.token.as_str()),
     };
+    // M4 group A collector: the configured board is cluster #1; sibling
+    // `runs/` enumeration + the remote prober are injectable seams (see
+    // `collector.rs` — production wiring of those needs a CLI flag, out of
+    // this crate's scope and reported as a follow-up).
+    let collector = Arc::new(ObservatoryCollector::new(config.board_path.clone()));
     // T2 board API: GET only; every other method is a fixed 405 (no write
     // endpoints exist — upstream's dashboard is read-only too). The board
     // path is captured per-request (axum 0.8 serves `Router<()>` only; see
-    // `board::board` docs). `/api/status` is the same handler under the
-    // template's verbatim fetch URL (T3: observatory.html:605); upstream
-    // also served `/api/state` (web_dashboard.py:547) — deliberately not
-    // added (nothing in the port fetches it; minimal surface, T2 deviation
-    // stands).
+    // `board::board` docs). `/api/status` is the collector snapshot under
+    // the template's verbatim fetch URL (M4 group A; observatory.html:605);
+    // upstream also served `/api/state` (web_dashboard.py:547) —
+    // deliberately not added (nothing in the port fetches it; minimal
+    // surface, T2 deviation stands).
     let board_path = config.board_path.clone();
     let board_route = || {
         let board_path = board_path.clone();
         get(move || {
             let board_path = board_path.clone();
             async move { crate::board::board(board_path).await }
+        })
+        .fallback(crate::board::method_not_allowed)
+    };
+    let status_route = || {
+        let collector = Arc::clone(&collector);
+        get(move || {
+            let collector = Arc::clone(&collector);
+            async move { status(collector).await }
         })
         .fallback(crate::board::method_not_allowed)
     };
@@ -339,7 +483,7 @@ where
             .fallback(crate::board::method_not_allowed),
         )
         .route("/api/board", board_route())
-        .route("/api/status", board_route())
+        .route("/api/status", status_route())
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state, guard_impl));
 
@@ -347,4 +491,90 @@ where
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(WebError::Io)
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests — base64 primitive (RFC 4648 vectors; wire auth behavior lives
+// in tests/server.rs)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b64_decode_matches_rfc4648_vectors() {
+        assert_eq!(b64_decode(b""), Some(vec![]));
+        assert_eq!(b64_decode(b"Zg=="), Some(b"f".to_vec()));
+        assert_eq!(b64_decode(b"Zg"), Some(b"f".to_vec())); // padding optional
+        assert_eq!(b64_decode(b"Zm9v"), Some(b"foo".to_vec()));
+        assert_eq!(b64_decode(b"Zm9vYmFy"), Some(b"foobar".to_vec()));
+        assert_eq!(b64_decode(b"Zm9vYmFy"), Some(b"foobar".to_vec()));
+        // Non-canonical trailing bits are accepted exactly like CPython's
+        // b64decode (the decoded bytes are what the compare sees).
+        assert_eq!(b64_decode(b"Zm9="), Some(b"fo".to_vec()));
+        assert_eq!(b64_decode(b"J/0A"), Some(vec![0x27, 0xfd, 0x00]));
+    }
+
+    #[test]
+    fn b64_decode_rejects_malformed_strictly() {
+        assert_eq!(b64_decode(b"Zm9v!"), None); // non-alphabet
+        assert_eq!(b64_decode(b"Z=== "), None); // over-padding
+        assert_eq!(b64_decode(b"Zm9v="), None); // pad makes len%4 != 0
+        assert_eq!(b64_decode(b"Zg===="), None); // >2 pad
+        assert_eq!(b64_decode(b"Zm="), None); // interior/odd
+        assert_eq!(b64_decode(b"A"), None); // 4k+1 data length
+        assert_eq!(b64_decode(b"Z m9"), None); // whitespace refused (browsers send clean headers)
+    }
+
+    #[test]
+    fn basic_credential_matches_password_only() {
+        use base64ish::encode;
+        // (any username, password) — the password IS the token.
+        assert!(basic_credential_matches(
+            &encode("user:token123"),
+            "token123"
+        ));
+        assert!(basic_credential_matches(&encode(":token123"), "token123"));
+        assert!(!basic_credential_matches(
+            &encode("user:token123"),
+            "token124"
+        ));
+        assert!(!basic_credential_matches(&encode("user:"), "token123"));
+        assert!(!basic_credential_matches(&encode("nocolon"), "token123"));
+        assert!(!basic_credential_matches("!!!not-base64!!!", "token123"));
+        assert!(!basic_credential_matches("", "token123"));
+        // Colons in the password are fine (split on the FIRST colon).
+        assert!(basic_credential_matches(&encode("u:a:b"), "a:b"));
+    }
+
+    /// Tiny local encoder for the test vectors (the crate's CSP encoder is
+    /// padded-stripped; this keeps the test independent of it).
+    mod base64ish {
+        pub fn encode(input: &str) -> String {
+            const A: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in input.as_bytes().chunks(3) {
+                let b0 = u32::from(chunk[0]);
+                let b1 = chunk.get(1).copied().map_or(0, u32::from);
+                let b2 = chunk.get(2).copied().map_or(0, u32::from);
+                let tri = (b0 << 16) | (b1 << 8) | b2;
+                out.push(A[(tri >> 18) as usize & 63] as char);
+                out.push(A[(tri >> 12) as usize & 63] as char);
+                if chunk.len() > 1 {
+                    out.push(A[(tri >> 6) as usize & 63] as char);
+                }
+                if chunk.len() > 2 {
+                    out.push(A[tri as usize & 63] as char);
+                }
+            }
+            // Pad like a browser would.
+            let pad = (3 - input.len() % 3) % 3;
+            for _ in 0..pad {
+                out.push('=');
+            }
+            out
+        }
+    }
 }
