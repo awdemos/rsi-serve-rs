@@ -9,6 +9,7 @@ mod doctor_report;
 
 use commands::{
     StopArgs, TuiArgs, demo::DemoArgs, doctor::DoctorArgs, evolve::EvolveArgs, start::StartArgs,
+    web::WebArgs,
 };
 
 #[derive(Parser)]
@@ -30,8 +31,8 @@ enum Command {
     Demo(DemoArgs),
     /// Attach the Terminal Kanban TUI (pure board reader over runs/latest)
     Tui(TuiArgs),
-    /// Web dashboard
-    Web,
+    /// Web observatory (loopback-only, bearer-token gated)
+    Web(WebArgs),
     /// Start the autonomous optimization controller (M1: `--mock-engine`)
     Start(StartArgs),
     /// Stop the running controller
@@ -52,7 +53,7 @@ fn main() -> ExitCode {
         Command::Doctor(args) => commands::doctor::run(args),
         Command::Demo(args) => commands::demo::run(args),
         Command::Tui(args) => commands::tui(args),
-        Command::Web => commands::web(),
+        Command::Web(args) => commands::web::run(args),
         Command::Start(args) => commands::start::run(args),
         Command::Stop(args) => commands::stop(args),
         Command::Evolve(args) => commands::evolve::run(args),

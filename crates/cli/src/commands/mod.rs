@@ -4,8 +4,9 @@
 //! `--mock-engine` lifecycle); M2 Task 10 adds the daemon protocol —
 //! `stop` (SIGTERM + pidfile cleanup + stale-pid branch + accelerator
 //! lease-release verify) and `tui` (pure board reader over `runs/latest`,
-//! no IPC). Every remaining subcommand is a stub that prints
-//! "<cmd>: not implemented in M0" to stderr and exits with code 2.
+//! no IPC). M3 wires `evolve` (T6) and `web` (loopback observatory over
+//! `rsi-web`, T7 closeout). Every remaining subcommand is a stub that
+//! prints "<cmd>: not implemented in M0" to stderr and exits with code 2.
 
 use std::io::{self, Write};
 use std::os::unix::io::AsRawFd;
@@ -23,16 +24,13 @@ pub mod doctor;
 pub mod evolve;
 pub mod live;
 pub mod start;
+pub mod web;
 
 const NOT_IMPLEMENTED_EXIT_CODE: u8 = 2;
 
 fn not_implemented(command: &str) -> ExitCode {
     eprintln!("{command}: not implemented in M0");
     ExitCode::from(NOT_IMPLEMENTED_EXIT_CODE)
-}
-
-pub fn web() -> ExitCode {
-    not_implemented("web")
 }
 
 pub fn prepare_engine() -> ExitCode {
@@ -122,7 +120,8 @@ pub fn stop(args: StopArgs) -> ExitCode {
 /// EPERM (another user's process) alive. Upstream returns `False` on an
 /// unreadable stat entry; a missing entry falls through to kill(0), which
 /// reports ESRCH — the same verdict under normal Linux semantics.
-fn pid_is_alive(proc_root: &Path, pid: u32) -> bool {
+/// `pub(crate)`: the `web` command reuses it for its stale-web.pid leg.
+pub(crate) fn pid_is_alive(proc_root: &Path, pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -174,7 +173,10 @@ fn pid_is_alive(proc_root: &Path, pid: u32) -> bool {
 /// `rsi_runtime::ownership`, which stays read-only here).
 const CONTROLLER_BIN: &str = "rsi-serve";
 
-fn pid_is_our_controller(proc_root: &Path, pid: u32, run_dir: &Path) -> bool {
+/// `pub(crate)`: the `web` command's double-serve refusal reuses the same
+/// identity proof (a live web.pid that is NOT our controller is stale,
+/// never a reason to block).
+pub(crate) fn pid_is_our_controller(proc_root: &Path, pid: u32, run_dir: &Path) -> bool {
     let pid_dir = proc_root.join(pid.to_string());
     let Ok(cmdline) = std::fs::read(pid_dir.join("cmdline")) else {
         return false;
