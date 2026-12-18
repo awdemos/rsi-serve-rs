@@ -1300,6 +1300,10 @@ dependencies = [
 [[package]]
 name = "rsi-tui"
 version = "0.1.0"
+dependencies = [
+ "rsi-board",
+ "serde_json",
+]
 
 [[package]]
 name = "rsi-web"
