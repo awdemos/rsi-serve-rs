@@ -17,8 +17,9 @@ use std::path::PathBuf;
 use rsi_runtime::{
     EngineRelResolver, FastProfileReport, NO_DEVICE_EVENTS_NOTE, PROFILE_WORKLOAD_SCOPE,
     WaterfallConfig, WaterfallMeasurement, attribute_python_stacks, attribute_stage_hotspots,
-    hardware_hotspots, hardware_profile_request, load_trace_document, load_trace_events,
-    measure_stage_waterfall, parse_py_frame, profile_activities, stack_profile_request,
+    hardware_hotspots, hardware_profile_request, hotspot_demand_name, hotspot_demand_share,
+    load_trace_document, load_trace_events, measure_stage_waterfall, parse_py_frame,
+    profile_activities, stack_profile_request,
 };
 use serde_json::{Value, json};
 
@@ -1133,4 +1134,125 @@ fn system_pulse_clock_sleeps_and_monotones() {
     clock.sleep(Duration::from_millis(20));
     assert!(clock.now_secs() > t0);
     let _ = clock.now_secs();
+}
+
+// ---------------------------------------------------------------------------
+// M4 T15 §6.3-5 — hotspot demand fallback chains (upstream
+// workflow_evolution.py:340-341). The typed `rsi_board::Hotspot` boundary
+// (kernel/share_pct) cannot express the `name`/`cuda_time_pct`/
+// `device_time_pct` tiers; these raw-JSON functions are the consumption-side
+// parity the live profiler fold must route rows through (wiring point:
+// upstream board.py:185-186 `profiler_report["hotspots"]` → board, which
+// the T11 pulse wiring supplies).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hotspot_demand_name_fallback_tiers() {
+    // Tier 1: truthy `name` wins, lowercased (:340).
+    assert_eq!(
+        hotspot_demand_name(&json!({"name": "NCCL_AllReduce", "kernel": "k"})),
+        "nccl_allreduce"
+    );
+    // Falsy `name` (empty string / null / 0 / false) falls to `kernel`.
+    assert_eq!(
+        hotspot_demand_name(&json!({"name": "", "kernel": "MyKernel"})),
+        "mykernel"
+    );
+    assert_eq!(
+        hotspot_demand_name(&json!({"name": null, "kernel": "k2"})),
+        "k2"
+    );
+    assert_eq!(
+        hotspot_demand_name(&json!({"name": 0, "kernel": "k0"})),
+        "k0"
+    );
+    assert_eq!(
+        hotspot_demand_name(&json!({"name": false, "kernel": "kf"})),
+        "kf"
+    );
+    // Tier 2: `kernel` alone.
+    assert_eq!(hotspot_demand_name(&json!({"kernel": "Only"})), "only");
+    // Tier 3: neither → empty string (the `or ""` literal).
+    assert_eq!(hotspot_demand_name(&json!({})), "");
+    // Whitespace-only is truthy in Python (no strip inside the chain).
+    assert_eq!(hotspot_demand_name(&json!({"name": "  "})), "  ");
+}
+
+#[test]
+fn hotspot_demand_name_python_str_parity() {
+    // `str(x)` parity for degenerate truthy values (:340).
+    assert_eq!(hotspot_demand_name(&json!({"name": 5})), "5");
+    assert_eq!(hotspot_demand_name(&json!({"name": 5.0})), "5.0");
+    assert_eq!(hotspot_demand_name(&json!({"name": true})), "true"); // "True".lower()
+    assert_eq!(hotspot_demand_name(&json!({"name": -2.5})), "-2.5");
+    // Python repr switches to exponent notation at/above 1e16 and below 1e-4.
+    assert_eq!(hotspot_demand_name(&json!({"name": 1e16})), "1e+16");
+    assert_eq!(hotspot_demand_name(&json!({"name": 1e-5})), "1e-05");
+    assert_eq!(hotspot_demand_name(&json!({"name": "ÉCOLE"})), "école");
+    // Documented deviation: upstream `str()` would emit a Python repr
+    // (single quotes, spaces); the port pins serde compact JSON.
+    assert_eq!(
+        hotspot_demand_name(&json!({"name": ["a", "b"]})),
+        "[\"a\",\"b\"]"
+    );
+}
+
+#[test]
+fn hotspot_demand_share_fallback_tiers() {
+    // :341 — share_pct → cuda_time_pct → device_time_pct → 5.0 (`or` chain).
+    assert_eq!(hotspot_demand_share(&json!({"share_pct": 12.5})), 12.5);
+    // 0 / 0.0 / null are falsy → next tier.
+    assert_eq!(
+        hotspot_demand_share(&json!({"share_pct": 0, "cuda_time_pct": 7.0})),
+        7.0
+    );
+    assert_eq!(
+        hotspot_demand_share(&json!(
+            {"share_pct": 0.0, "cuda_time_pct": null, "device_time_pct": 3.0}
+        )),
+        3.0
+    );
+    // Numeric strings parse (Python `float("8.5")`).
+    assert_eq!(hotspot_demand_share(&json!({"cuda_time_pct": "8.5"})), 8.5);
+    assert_eq!(hotspot_demand_share(&json!({"device_time_pct": 1.5})), 1.5);
+    // All falsy / missing → the 5.0 default.
+    assert_eq!(hotspot_demand_share(&json!({})), 5.0);
+    assert_eq!(hotspot_demand_share(&json!({"share_pct": 0.0})), 5.0);
+    // Truthy negatives and booleans pass through (`float(True) == 1.0`).
+    assert_eq!(hotspot_demand_share(&json!({"share_pct": -3.0})), -3.0);
+    assert_eq!(hotspot_demand_share(&json!({"share_pct": true})), 1.0);
+    // Python float() grammar: exponent notation + surrounding whitespace.
+    assert_eq!(hotspot_demand_share(&json!({"share_pct": "1e2"})), 100.0);
+    assert_eq!(hotspot_demand_share(&json!({"share_pct": "  4.5  "})), 4.5);
+}
+
+#[test]
+fn hotspot_demand_share_unparseable_falls_through_not_raises() {
+    // Upstream `float("abc")` raises ValueError mid-scoring; the port treats
+    // an unparseable truthy value as absent and continues the chain (the
+    // module-header `dur` skip precedent — never abort the whole fold).
+    // Pinned deviations: underscores rejected (Python `float("1_0")` is
+    // 10.0), containers unparseable (upstream raises TypeError).
+    assert_eq!(
+        hotspot_demand_share(&json!({"share_pct": "abc", "device_time_pct": 2.0})),
+        2.0
+    );
+    assert_eq!(hotspot_demand_share(&json!({"share_pct": "1_0"})), 5.0);
+    assert_eq!(hotspot_demand_share(&json!({"share_pct": [1]})), 5.0);
+    assert_eq!(
+        hotspot_demand_share(&json!({"share_pct": true, "device_time_pct": 9.0})),
+        1.0
+    );
+}
+
+#[test]
+fn hotspot_demand_non_object_hotspot_is_empty_and_default() {
+    // Upstream `h.get` on a non-dict raises AttributeError; `Value::get`
+    // yields None for non-objects → empty name + 5.0 default (skip, don't
+    // abort).
+    let s = json!("not-an-object");
+    assert_eq!(hotspot_demand_name(&s), "");
+    assert_eq!(hotspot_demand_share(&s), 5.0);
+    assert_eq!(hotspot_demand_name(&Value::Null), "");
+    assert_eq!(hotspot_demand_share(&Value::Null), 5.0);
 }
