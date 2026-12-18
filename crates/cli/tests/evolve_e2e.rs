@@ -5,8 +5,12 @@
 //! for determinism.
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -252,9 +256,233 @@ fn evolve_llm_audit_flag_is_loud_not_silent() {
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("auditor LLM"), "{stderr}");
-    // Upstream write order (:124-125 before the LLM block :138): the
-    // Markdown is already there; the audit JSON (written after the LLM
-    // gate, :157-159) is not — the refusal is loud, not a silent skip.
+    // M4 T7 wiring: the config refusal now happens BEFORE the audit runs
+    // (evolve.rs constructs the auditor up front) — stronger than the old
+    // mid-loop refusal: no artifact of any kind is written, and the fake
+    // endpoint is never contacted. Loud, never a silent skip.
     let run = real_run_dir(&dir.0);
     assert!(!run.join("outer_workflow_audit.json").exists());
+    assert!(!run.join("distilled_scoped_expression.md").exists());
+}
+
+// ---------------------------------------------------------------------------
+// M4 T7 wiring: --llm-audit drives the rsi-llm Auditor through the
+// sync AuditorLlm adapter; a loopback fake proves the wire contract, and
+// the flag-absent path stays byte-identical.
+// ---------------------------------------------------------------------------
+
+/// One-shot loopback OpenAI-compatible endpoint. Records the raw request
+/// (request line + headers + body) and replies with a fixed chat
+/// completion whose `content` is a JSON proposal object.
+struct FakeAuditor {
+    port: u16,
+    captured: Arc<Mutex<Option<CapturedRequest>>>,
+}
+
+#[derive(Clone)]
+struct CapturedRequest {
+    request_line: String,
+    headers: String,
+    body: Value,
+}
+
+impl FakeAuditor {
+    fn start(proposal: Value) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake auditor");
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(None));
+        let content = proposal.to_string();
+        let c2 = Arc::clone(&captured);
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("fake auditor accept");
+            // Read headers, then the Content-Length body.
+            let mut buf = Vec::new();
+            let mut header_end = None;
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut tmp).expect("read request");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = find_header_end(&buf) {
+                    header_end = Some(pos);
+                    break;
+                }
+            }
+            let head_end = header_end.unwrap_or(buf.len());
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let mut lines = head.lines();
+            let request_line = lines.next().unwrap_or("").to_string();
+            let headers: String = lines
+                .map(|l| {
+                    let mut s = l.to_string();
+                    s.push('\n');
+                    s
+                })
+                .collect();
+            let content_length = headers
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            while header_end.is_some() && buf.len() < head_end + 4 + content_length {
+                let n = stream.read(&mut tmp).expect("read body");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body: Value = if header_end.is_some() && buf.len() >= head_end + 4 + content_length
+            {
+                serde_json::from_slice(&buf[head_end + 4..head_end + 4 + content_length])
+                    .unwrap_or(Value::Null)
+            } else {
+                Value::Null
+            };
+            *c2.lock().unwrap() = Some(CapturedRequest {
+                request_line,
+                headers,
+                body,
+            });
+            let resp = serde_json::json!({
+                "id": "fake-1",
+                "object": "chat.completion",
+                "model": "fake-auditor",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": content},
+                }],
+            })
+            .to_string();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                resp.len()
+            );
+            let _ = stream.flush();
+        });
+        Self { port, captured }
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.port)
+    }
+
+    fn captured(&self) -> Option<CapturedRequest> {
+        self.captured.lock().unwrap().clone()
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+/// The proposal the fake replies with — a real decision (no `...`
+/// placeholders, which the client rejects).
+fn fake_proposal() -> Value {
+    serde_json::json!({
+        "action": "raise_prefill_batch_ceiling",
+        "summary": "demo trajectory shows the dynamic prefill ceiling is the binding constraint",
+        "target_scope": "topology::tp4_dp2_data_parallel_attn",
+    })
+}
+
+#[test]
+fn evolve_llm_audit_drives_loopback_auditor() {
+    let dir = TempDir::new("llmwire");
+    demo_once(&dir.0);
+    plant_kb_record(&real_run_dir(&dir.0), "local_run");
+
+    let fake = FakeAuditor::start(fake_proposal());
+    let out = rsi_serve()
+        .current_dir(&dir.0)
+        .args(["evolve", "--llm-audit"])
+        .env("OPENAI_BASE_URL", fake.base_url())
+        .env("OPENAI_API_KEY", "sk-fake-auditor")
+        .env("OPENAI_MODEL", "fake-auditor")
+        .output()
+        .expect("spawn evolve --llm-audit");
+    assert!(
+        out.status.success(),
+        "evolve --llm-audit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The wire contract: POST /v1/chat/completions, bearer, audit params.
+    let req = fake.captured().expect("fake auditor was called");
+    assert!(
+        req.request_line.starts_with("POST /v1/chat/completions"),
+        "{}",
+        req.request_line
+    );
+    assert!(
+        req.headers
+            .lines()
+            .any(|l| l.eq_ignore_ascii_case("authorization: bearer sk-fake-auditor")),
+        "bearer sent: {}",
+        req.headers
+    );
+    assert_eq!(req.body["model"], "fake-auditor");
+    assert_eq!(req.body["temperature"], 0.2, "audit-pinned temp");
+    assert_eq!(req.body["max_tokens"], 2048, "audit-pinned budget");
+    assert_eq!(
+        req.body["messages"][0]["content"],
+        rsi_llm::auditor::AUDITOR_SYSTEM_PROMPT,
+        "system prompt byte-parity"
+    );
+    let user = req.body["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        user.contains("raise the dynamic prefill batch ceiling"),
+        "KB section composed in: {user}"
+    );
+
+    // The verdict lands in the audit JSON under the upstream keys.
+    let run = real_run_dir(&dir.0);
+    let audit: Value =
+        serde_json::from_str(&fs::read_to_string(run.join("outer_workflow_audit.json")).unwrap())
+            .unwrap();
+    assert_eq!(audit["auditor_llm_model"], "fake-auditor");
+    assert_eq!(audit["auditor_llm_proposal"], fake_proposal());
+    let keys: Vec<&String> = audit.as_object().unwrap().keys().collect();
+    assert!(
+        keys.contains(&&"auditor_llm_model".to_string())
+            && keys.contains(&&"auditor_llm_proposal".to_string()),
+        "upstream key placement: {keys:?}"
+    );
+}
+
+#[test]
+fn evolve_without_flag_never_touches_the_auditor() {
+    let dir = TempDir::new("llmoff");
+    demo_once(&dir.0);
+    plant_kb_record(&real_run_dir(&dir.0), "local_run");
+
+    // Same env a wired auditor would use — the flag-absent run must not
+    // contact it at all (behavior byte-unchanged from the pre-wiring port).
+    let fake = FakeAuditor::start(fake_proposal());
+    let out = rsi_serve()
+        .current_dir(&dir.0)
+        .env("OPENAI_BASE_URL", fake.base_url())
+        .env("OPENAI_API_KEY", "sk-fake-auditor")
+        .env("OPENAI_MODEL", "fake-auditor")
+        .args(["evolve"])
+        .output()
+        .expect("spawn evolve");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(fake.captured().is_none(), "flag absent → no auditor call");
+    let run = real_run_dir(&dir.0);
+    let audit: Value =
+        serde_json::from_str(&fs::read_to_string(run.join("outer_workflow_audit.json")).unwrap())
+            .unwrap();
+    assert!(audit.get("auditor_llm_model").is_none());
+    assert!(audit.get("auditor_llm_proposal").is_none());
 }
