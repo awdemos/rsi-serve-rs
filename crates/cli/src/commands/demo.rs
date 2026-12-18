@@ -18,8 +18,10 @@ use anyhow::{Context, Result};
 use clap::Args;
 use rsi_board::{
     AgentEntry, FleetEvent, GpuLock, Hotspot, LedgerEntry, ReadyRequest, RejectedEntry, Roofline,
-    Scheduler, SharedBoard, WorkflowEvolution, ensure_latest_link, write_atomic,
+    Scheduler, SharedBoard, WorkflowEvolution, write_atomic,
 };
+
+use super::link_latest_run;
 use serde_json::{Map, Value, json};
 
 /// Fixed demo run-id (upstream `redrsi_serve/demo.py`): reused idempotently.
@@ -54,7 +56,9 @@ fn execute() -> Result<()> {
 
     let board = synthetic_board(now_epoch_secs());
     write_atomic(&board, &run_dir.join("shared_board.json"))?;
-    ensure_latest_link(&runs)?;
+    // Deterministic link to the demo run dir (same helper as `start`;
+    // upstream cmd_demo also links the named dir, run.py:551).
+    link_latest_run(&runs, &run_dir);
 
     print_frame(&board, &run_dir);
     Ok(())

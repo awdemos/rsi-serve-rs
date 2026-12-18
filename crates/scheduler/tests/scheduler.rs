@@ -12,7 +12,7 @@ use std::time::Duration;
 use rsi_governance::{AttemptRecord, CudaExtensionSpec, FileEdit, PatchRequest};
 use rsi_scheduler::{
     CentralScheduler, CostClass, EngineAdapter, EvalError, EvalOutcome, MockEngineAdapter,
-    MockEvalScript, PrecheckDecision, SchedulerConfig, run_cpu_precheck,
+    MockEvalScript, PrecheckDecision, SchedulerConfig, protected_env_reject, run_cpu_precheck,
 };
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -636,6 +636,114 @@ fn precheck_rejects_loader_and_interpreter_hijack_env_keys() {
         run_cpu_precheck(&env_req("RSI_MOCK_HARMLESS")),
         PrecheckDecision::Enqueue { .. }
     ));
+}
+
+#[test]
+fn precheck_rejects_proxy_tls_and_git_env_family() {
+    // pass2-fix-verification N-4 (HARDENED deviation): the first-pass
+    // denylist still let the proxy/TLS-interception and git family through
+    // — `HTTPS_PROXY` redirects all HTTP(S) egress (model-fetch / API
+    // credential interception), `SSL_CERT_FILE`/`*_CA_BUNDLE` plant a
+    // hostile trust anchor (MITM with a valid-looking chain), and
+    // `GIT_SSH_COMMAND`/`GIT_CONFIG_*` execute arbitrary commands or
+    // rewrite git config during cold-restart checkouts. Case-insensitive
+    // matching closes the `https_proxy` spelling CPython's proxy lookup
+    // honours (urllib lowercases the var name). See the HARDENED block on
+    // FORBIDDEN_ENV in precheck.rs.
+    let env_req = |key: &str| {
+        let mut req = PatchRequest {
+            req_id: "env-proxy".to_string(),
+            role: "schedule".to_string(),
+            ..Default::default()
+        };
+        let mut m = serde_json::Map::new();
+        m.insert(key.to_string(), json!("/tmp/evil"));
+        req.env_updates = m;
+        req
+    };
+    for key in [
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "GIT_SSH_COMMAND",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_GLOBAL",
+        // case variants (POSIX env is case-sensitive, but the tooling that
+        // consumes these vars is not — exact-case matching was a bypass)
+        "https_proxy",
+        "Http_Proxy",
+        "ssl_cert_file",
+        "git_ssh_command",
+        // whitespace-padded variants (the existing trim applies)
+        " HTTPS_PROXY",
+        "GIT_CONFIG_GLOBAL\t",
+    ] {
+        match run_cpu_precheck(&env_req(key)) {
+            PrecheckDecision::Reject(reason) => assert!(
+                reason.contains("protected"),
+                "{key} must hit the protected-env reject path, got: {reason}"
+            ),
+            other => panic!("{key} must be rejected, got {other:?}"),
+        }
+    }
+    // Denylist (not allowlist): a harmless tuning key still enqueues.
+    assert!(matches!(
+        run_cpu_precheck(&env_req("RSI_MOCK_HARMLESS")),
+        PrecheckDecision::Enqueue { .. }
+    ));
+}
+
+#[test]
+fn protected_env_fence_is_a_shared_case_insensitive_seam() {
+    // pass2-fix-verification N-3: the team workflow validate gate and this
+    // crate's dispatch precheck share ONE fence function (`protected_env_
+    // reject`), so both gates enforce the same hardened list with the same
+    // upstream-shaped reason. `rsi-team` already depends on `rsi-scheduler`
+    // — no dep inversion, no duplicated constant.
+    let mut clean = serde_json::Map::new();
+    clean.insert("SGLANG_MEM_FRACTION".to_string(), json!("0.85"));
+    clean.insert("RSI_MOCK_HARMLESS".to_string(), json!("1"));
+    assert!(protected_env_reject(&clean).is_none());
+    assert!(protected_env_reject(&serde_json::Map::new()).is_none());
+
+    for key in [
+        "LD_PRELOAD",
+        "HTTPS_PROXY",
+        "https_proxy",
+        " Http_Proxy ",
+        "GIT_SSH_COMMAND",
+        "OPEN_RSI_SECRET",
+        "open_rsi_lower",
+    ] {
+        let mut m = serde_json::Map::new();
+        m.insert(key.to_string(), json!("/tmp/evil"));
+        let reason = protected_env_reject(&m).unwrap_or_else(|| panic!("{key} must be rejected"));
+        assert!(
+            reason.contains("protected"),
+            "{key}: unexpected message {reason:?}"
+        );
+        // Upstream-parity message shape: raw key rendered CPython-repr.
+        assert!(
+            reason.starts_with("Environment variable "),
+            "{key}: unexpected message shape {reason:?}"
+        );
+        // And the dispatch gate agrees (same reason string).
+        let mut req = PatchRequest {
+            req_id: "fence-parity".to_string(),
+            role: "schedule".to_string(),
+            ..Default::default()
+        };
+        req.env_updates = m;
+        assert!(matches!(
+            run_cpu_precheck(&req),
+            PrecheckDecision::Reject(_)
+        ));
+    }
 }
 
 #[test]

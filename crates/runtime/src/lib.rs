@@ -1,6 +1,9 @@
 //! runtime — see docs/PORT_MAP.md
 
 pub mod ablation;
+pub mod async_benchmark;
+pub mod deliverable;
+pub mod device_observer;
 mod envfile;
 pub mod golden;
 mod hardware;
@@ -9,7 +12,11 @@ pub mod hotswap;
 pub mod launch_cfg;
 pub mod lifecycle;
 mod measurement;
+pub mod operator_probe;
 mod ownership;
+pub mod profiling;
+pub mod quality_retest;
+pub mod retest;
 pub mod seam;
 pub mod spawner;
 pub mod taxonomy;
@@ -21,20 +28,38 @@ pub use ablation::{
     CalibrationSample, GateResult, GateVerdict, GoldenMode, VERIFY_TIMEOUT, VerifyLosslessOptions,
     VerifyLosslessOutput, assemble_baseline, evaluate_gate, run_verify_lossless,
 };
+pub use async_benchmark::{
+    BenchClock, BenchItem, BenchOutput, BenchRow, BenchTelemetry, MonotonicClock, SpeedBenchmark,
+    WARMUP_LABEL, WarmupPlan, build_inference_request, run_requests, run_speed_benchmark,
+    speed_sample_from_rows,
+};
+pub use deliverable::{
+    AcceptedOptimization, DeliverableBoard, DeliverableEngine, DeliverableError, GitDiffSeam,
+    RealGitDiff, export_out_of_the_box_deliverable, py_list_repr, shlex_quote,
+    should_export_deliverable,
+};
+pub use device_observer::{
+    DeviceSample, IDLE_THRESHOLD_PCT, MEASUREMENT_SCOPE, ObserverConfig, ObserverStats,
+    RealNvidiaSmi, SmiSource, owner_alive, owner_birth, parse_smi_csv, run_observer, sample_once,
+};
 pub use envfile::{EnvSource, load_redrsi_env, load_redrsi_env_with_provenance, parse_env_file};
 pub use golden::{
     GateOutcome, GoldenError, GoldenInput, GoldenState, PackContext, TfDivergence,
     WorkloadContract, calibrate_tolerances, compute_tf_divergence, load_reference_pack,
-    lock_verified_golden_reference, run_golden_accuracy, save_reference_pack,
+    lock_verified_golden_reference, pack_payload_digest, run_golden_accuracy, save_reference_pack,
 };
 pub use hardware::{
     AcceleratorInfo, EngineInfo, accelerator_lock_path, detect_accelerators, detect_engines,
     disk_free_gb,
 };
-pub use hook_channel::{HookChannel, HookCmd, HookError, HookReply, ScriptedHookChannel};
+pub use hook_channel::{
+    HookChannel, HookCmd, HookError, HookReply, RealHookChannel, RealHookChannelConfig,
+    ScriptedHookChannel, real_hook_channel_for_lifecycle,
+};
 pub use hotswap::{
-    DEFAULT_MIN_GAIN_PCT, HotSwapState, TransactionMeasurements, TransactionResult, UnitTestReport,
-    WarmupKind, WarmupSpec, apply_verify_and_commit_or_revert,
+    DEFAULT_MIN_GAIN_PCT, GoldenGate, GoldenGateMeasurements, HotSwapState,
+    TransactionMeasurements, TransactionResult, UnitTestReport, WarmupKind, WarmupSpec,
+    apply_verify_and_commit_or_revert,
 };
 pub use launch_cfg::{LaunchCfg, LaunchDerivation, build_default_launch_cfg};
 pub use lifecycle::{
@@ -51,9 +76,35 @@ pub use measurement::{
     IncompleteMeasurement, LabeledIncompleteMeasurement, SpeedSample, require_complete_measurement,
     require_complete_measurement_labeled,
 };
+pub use operator_probe::{
+    ALLOWED_PROBE_PREFIXES, ControllerStop, FATAL_ERROR_TOKENS, PROBE_MAX_INPUT_BYTES,
+    PROBE_MAX_SOURCE_CHARS, PROBE_RESULT_POLL, ProbeError, ProbeHandle, ProbeIdentity,
+    ProbeScheduler, ProbeSnapshot, ProbeWait, classify_probe_error, matches_allowed_namespace,
+    probe_failure_record, probe_prewarm, queued_probe_callback, validate_spec,
+};
 pub use ownership::{
     KillSignal, TerminationReport, enable_child_subreaper, os_kill, owned_processes,
     reap_zombie_children, terminate_owned,
+};
+pub use profiling::{
+    DeviceHotspot, EngineRelResolver, FastProfileReport, HardwareHotspots, MAX_STACK_TRACE_BYTES,
+    MAX_TRACE_BYTES, NO_DEVICE_EVENTS_NOTE, PROFILE_WORKLOAD_SCOPE, PyFrame, PyHotpath,
+    StageHotspot, StageWaterfall, TRACE_VALID_CATEGORIES, WaterfallConfig, WaterfallMeasurement,
+    attribute_python_stacks, attribute_stage_hotspots, hardware_hotspots, hardware_profile_request,
+    load_trace_document, load_trace_events, measure_stage_waterfall, parse_py_frame,
+    profile_activities, stack_profile_request,
+};
+pub use quality_retest::{
+    INSTRUCTION, PairedCycle, QualityConfig, QualityEngine, QualityEngineFactory, QualityError,
+    QualityInference, QualityOutput, QualityRow, QualityRunScore, QualityScorecard, QualitySource,
+    QuestionEncoder, ScoredResponse, ScoredRow, encode_question, evaluate, numeric_answer,
+    paired_scores, parse_dataset, quality_prompt, run_quality_retest, score_response,
+};
+pub use retest::{
+    AcceptedCandidate, Arm, CyclePerformance, LedgerCheck, RETEST_DEFAULT_LEDGER_TOL_PCT,
+    RETEST_MANIFEST_SCOPE, RETEST_ORDER, RETEST_SUMMARY_SCOPE, ReplayEngine, ReplayFactory,
+    RetestConfig, RetestError, RetestFailure, RetestOutput, RetestRow, RetestSource, RetestSummary,
+    run_replay, summarize,
 };
 pub use seam::{
     HttpSeam, InferBatch, InferResult, InferenceSeam, SeamError, build_sglang_payload,

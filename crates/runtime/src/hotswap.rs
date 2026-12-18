@@ -36,8 +36,12 @@ use anyhow::{Result, anyhow, bail};
 use rsi_governance::{PatchRequest, sha256_hex};
 use serde_json::{Map, Value, json};
 
+use crate::golden::{
+    GoldenError, GoldenState, PackContext, lock_verified_golden_reference, run_golden_accuracy,
+};
 use crate::hook_channel::{HookChannel, HookCmd};
 use crate::measurement::SpeedSample;
+use crate::seam::InferenceSeam;
 use crate::taxonomy::{Tier, classify_engine_modification};
 use crate::taxonomy_tables::SGLANG_TIER1_HOT_GRAPH_KEYS;
 
@@ -940,6 +944,133 @@ impl Tx<'_> {
 
 fn hooks_ok(hooks: &dyn HookChannel, cmd: &HookCmd, timeout: Duration) -> bool {
     matches!(hooks.send(cmd, timeout), Ok(reply) if reply.ok)
+}
+
+// ---------------------------------------------------------------------------
+// Production golden-gate wiring (M2-B T4 — HIGH-1)
+// ---------------------------------------------------------------------------
+
+/// The frozen two-level lossless reference bound to an inference seam — the
+/// production caller of [`run_golden_accuracy`] (pass2 HIGH-1: until T4 the
+/// gate had NO production callers, so acceptance was engine-self-asserted).
+/// Boot via [`GoldenGate::lock`] (loads the anchored reference pack, or
+/// locks a fresh one via [`lock_verified_golden_reference`]); every
+/// transaction's accuracy phase calls [`GoldenGate::check`], so acceptance
+/// can never move `current_best_*` / the ledger before the gate passes.
+///
+/// Upstream holds the frozen state on the engine (`_golden_state`,
+/// `_golden_reference`); here the gate owns a frozen [`GoldenState`] clone —
+/// the transaction's [`HotSwapState`] only counts golden inputs.
+pub struct GoldenGate<'a> {
+    state: GoldenState,
+    seam: &'a dyn InferenceSeam,
+    pack_sha: String,
+}
+
+impl<'a> GoldenGate<'a> {
+    /// Boot-time lock (upstream `_lock_verified_golden_reference`,
+    /// evaluation.py:356-393). With `reference_pack`: loads the externally
+    /// anchored pack, runs ONE gate pass (bf16-ULP allowed), writes
+    /// `reference_validation.json`, and failure raises (never
+    /// recalibrates). Without: two golden passes + stability filter + TF
+    /// self-calibration, then the pack is SAVED (with its sidecar anchor)
+    /// under `run_dir`. `state` must carry pre-filled `inputs` on the
+    /// fresh-lock path (`_tokenize_golden_texts_via_server` is deferred;
+    /// callers supply tokenized inputs).
+    pub fn lock(
+        ctx: &PackContext<'_>,
+        state: &mut GoldenState,
+        seam: &'a dyn InferenceSeam,
+        reference_pack: Option<&Path>,
+        run_dir: &Path,
+    ) -> Result<Self, GoldenError> {
+        let pack_sha = lock_verified_golden_reference(ctx, state, seam, reference_pack, run_dir)?;
+        Ok(Self {
+            state: state.clone(),
+            seam,
+            pack_sha,
+        })
+    }
+
+    /// The pack sha256 the gate is anchored to — verdict/journal stamping
+    /// (the board schema carries no `lossless_verified` field; see the T4
+    /// report / PORT_MAP §6.5 note for T9).
+    #[must_use]
+    pub fn pack_sha(&self) -> &str {
+        &self.pack_sha
+    }
+
+    /// One transaction accuracy-phase pass (hotswap.py:528-543,
+    /// `record_reference=false`): `(ok, reason)` for the transaction's
+    /// reject path. A [`GoldenError`] (e.g. TF divergence NaN/Inf) is a
+    /// typed REJECT, not an exception — upstream's ValueError propagates
+    /// into the transaction's except path; a fail-closed verdict keeps the
+    /// ledger honest without aborting the run (documented deviation).
+    pub fn check(&mut self, allow_bf16_ulp: bool) -> (bool, String) {
+        match run_golden_accuracy(&mut self.state, false, allow_bf16_ulp, self.seam) {
+            Ok(outcome) => (outcome.ok, outcome.reason),
+            Err(err) => (false, err.message),
+        }
+    }
+}
+
+/// Production [`TransactionMeasurements`] wrapper (M2-B T4): delegates
+/// every measurement to the inner seam, but the accuracy phase runs the
+/// REAL frozen-reference gate through the injected [`InferenceSeam`]
+/// (`HttpSeam` in production wiring, scripted fakes in tests). Gate
+/// failure routes to the transaction's existing reject path
+/// (`Lossless accuracy gate failed: …`) BEFORE any commit.
+pub struct GoldenGateMeasurements<'a, M> {
+    inner: M,
+    gate: GoldenGate<'a>,
+}
+
+impl<'a, M> GoldenGateMeasurements<'a, M> {
+    pub fn new(inner: M, gate: GoldenGate<'a>) -> Self {
+        Self { inner, gate }
+    }
+
+    /// The anchored pack sha (verdict/journal stamping).
+    #[must_use]
+    pub fn pack_sha(&self) -> &str {
+        self.gate.pack_sha()
+    }
+}
+
+impl<M: TransactionMeasurements> TransactionMeasurements for GoldenGateMeasurements<'_, M> {
+    fn golden_accuracy(&mut self, _req: &PatchRequest, allow_bf16_ulp: bool) -> (bool, String) {
+        // Upstream passes the frozen engine reference, not the request
+        // (hotswap.py:530-532); `req` only decides the bf16-ULP flag,
+        // which the transaction computes from the launch updates.
+        self.gate.check(allow_bf16_ulp)
+    }
+    fn probe_once(&mut self) -> Result<SpeedSample, SeamError> {
+        self.inner.probe_once()
+    }
+    fn speed_once(&mut self) -> Result<SpeedSample, SeamError> {
+        self.inner.speed_once()
+    }
+    fn matched_wave_screen(&mut self) -> Result<SpeedSample, SeamError> {
+        self.inner.matched_wave_screen()
+    }
+    fn speed_subset_warmup(&mut self, spec: &WarmupSpec) -> Result<SpeedSample, SeamError> {
+        self.inner.speed_subset_warmup(spec)
+    }
+    fn restart_server(&mut self) -> Result<(), SeamError> {
+        self.inner.restart_server()
+    }
+    fn run_unit_test(&mut self, code: &str) -> Result<UnitTestReport, SeamError> {
+        self.inner.run_unit_test(code)
+    }
+    fn server_alive(&mut self) -> bool {
+        self.inner.server_alive()
+    }
+    fn failure_diagnostics(&self) -> Value {
+        self.inner.failure_diagnostics()
+    }
+    fn sync_peers(&mut self, rel_paths: &[String]) -> Result<(), SeamError> {
+        self.inner.sync_peers(rel_paths)
+    }
 }
 
 // ---------------------------------------------------------------------------

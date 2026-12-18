@@ -259,3 +259,43 @@ fn bare_sglang_layout_fallback_and_missing_anchor_noops() {
     .unwrap();
     assert_eq!(patch_sglang_source_for_hot_reload(tmp3.path()).count, 0);
 }
+
+// ---------------------------------------------------------------------------
+// M2-B T1 hardening (pass2-cross-crate MEDIUM-2: symlink-resistant sinks)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn patcher_refuses_symlink_targets() {
+    // A planted symlink at a patcher output sink must not be written
+    // through: the victim file stays intact and the patcher reports the
+    // file as NOT patched (the write is refused, not followed).
+    let tmp = TempDir::new("symlink-sink");
+    anchor_tree(tmp.path());
+    let victim = tmp.path().join("victim.py");
+    fs::write(&victim, "ORIGINAL = 1\n").unwrap();
+
+    // memory_pool.py sink -> symlink to the victim. The victim content does
+    // NOT contain the anchor, so pre-fix behavior would also skip the write
+    // on anchor absence; use a victim WITH the anchor so the only thing
+    // standing between the patcher and the victim is the symlink refusal.
+    let mp_real = tmp
+        .path()
+        .join("python/sglang/srt/mem_cache/memory_pool.py");
+    let mp_src = fs::read_to_string(&mp_real).unwrap();
+    fs::write(&victim, &mp_src).unwrap();
+    fs::remove_file(&mp_real).unwrap();
+    std::os::unix::fs::symlink(&victim, &mp_real).unwrap();
+
+    let report = patch_sglang_source_for_hot_reload(tmp.path());
+    assert!(
+        !report
+            .patched_files
+            .iter()
+            .any(|f| f.contains("memory_pool")),
+        "symlinked sink was written through: {:?}",
+        report.patched_files
+    );
+    assert_eq!(fs::read_to_string(&victim).unwrap(), mp_src);
+    // The other three anchors still patch normally.
+    assert_eq!(report.count, 3, "{:?}", report.patched_files);
+}

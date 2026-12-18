@@ -1,0 +1,885 @@
+//! Stage waterfall measurement + Chrome-trace attribution.
+//!
+//! Rust port of the self-contained computation cores of upstream
+//! `runtime/profiling.py` (`EngineProfilingMixin`) and
+//! `profile_trace.py::hardware_hotspots` — the two PORT_MAP rows that land
+//! in `rsi-runtime::profiling` ("Stage waterfall + trace attribution" and
+//! "Chrome-trace attribution").
+//!
+//! **Real-vs-seam ruling (plan §T7):** upstream's *math* is pure
+//! computation over measurement values and parsed trace documents, so it is
+//! ported REAL:
+//! - `_measure_stage_waterfall` (profiling.py:80-131): TTFT/TPOT estimation,
+//!   prefill/decode share split, bottleneck classification, agent-session
+//!   objective override;
+//! - sglang pulse trace attribution (profiling.py:273-299): `[stage] name`
+//!   hotspots with top-10 prefill / top-6 decode selection;
+//! - Python stack attribution (profiling.py:205-220, :324-353): frame
+//!   parsing, engine-relative mapping, per-symbol inclusive times;
+//! - `hardware_hotspots` (profile_trace.py:127-202): device-event
+//!   aggregation with sync/graph classification and active-compute shares.
+//!
+//! What stays deferred (needs a live engine; pattern: `workspace.rs`
+//! deferred seams): the pulse orchestration itself — `/start_profile` /
+//! `/stop_profile` HTTP, the inference pulse, SSH trace retrieval, the
+//! post-profile quiesce barrier with restart-and-regate recovery
+//! (profiling.py:133-161, :231-272), and `export_ascend_traces`'s
+//! subprocess analysis leg. Their *argument construction* is ported and
+//! tested here (`hardware_profile_request`, `stack_profile_request`,
+//! `profile_activities`) plus the report assembly
+//! (`FastProfileReport::to_json`).
+//!
+//! Further deviations (documented per plan Global Constraints):
+//! - **gzip traces are not decoded** — no flate2/gzip dependency exists and
+//!   `Cargo.lock` is frozen; plain `.json` exports load via
+//!   [`load_trace_document`] (T1 capped reads, upstream's 200 MiB /
+//!   120 MiB ceilings preserved as the caps).
+//! - A `dur` field that is present-but-unparseable (upstream `float(None)`
+//!   raises) skips the *event* here instead of aborting the whole
+//!   attribution; missing `dur` still counts as 0.0, exactly upstream.
+//! - `parse_py_frame` hand-rolls profiling.py:205's regex (no regex
+//!   dependency in this crate); leftmost-occurrence `re.search` semantics
+//!   are preserved for well-formed frame names.
+//! - Report JSON key order follows `serde_json`'s map ordering, not
+//!   upstream's dict insertion order; values are byte-parity.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+/// CPython `round(x, places)` parity — format-and-reparse rounds
+/// half-to-even on the exact binary value (same pattern as `ablation.rs`'s
+/// `py_round`).
+fn py_round(x: f64, places: usize) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    format!("{x:.places$}").parse().unwrap_or(x)
+}
+
+/// Python truthiness for JSON values (`if ag_bd.get(...)` guards). NaN is
+/// truthy in Python (`bool(float('nan'))` is `True`).
+fn py_truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_f64().map(|f| f != 0.0).unwrap_or(true),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(o)) => !o.is_empty(),
+    }
+}
+
+/// Python `str()` for the scalar shapes trace event names take
+/// (missing → `""` at the call site, explicit `null` → `"None"`).
+fn py_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => "None".to_string(),
+        Value::Bool(true) => "True".to_string(),
+        Value::Bool(false) => "False".to_string(),
+        Value::Number(n) => match n.as_i64() {
+            Some(i) => i.to_string(),
+            None => n.as_f64().map(|f| f.to_string()).unwrap_or_default(),
+        },
+        other => other.to_string(),
+    }
+}
+
+/// Ordered duration/call accumulator: Python dict semantics (first-seen
+/// insertion order, `Counter`-style stable aggregation) with
+/// duration-descending iteration.
+struct OrderedAgg {
+    order: Vec<String>,
+    totals: HashMap<String, f64>,
+    calls: HashMap<String, u64>,
+}
+
+impl OrderedAgg {
+    fn new() -> Self {
+        Self {
+            order: Vec::new(),
+            totals: HashMap::new(),
+            calls: HashMap::new(),
+        }
+    }
+
+    fn add(&mut self, key: &str, ms: f64) {
+        if !self.totals.contains_key(key) {
+            self.order.push(key.to_string());
+        }
+        *self.totals.entry(key.to_string()).or_insert(0.0) += ms;
+        *self.calls.entry(key.to_string()).or_insert(0) += 1;
+    }
+
+    /// `Counter.most_common()` parity for a durations Counter: descending
+    /// by value, ties in first-seen order.
+    fn sorted_desc(&self) -> Vec<(String, f64)> {
+        let mut v: Vec<(String, f64)> = self
+            .order
+            .iter()
+            .map(|k| (k.clone(), self.totals[k]))
+            .collect();
+        v.sort_by(|a, b| b.1.total_cmp(&a.1));
+        v
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage waterfall (profiling.py:80-131)
+// ---------------------------------------------------------------------------
+
+/// The two measured single-request latencies. `None` mirrors upstream's
+/// `except Exception: pass` path, where the estimate degrades to 0.0 and
+/// the waterfall still reports (profiling.py:86-99).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaterfallMeasurement {
+    /// `len(sample_inp)` — single-request input token count.
+    pub input_tokens: usize,
+    pub ttft_ms: Option<f64>,
+    pub decode_64_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaterfallConfig {
+    /// `launch_cfg["chunked_prefill_size"]`; 0/absent → upstream default
+    /// 8192 (profiling.py:101).
+    pub chunked_prefill_size: usize,
+    pub total_prefill_tokens: f64,
+    pub speed_output_len: f64,
+    /// `full_batch_ms` argument; > 0 replaces the estimate as reference
+    /// total (profiling.py:105).
+    pub full_batch_ms: f64,
+    /// `latest_agent_session_breakdown` — truthy `agent_ttft_p90_ms`
+    /// switches the primary objective (profiling.py:117-130).
+    pub agent_breakdown: Option<Value>,
+}
+
+/// Upstream `out_wf` dict (profiling.py:107-130) — keys mirror upstream
+/// exactly; the two agent keys appear only with a breakdown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageWaterfall {
+    pub single_req_input_tokens: usize,
+    pub single_req_ttft_ms: f64,
+    pub single_req_decode_64tok_ms: f64,
+    pub single_req_tpot_ms: f64,
+    pub full_batch_e2e_ms: f64,
+    pub estimated_prefill_share_pct: f64,
+    pub estimated_decode_share_pct: f64,
+    pub primary_bottleneck_stage: String,
+    pub primary_objective: Option<String>,
+    pub agent_session_metrics: Option<Value>,
+}
+
+impl StageWaterfall {
+    pub fn to_json(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        m.insert(
+            "single_req_input_tokens".into(),
+            json!(self.single_req_input_tokens),
+        );
+        m.insert("single_req_ttft_ms".into(), json!(self.single_req_ttft_ms));
+        m.insert(
+            "single_req_decode_64tok_ms".into(),
+            json!(self.single_req_decode_64tok_ms),
+        );
+        m.insert("single_req_tpot_ms".into(), json!(self.single_req_tpot_ms));
+        m.insert("full_batch_e2e_ms".into(), json!(self.full_batch_e2e_ms));
+        m.insert(
+            "estimated_prefill_share_pct".into(),
+            json!(self.estimated_prefill_share_pct),
+        );
+        m.insert(
+            "estimated_decode_share_pct".into(),
+            json!(self.estimated_decode_share_pct),
+        );
+        m.insert(
+            "primary_bottleneck_stage".into(),
+            json!(self.primary_bottleneck_stage),
+        );
+        if let Some(o) = &self.primary_objective {
+            m.insert("primary_objective".into(), json!(o));
+        }
+        if let Some(metrics) = &self.agent_session_metrics {
+            m.insert("agent_session_metrics".into(), metrics.clone());
+        }
+        Value::Object(m)
+    }
+}
+
+/// Upstream `_measure_stage_waterfall` (:80-131): estimate the full-batch
+/// prefill/decode split from single-request TTFT/TPOT so agents know the
+/// exact bottleneck share. All formulas, clamps (5%/95%), thresholds
+/// (58/42) and roundings are upstream's.
+pub fn measure_stage_waterfall(m: &WaterfallMeasurement, cfg: &WaterfallConfig) -> StageWaterfall {
+    let ttft_ms = m.ttft_ms.unwrap_or(0.0);
+    let decode_64_ms = m.decode_64_ms.unwrap_or(0.0);
+    let tpot_ms = py_round(decode_64_ms / 64.0, 2);
+
+    let chunk_sz = if cfg.chunked_prefill_size == 0 {
+        8192
+    } else {
+        cfg.chunked_prefill_size
+    } as f64;
+    let chunk_floor = chunk_sz.max(512.0);
+    let num_chunks_est = (cfg.total_prefill_tokens / chunk_floor).max(1.0);
+    let sample_chunks = (m.input_tokens as f64 / chunk_floor).max(1.0);
+    let est_prefill_total_ms = py_round(ttft_ms * (num_chunks_est / sample_chunks), 1);
+    let est_decode_solo_ms = py_round(tpot_ms * cfg.speed_output_len, 1);
+
+    let split = est_prefill_total_ms + est_decode_solo_ms;
+    let ref_total = if cfg.full_batch_ms > 0.0 {
+        cfg.full_batch_ms
+    } else {
+        split.max(1.0)
+    };
+    let prefill_share = py_round(
+        (est_prefill_total_ms / split.max(1.0) * 100.0).clamp(5.0, 95.0),
+        1,
+    );
+
+    let mut bottleneck = if prefill_share >= 58.0 {
+        "prefill"
+    } else if prefill_share <= 42.0 {
+        "decode"
+    } else {
+        "balanced_prefill_and_decode"
+    }
+    .to_string();
+    let mut primary_objective = None;
+    let mut agent_session_metrics = None;
+    if let Some(bd) = &cfg.agent_breakdown
+        && bd.is_object()
+        && py_truthy(bd.get("agent_ttft_p90_ms"))
+    {
+        primary_objective = Some(
+            "minimize_agent_ttft_p90_ms (sum_{i=1..K-1} turn_E2E_i + final_turn_TTFT_K)"
+                .to_string(),
+        );
+        agent_session_metrics = Some(json!({
+            "agent_ttft_p90_ms": bd.get("agent_ttft_p90_ms"),
+            "agent_ttft_mean_ms": bd.get("agent_ttft_mean_ms"),
+            "agent_ttft_p50_ms": bd.get("agent_ttft_p50_ms"),
+            "turn_ttft_mean_ms": bd.get("turn_ttft_mean_ms"),
+            "turn_ttft_p90_ms": bd.get("turn_ttft_p90_ms"),
+            "turn_tpot_mean_ms": bd.get("tpot_est_ms"),
+            "turn_tpot_p90_ms": bd.get("turn_tpot_p90_ms"),
+            "turn_itl_p99_ms_prefill_collision": bd.get("turn_itl_p99_ms"),
+        }));
+        bottleneck = "balanced_prefill_and_decode".to_string();
+    }
+
+    StageWaterfall {
+        single_req_input_tokens: m.input_tokens,
+        single_req_ttft_ms: ttft_ms,
+        single_req_decode_64tok_ms: decode_64_ms,
+        single_req_tpot_ms: tpot_ms,
+        full_batch_e2e_ms: py_round(ref_total, 1),
+        estimated_prefill_share_pct: prefill_share,
+        estimated_decode_share_pct: py_round(100.0 - prefill_share, 1),
+        primary_bottleneck_stage: bottleneck,
+        primary_objective,
+        agent_session_metrics,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pulse trace attribution (profiling.py:273-299)
+// ---------------------------------------------------------------------------
+
+/// Upstream `valid_cats` (profiling.py:229).
+pub const TRACE_VALID_CATEGORIES: [&str; 6] = [
+    "kernel",
+    "gpu_memcpy",
+    "gpu_memset",
+    "ascend hardware",
+    "npu",
+    "op",
+];
+
+/// One `[stage] kernel` hotspot (profiling.py:296-299).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageHotspot {
+    pub kernel: String,
+    pub self_ms: f64,
+    pub share_pct: f64,
+    pub calls: u64,
+}
+
+fn truncate_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+fn trace_events(doc: &Value) -> &[Value] {
+    doc.get("traceEvents")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// Aggregate exported pulse traces into stage-attributed hotspots:
+/// `[prefill]`/`[decode]`-keyed device-category `X` events, durations
+/// µs→ms, names truncated to 90 chars, top-10 prefill + top-6 decode
+/// merged, share over `max(0.001, grand)`, capped at 16 hotspots
+/// (profiling.py:284-299).
+pub fn attribute_stage_hotspots(files: &[(String, Value)]) -> Vec<StageHotspot> {
+    let mut agg = OrderedAgg::new();
+    for (stage, doc) in files {
+        for ev in trace_events(doc) {
+            let Some(obj) = ev.as_object() else { continue };
+            if obj.get("ph").and_then(Value::as_str) != Some("X") {
+                continue;
+            }
+            let cat = obj
+                .get("cat")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !TRACE_VALID_CATEGORIES.contains(&cat.as_str()) {
+                continue;
+            }
+            let dur_ms = obj.get("dur").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0;
+            let name = py_str(obj.get("name").unwrap_or(&Value::Null));
+            agg.add(&format!("[{stage}] {}", truncate_chars(&name, 90)), dur_ms);
+        }
+    }
+
+    let grand = agg.totals.values().copied().sum::<f64>().max(0.001);
+    let sorted = agg.sorted_desc();
+    let prefill_top: Vec<&(String, f64)> = sorted
+        .iter()
+        .filter(|(k, _)| k.starts_with("[prefill]"))
+        .take(10)
+        .collect();
+    let decode_top: Vec<&(String, f64)> = sorted
+        .iter()
+        .filter(|(k, _)| k.starts_with("[decode]"))
+        .take(6)
+        .collect();
+
+    // `merged_k` dict (prefill_top + decode_top), then sort desc, top 16.
+    let mut merged: Vec<(String, f64)> = Vec::new();
+    for (k, ms) in prefill_top.into_iter().chain(decode_top) {
+        if !merged.iter().any(|(mk, _)| mk == k) {
+            merged.push((k.clone(), *ms));
+        }
+    }
+    merged.sort_by(|a, b| b.1.total_cmp(&a.1));
+    merged
+        .into_iter()
+        .take(16)
+        .map(|(k, ms)| StageHotspot {
+            kernel: k.clone(),
+            self_ms: py_round(ms, 2),
+            share_pct: py_round(ms / grand * 100.0, 2),
+            calls: agg.calls[&k],
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Python stack attribution (profiling.py:205-220, :324-353)
+// ---------------------------------------------------------------------------
+
+/// One parsed `file(line): symbol` frame (profiling.py:205 regex).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PyFrame {
+    pub file: String,
+    pub line: usize,
+    pub symbol: String,
+}
+
+fn is_frame_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'<' | b'>' | b'.')
+}
+
+fn is_frame_delimiter(b: u8) -> bool {
+    (b as char).is_whitespace() || matches!(b, b':' | b'(' | b')')
+}
+
+/// Hand-rolled port of `py_frame_re = re.compile(r"([^\s:()]+\.py)\((\d+)\):\s*([A-Za-z_][A-Za-z0-9_<>.]*)")`
+/// (profiling.py:205). Leftmost-occurrence `re.search` semantics: scan
+/// `.py(` occurrences in order; the first one whose full shape validates
+/// wins.
+pub fn parse_py_frame(name: &str) -> Option<PyFrame> {
+    let bytes = name.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = name[search_from..].find(".py(") {
+        let k = search_from + rel; // start of ".py("
+        // File token = longest run of non-delimiter chars ending at k;
+        // the regex class requires at least one char before ".py".
+        let mut start = k;
+        while start > 0 && !is_frame_delimiter(bytes[start - 1]) {
+            start -= 1;
+        }
+        if start == k {
+            search_from = k + 1;
+            continue;
+        }
+        let mut p = k + 4; // past ".py("
+        let digits = p;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
+        }
+        let line = if p == digits {
+            search_from = k + 1;
+            continue;
+        } else {
+            match name[digits..p].parse::<usize>() {
+                Ok(v) => v,
+                Err(_) => {
+                    search_from = k + 1;
+                    continue;
+                }
+            }
+        };
+        if p >= bytes.len() || bytes[p] != b')' {
+            search_from = k + 1;
+            continue;
+        }
+        p += 1;
+        if p >= bytes.len() || bytes[p] != b':' {
+            search_from = k + 1;
+            continue;
+        }
+        p += 1;
+        while p < bytes.len() && (bytes[p] as char).is_ascii_whitespace() {
+            p += 1;
+        }
+        let sym_start = p;
+        // Symbol start: [A-Za-z_]; digits/dots/etc. only after the first
+        // char (regex `[A-Za-z_][A-Za-z0-9_<>.]*`).
+        if p >= bytes.len() || !(bytes[p].is_ascii_alphabetic() || bytes[p] == b'_') {
+            search_from = k + 1;
+            continue;
+        }
+        p += 1;
+        while p < bytes.len() && is_frame_char(bytes[p]) {
+            p += 1;
+        }
+        return Some(PyFrame {
+            file: name[start..k + 3].to_string(),
+            line,
+            symbol: name[sym_start..p].to_string(),
+        });
+    }
+    None
+}
+
+/// Maps raw trace frame paths onto engine-relative files
+/// (profiling.py:207-220): engine-dir prefix first (no anchor fallthrough
+/// when the file is missing), then the `sglang/`/`vllm/`/`vllm_ascend/`/
+/// `rtp_llm/` package anchors with a `python/`-prefixed candidate first.
+/// Existence-only check (no content read), same as upstream.
+pub struct EngineRelResolver<'a> {
+    pub engine_dir: &'a Path,
+}
+
+impl EngineRelResolver<'_> {
+    pub fn map_to_engine_rel(&self, raw: &str) -> Option<String> {
+        let norm = raw.replace('\\', "/");
+        let eng = self
+            .engine_dir
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string();
+        let eng_str = format!("{eng}/");
+        if let Some(rel) = norm.strip_prefix(&eng_str) {
+            return if self.engine_dir.join(rel).is_file() {
+                Some(rel.to_string())
+            } else {
+                None
+            };
+        }
+        for anchor in ["sglang/", "vllm/", "vllm_ascend/", "rtp_llm/"] {
+            if let Some(idx) = norm.find(anchor) {
+                let sub = &norm[idx..];
+                for cand in [format!("python/{sub}"), sub.to_string()] {
+                    if self.engine_dir.join(&cand).is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// One attributed Python hotpath (profiling.py:344-353).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PyHotpath {
+    pub file_path: String,
+    pub symbol: String,
+    /// Always `"runtime"` upstream (the tuple's stage slot, :341).
+    pub stage: String,
+    pub calls: u64,
+    pub inclusive_cpu_ms: f64,
+}
+
+/// Attribute CPU-stack traces: `python`-category `X` events ≥ 0.01ms,
+/// frames mapped into the engine tree, `__init__.py` dropped, per-symbol
+/// inclusive times, top 45 (profiling.py:326-353).
+pub fn attribute_python_stacks(
+    files: &[(String, Value)],
+    resolver: &EngineRelResolver<'_>,
+) -> Vec<PyHotpath> {
+    let mut order: Vec<(String, String)> = Vec::new();
+    let mut totals: HashMap<(String, String), f64> = HashMap::new();
+    let mut calls: HashMap<(String, String), u64> = HashMap::new();
+
+    for (_label, doc) in files {
+        for ev in trace_events(doc) {
+            let Some(obj) = ev.as_object() else { continue };
+            if obj.get("ph").and_then(Value::as_str) != Some("X") {
+                continue;
+            }
+            let cat = obj
+                .get("cat")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !cat.contains("python") {
+                continue;
+            }
+            let dur_ms = obj.get("dur").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0;
+            if dur_ms < 0.01 {
+                continue;
+            }
+            let name = py_str(obj.get("name").unwrap_or(&Value::Null));
+            let Some(frame) = parse_py_frame(&name) else {
+                continue;
+            };
+            let Some(rel) = resolver.map_to_engine_rel(&frame.file) else {
+                continue;
+            };
+            if rel.ends_with("__init__.py") {
+                continue;
+            }
+            let key = (rel, frame.symbol);
+            if !totals.contains_key(&key) {
+                order.push(key.clone());
+            }
+            *totals.entry(key.clone()).or_insert(0.0) += dur_ms;
+            *calls.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    let mut rows: Vec<((String, String), f64)> =
+        order.iter().map(|k| (k.clone(), totals[k])).collect();
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    rows.into_iter()
+        .take(45)
+        .map(|((rel, sym), ms)| {
+            let calls = *calls.get(&(rel.clone(), sym.clone())).unwrap_or(&0);
+            PyHotpath {
+                file_path: rel,
+                symbol: sym,
+                stage: "runtime".to_string(),
+                calls,
+                inclusive_cpu_ms: py_round(ms, 2),
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Bounded trace loading (T1 capped-read pattern)
+// ---------------------------------------------------------------------------
+
+/// `profile_trace.py:14` — `_MAX_TRACE_BYTES`.
+pub const MAX_TRACE_BYTES: u64 = 200 * 1024 * 1024;
+/// `profiling.py:328` — stack traces above this are skipped.
+pub const MAX_STACK_TRACE_BYTES: u64 = 120 * 1024 * 1024;
+
+/// Capped trace-document read (T1 `read_text_capped` — refuse over-cap
+/// files before buffering, bound the read itself). gzip exports are not
+/// decoded (module notes).
+pub fn load_trace_document(path: &Path, cap: u64) -> Result<Value, String> {
+    let text = crate::workspace::read_text_capped(path, cap).map_err(|e| e.to_string())?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: invalid trace JSON: {e}", path.display()))
+}
+
+/// torch_npu emits a bare event list; torch/CUDA a `traceEvents` object
+/// (profile_trace.py:31-41). Anything else yields no events.
+pub fn load_trace_events(doc: &Value) -> Vec<&Value> {
+    if let Some(arr) = doc.get("traceEvents").and_then(Value::as_array) {
+        return arr.iter().collect();
+    }
+    if let Some(arr) = doc.as_array() {
+        return arr.iter().collect();
+    }
+    Vec::new()
+}
+
+// ---------------------------------------------------------------------------
+// hardware_hotspots (profile_trace.py:127-202)
+// ---------------------------------------------------------------------------
+
+const DEVICE_CATEGORIES: [&str; 5] = ["kernel", "ascend hardware", "npu", "ai_core", "aicore"];
+const GRAPH_CONTAINERS: [&str; 2] = ["MODEL_WAIT_COMPLETE", "CUDAGRAPHLAUNCH"];
+
+/// Sync-wait classification (profile_trace.py:19-20): uppercased, `_`→space,
+/// prefix `NOTIFY WAIT` / `EVENT WAIT`.
+fn is_sync_event(name: &str) -> bool {
+    let folded = name.to_uppercase().replace('_', " ");
+    folded.starts_with("NOTIFY WAIT") || folded.starts_with("EVENT WAIT")
+}
+
+fn classify_event_kind(name: &str) -> &'static str {
+    if is_sync_event(name) {
+        "synchronization_wait"
+    } else if GRAPH_CONTAINERS.contains(&name.to_uppercase().as_str()) {
+        "graph_replay_container"
+    } else {
+        "device_event"
+    }
+}
+
+/// One device-side hotspot row (profile_trace.py:179-191).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceHotspot {
+    pub kernel: String,
+    pub self_ms: f64,
+    pub share_pct: f64,
+    pub active_compute_comm_share_pct: f64,
+    pub calls: u64,
+    pub event_kind: String,
+}
+
+/// [`hardware_hotspots`] result (profile_trace.py:192-201).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HardwareHotspots {
+    pub hotspots: Vec<DeviceHotspot>,
+    pub trace_files: Vec<String>,
+    pub device_event_ms: f64,
+    pub active_compute_comm_ms: f64,
+    pub scope: &'static str,
+}
+
+/// Upstream scope string (profile_trace.py:197-200).
+pub const HOTSPOT_SCOPE: &str = "sum of recorded device-event durations; not end-to-end wall-time attribution. active_compute_comm_share_pct normalizes over non-wait kernels/collectives/graph-replays (MODEL_WAIT_COMPLETE / cudaGraphLaunch wraps all ACLGraph/CUDAGraph-captured decode ops).";
+
+/// Aggregate device-side kernel and collective durations from parsed Chrome
+/// trace documents (profile_trace.py:127-202): events on an
+/// `ascend hardware` process track or in a device category, `X` phase,
+/// positive duration; sync waits and graph-replay containers classified;
+/// non-sync top 22 + sync top 3, re-sorted by duration; shares over
+/// total/active ms. A file whose `dur` fails `float()` upstream raises
+/// `TypeError` mid-file — partial totals from that file survive, the file
+/// is not listed as used (parity, :166-169).
+pub fn hardware_hotspots(files: &[(String, Value)]) -> HardwareHotspots {
+    let mut agg = OrderedAgg::new();
+    let mut used_files = Vec::new();
+
+    for (label, doc) in files {
+        let events = load_trace_events(doc);
+        // process_name metadata identifying ascend-hardware tracks
+        // (profile_trace.py:138-145).
+        let mut device_pids: Vec<Option<Value>> = Vec::new();
+        for ev in &events {
+            let Some(obj) = ev.as_object() else { continue };
+            if obj.get("ph").and_then(Value::as_str) != Some("M")
+                || obj.get("name").and_then(Value::as_str) != Some("process_name")
+            {
+                continue;
+            }
+            let aname = obj
+                .get("args")
+                .and_then(|a| a.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if aname == "ascend hardware" {
+                device_pids.push(obj.get("pid").cloned());
+            }
+        }
+
+        let mut found = false;
+        let mut file_ok = true;
+        for ev in &events {
+            let Some(obj) = ev.as_object() else { continue };
+            if obj.get("ph").and_then(Value::as_str) != Some("X") {
+                continue;
+            }
+            // CANN text traces often omit cat entirely; the process metadata
+            // identifies the hardware track (:151-156).
+            let cat = obj
+                .get("cat")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_device_event = device_pids.contains(&obj.get("pid").cloned())
+                || DEVICE_CATEGORIES.contains(&cat.as_str());
+            if !is_device_event {
+                continue;
+            }
+            // float(ev.get("dur", 0)): missing → 0.0 (skipped below);
+            // present-but-unparseable → upstream TypeError → file abandoned.
+            let dur_ms = match obj.get("dur") {
+                None => 0.0,
+                Some(v) => match v.as_f64() {
+                    Some(d) => d / 1000.0,
+                    None => {
+                        file_ok = false;
+                        break;
+                    }
+                },
+            };
+            if dur_ms <= 0.0 {
+                continue;
+            }
+            let name = py_str(obj.get("name").unwrap_or(&Value::Null));
+            agg.add(&name, dur_ms);
+            found = true;
+        }
+        if file_ok && found {
+            used_files.push(label.clone());
+        }
+    }
+
+    let total_ms: f64 = agg.totals.values().copied().sum();
+    let sync_ms: f64 = agg
+        .totals
+        .iter()
+        .filter(|(k, _)| is_sync_event(k))
+        .map(|(_, v)| *v)
+        .sum();
+    let active_ms = (total_ms - sync_ms).max(1e-9);
+
+    let sorted = agg.sorted_desc();
+    let non_sync: Vec<&(String, f64)> = sorted
+        .iter()
+        .filter(|(k, _)| !is_sync_event(k))
+        .take(22)
+        .collect();
+    let sync_top: Vec<&(String, f64)> = sorted
+        .iter()
+        .filter(|(k, _)| is_sync_event(k))
+        .take(3)
+        .collect();
+    let mut ordered: Vec<(String, f64)> = non_sync.into_iter().chain(sync_top).cloned().collect();
+    ordered.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let hotspots = ordered
+        .into_iter()
+        .map(|(name, duration)| DeviceHotspot {
+            kernel: name.clone(),
+            self_ms: py_round(duration, 3),
+            share_pct: py_round(duration / total_ms.max(1e-9) * 100.0, 3),
+            active_compute_comm_share_pct: if is_sync_event(&name) {
+                0.0
+            } else {
+                py_round(duration / active_ms * 100.0, 3)
+            },
+            calls: agg.calls[&name],
+            event_kind: classify_event_kind(&name).to_string(),
+        })
+        .collect();
+
+    HardwareHotspots {
+        hotspots,
+        trace_files: used_files,
+        device_event_ms: py_round(total_ms, 3),
+        active_compute_comm_ms: py_round((total_ms - sync_ms).max(0.0), 3),
+        scope: HOTSPOT_SCOPE,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deferred-pulse argument construction (profiling.py:234-241, :304-311)
+// ---------------------------------------------------------------------------
+
+/// Activity list per accelerator vendor (profiling.py:228).
+pub fn profile_activities(ascend: bool) -> Vec<&'static str> {
+    if ascend {
+        vec!["CPU", "GPU", "NPU"]
+    } else {
+        vec!["CPU", "GPU"]
+    }
+}
+
+/// Hardware pulse `/start_profile` body (profiling.py:234-241).
+pub fn hardware_profile_request(output_dir: &str, activities: &[&str]) -> Value {
+    json!({
+        "output_dir": output_dir,
+        "num_steps": 4,
+        "activities": activities,
+        "profile_by_stage": true,
+        "with_stack": false,
+        "record_shapes": false,
+    })
+}
+
+/// Opt-in CPU-stack pulse `/start_profile` body (profiling.py:304-311).
+pub fn stack_profile_request(output_dir: &str) -> Value {
+    json!({
+        "output_dir": output_dir,
+        "num_steps": 1,
+        "activities": ["CPU"],
+        "profile_by_stage": false,
+        "with_stack": true,
+        "record_shapes": false,
+    })
+}
+
+/// `profile_workload_scope` note (profiling.py:227).
+pub const PROFILE_WORKLOAD_SCOPE: &str = "short diagnostic pulse; use full_workload_observation separately for actual benchmark worker load";
+
+/// `setdefault` note when no device events exported (profiling.py:192).
+pub const NO_DEVICE_EVENTS_NOTE: &str =
+    "No device events exported; latency waterfall is not a hardware profile";
+
+/// Fast-profile report assembly (profiling.py:224-227, :355-367): capture
+/// status from hotspot presence, the exact workload-scope note, and
+/// `setdefault` semantics for `profile_error` (a pulse-stage error is
+/// preserved, never overwritten).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FastProfileReport<'a> {
+    pub trace_dir: String,
+    pub stage_waterfall: &'a StageWaterfall,
+    pub hotspots: Value,
+    pub live_python_hotpaths: Value,
+    pub python_stack_capture_requested: bool,
+    pub full_workload_observation: Option<Value>,
+    pub profile_error: Option<String>,
+    pub profile_wall_sec: Option<f64>,
+}
+
+impl FastProfileReport<'_> {
+    pub fn to_json(&self) -> Value {
+        let has_hotspots = self
+            .hotspots
+            .as_array()
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        let mut error = self.profile_error.clone();
+        if !has_hotspots && error.is_none() {
+            error = Some(NO_DEVICE_EVENTS_NOTE.to_string());
+        }
+        let mut v = json!({
+            "hotspots": self.hotspots,
+            "live_python_hotpaths": self.live_python_hotpaths,
+            "stage_waterfall": self.stage_waterfall.to_json(),
+            "trace_dir": self.trace_dir,
+            "python_stack_capture_requested": self.python_stack_capture_requested,
+            "full_workload_observation": self.full_workload_observation.clone().unwrap_or(Value::Null),
+            "profile_workload_scope": PROFILE_WORKLOAD_SCOPE,
+            "capture_status": if has_hotspots { "device_events_available" } else { "no_device_events" },
+            "profile_error": error,
+            "profile_wall_sec": self.profile_wall_sec,
+        });
+        if error.is_none() {
+            v.as_object_mut()
+                .expect("json! object")
+                .remove("profile_error");
+        }
+        if self.profile_wall_sec.is_none() {
+            v.as_object_mut()
+                .expect("json! object")
+                .remove("profile_wall_sec");
+        }
+        v
+    }
+}

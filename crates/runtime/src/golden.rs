@@ -28,16 +28,27 @@
 //! - `py_json_compact`/`py_repr` reproduce CPython `json.dumps` rendering
 //!   for the pack digest (sort_keys, `(',',':')`, ensure_ascii=False);
 //!   pack files are self-consistent within this port.
+//! - M2-B T4 (HIGH-2, hardened beyond upstream): reference packs are
+//!   externally anchored — `save_reference_pack` pins the payload digest in
+//!   a `<pack>.sha256` sidecar and `load_reference_pack` REQUIRES it
+//!   (self-attested packs rejected), and load bounds the tolerance triple
+//!   (exactly 3 finite values ≤ 10× the calibration floors). The in-file
+//!   digest remains a corruption check; the sidecar is the anchor an
+//!   attacker with run-dir write access can still rewrite (out-of-band
+//!   authenticity is M3+ territory — see the report/PORT_MAP note).
 
 use std::collections::BTreeSet;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rsi_governance::sha256_hex;
 use serde_json::{Value, json};
 
 use crate::seam::InferenceSeam;
+use crate::workspace::{
+    MAX_ARTIFACT_READ, MAX_PACK_READ, read_capped, read_text_capped, write_no_follow,
+};
 
 /// ValueError-equivalent carrying the exact upstream message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -356,6 +367,24 @@ pub fn run_golden_accuracy(
     if !allow_bf16_ulp {
         for (idx, (got, exp)) in all_tokens.iter().zip(state.tokens.iter()).enumerate() {
             if got != exp {
+                // M2-B T1 (MEDIUM-4): length mismatch first — upstream's
+                // `got[first_diff]` would IndexError on an empty/short
+                // candidate row (reachable with a max_new=0 pack); a typed
+                // rejection keeps the gate total. Documented deviation.
+                if got.len() != exp.len() {
+                    return Ok(GateOutcome {
+                        ok: false,
+                        reason: format!(
+                            "length mismatch at Golden #{idx} (len {} vs {})",
+                            got.len(),
+                            exp.len()
+                        ),
+                        tokens: all_tokens,
+                        packed_bytes,
+                    });
+                }
+                // Equal lengths and differing rows => a differing position
+                // exists; `position` cannot return None here.
                 let first_diff = got.iter().zip(exp).position(|(a, b)| a != b).unwrap_or(0);
                 return Ok(GateOutcome {
                     ok: false,
@@ -504,7 +533,8 @@ fn model_identity(model_path: &Path) -> Value {
             || name == "preprocessor_config.json"
             || name.ends_with(".index.json");
         if is_json && is_manifest {
-            if let Ok(bytes) = std::fs::read(&path) {
+            // M2-B T1 (MEDIUM-1): capped manifest read (operator model dir).
+            if let Ok(bytes) = read_capped(&path, MAX_ARTIFACT_READ) {
                 manifests.insert(name, json!(sha256_hex(&bytes)));
             }
         } else if name.ends_with(".safetensors") {
@@ -621,6 +651,30 @@ fn digest(value: &Value) -> String {
     sha256_hex(py_json_compact(value).as_bytes())
 }
 
+/// Canonical pack-payload digest (HIGH-2 note: the algorithm is public —
+/// anchoring strength comes from the save-time sidecar pin + load-time
+/// comparison, not secrecy). Exposed for save/verify parity and the
+/// anchoring regression tests.
+pub fn pack_payload_digest(payload: &Value) -> String {
+    digest(payload)
+}
+
+/// Sidecar digest-pin path for a reference pack (`<pack>.sha256`) — the
+/// external anchor written at save time (M2-B T4, HIGH-2).
+fn anchor_path_of(pack: &Path) -> PathBuf {
+    let mut name = pack.file_name().unwrap_or_default().to_os_string();
+    name.push(".sha256");
+    pack.with_file_name(name)
+}
+
+/// Sidecar pins are 64 hex chars; bound the read anyway (shared run dir).
+const MAX_ANCHOR_READ: u64 = 4096;
+
+/// Tolerance ceilings (M2-B T4, HIGH-2): 10× the calibration floor triple
+/// 0.025/0.095/0.025. A pack above these would make the Level-2 Δp screen
+/// a no-op (`div <= tol` always true) — the review's hard bound.
+const TOL_CEILINGS: (f64, f64, f64) = (0.25, 0.95, 0.25);
+
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn b64_encode(data: &[u8]) -> String {
@@ -658,9 +712,16 @@ fn b64_decode(s: &str) -> Result<Vec<u8>, GoldenError> {
         if c == '=' {
             break;
         }
+        // M2-B T1 (LOW-1): reject non-ASCII BEFORE the `u8` narrowing —
+        // `c as u8` truncation used to accept chars whose low byte lands in
+        // the alphabet ('Ł' U+0141 -> 0x41 'A'), diverging from upstream
+        // `b64decode(validate=True)` which rejects any non-alphabet char.
+        let Ok(byte) = u8::try_from(c) else {
+            return Err(GoldenError::new("Invalid base64 in reference pack"));
+        };
         let v = B64
             .iter()
-            .position(|&b| b == c as u8)
+            .position(|&b| b == byte)
             .ok_or_else(|| GoldenError::new("Invalid base64 in reference pack"))?;
         acc = (acc << 6) | v as u32;
         bits += 6;
@@ -720,7 +781,13 @@ pub fn save_reference_pack(
 
     let sha = digest(&Value::Object(payload.clone()));
     let document = json!({ "sha256": sha, "payload": payload });
-    std::fs::write(path, serde_json::to_string(&document)?)?;
+    // M2-B T1 (MEDIUM-2): symlink-resistant atomic write (run dir shared).
+    write_no_follow(path, serde_json::to_string(&document)?.as_bytes())?;
+    // M2-B T4 (HIGH-2): external digest anchor. The in-file `sha256` is
+    // self-attested (same attacker-writable file as the payload), so save
+    // also pins the digest in a sidecar the load path requires; an
+    // unanchored save is a self-attested save and fails closed.
+    write_no_follow(&anchor_path_of(path), sha.as_bytes())?;
     Ok(sha)
 }
 
@@ -739,15 +806,28 @@ fn numerical_reference_complete(inputs: &[Value], tokens: &[Value]) -> bool {
     })
 }
 
-/// `load_pack` (reference_pack.py:47-73) — verifies integrity, model
-/// identity and workload, then freezes the pack's reference into `state`.
-/// Returns the pack sha256. No recalibration ever happens here.
+/// `load_pack` (reference_pack.py:47-73) — verifies integrity, the external
+/// digest anchor, model identity and workload, then freezes the pack's
+/// reference into `state`. Returns the pack sha256. No recalibration ever
+/// happens here.
+///
+/// M2-B T4 (HIGH-2) hardening beyond upstream: the in-file `sha256` alone
+/// is self-attested (payload + digest in one attacker-writable file, public
+/// algorithm → tamper+recompute passes trivially), so the save-time sidecar
+/// pin `<pack>.sha256` is REQUIRED and compared against the recomputed
+/// digest; missing/mismatched pins are typed rejects. Tolerances are bounded
+/// at load (exactly 3 finite values per slot within `TOL_CEILINGS`).
+/// Residual trust note: an attacker with run-dir write access can rewrite
+/// the pin too — full authenticity needs an out-of-band anchor (M3+); the
+/// bounded tolerances + identity/workload pins keep the screen useful
+/// regardless.
 pub fn load_reference_pack(
     ctx: &PackContext<'_>,
     state: &mut GoldenState,
     path: &Path,
 ) -> Result<String, GoldenError> {
-    let text = std::fs::read_to_string(path)?;
+    // M2-B T1 (MEDIUM-1): stat-capped read before parsing (pack ≤ 64 MiB).
+    let text = read_text_capped(path, MAX_PACK_READ)?;
     let document: Value = serde_json::from_str(&text)
         .map_err(|_| GoldenError::new("Reference pack integrity/schema mismatch"))?;
     let data = document
@@ -762,6 +842,20 @@ pub fn load_reference_pack(
 
     if sha != digest(&data) || data.get("schema").and_then(Value::as_i64) != Some(1) {
         return Err(GoldenError::new("Reference pack integrity/schema mismatch"));
+    }
+    // External anchor (HIGH-2): refuse self-attested packs (no sidecar) and
+    // pins that do not match the recomputed payload digest.
+    let anchor = anchor_path_of(path);
+    let pin = match read_capped(&anchor, MAX_ANCHOR_READ) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_owned(),
+        Err(_) => {
+            return Err(GoldenError::new(
+                "Reference pack lacks external digest anchor (self-attested)",
+            ));
+        }
+    };
+    if pin != digest(&data) {
+        return Err(GoldenError::new("Reference pack digest anchor mismatch"));
     }
     if digest(&data["model_identity"]) != digest(&model_identity(ctx.model_path)) {
         return Err(GoldenError::new(
@@ -831,13 +925,38 @@ pub fn load_reference_pack(
         .map(b64_decode)
         .transpose()?
         .unwrap_or_default();
-    let tol_vals: Option<(f64, f64, f64)> = data["tolerances"].as_array().and_then(|tols| {
-        if tols.len() < 3 {
-            return None;
+    // M2-B T4 (HIGH-2): tolerances bounded at load — exactly 3 finite
+    // numbers, each within (0, ceiling] (10× the calibration floors;
+    // above them the Level-2 Δp screen is a no-op and a hostile pack
+    // disables the lossless check). Upstream unpacks exactly 3 values
+    // (`a, b, c = data['tolerances']`); a wrong shape is a typed reject,
+    // not a silent default. A MISSING key keeps the init defaults
+    // (documented deviation: upstream would KeyError).
+    if let Some(tols) = data["tolerances"].as_array() {
+        let ceilings = TOL_CEILINGS;
+        let vals: Option<(f64, f64, f64)> = if tols.len() == 3 {
+            match (tols[0].as_f64(), tols[1].as_f64(), tols[2].as_f64()) {
+                (Some(a), Some(b), Some(c)) => Some((a, b, c)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let in_bounds = vals.is_some_and(|(a, b, c)| {
+            a.is_finite()
+                && b.is_finite()
+                && c.is_finite()
+                && a > 0.0
+                && b > 0.0
+                && c > 0.0
+                && a <= ceilings.0
+                && b <= ceilings.1
+                && c <= ceilings.2
+        });
+        if !in_bounds {
+            return Err(GoldenError::new("Reference pack tolerances out of bounds"));
         }
-        Some((tols[0].as_f64()?, tols[1].as_f64()?, tols[2].as_f64()?))
-    });
-    if let Some((a, b, c)) = tol_vals {
+        let (a, b, c) = vals.expect("shape + bounds checked above");
         state.tol_mean_p_diff = a;
         state.tol_p95_p_diff = b;
         state.tol_w_kl = c;
@@ -890,9 +1009,10 @@ fn write_validation(
         "reference_pack_sha256": reference_pack_sha256,
         "scope": "frozen numerical screen; not end-task qualification",
     });
-    std::fs::write(
-        run_dir.join("reference_validation.json"),
-        serde_json::to_string_pretty(&doc)?,
+    // M2-B T1 (MEDIUM-2): symlink-resistant atomic write (shared run dir).
+    write_no_follow(
+        &run_dir.join("reference_validation.json"),
+        serde_json::to_string_pretty(&doc)?.as_bytes(),
     )?;
     Ok(())
 }
@@ -982,4 +1102,30 @@ pub fn lock_verified_golden_reference(
         }
     }
     save_reference_pack(ctx, state, &run_dir.join("reference_pack.json"))
+}
+
+// ---------------------------------------------------------------------------
+// M2-B T1 hardening unit tests (pass2-cross-crate LOW-1: b64 strictness)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn b64_decode_rejects_non_ascii_before_truncation() {
+        // LOW-1: `c as u8` truncation used to accept non-ASCII chars whose
+        // low byte lands in the alphabet ('Ł' U+0141 -> 0x41 'A'), diverging
+        // from upstream `b64decode(validate=True)`.
+        assert!(b64_decode("ŁQ==").is_err());
+        assert!(b64_decode("ĄQ==").is_err());
+        assert!(b64_decode("AŃB=").is_err());
+        // ASCII behavior unchanged (parity with b64_encode round-trip).
+        let cases: &[&[u8]] = &[b"ABC", b"A", b"", b"\x00\xff\x7f", b"hello, world!"];
+        for &data in cases {
+            let enc = b64_encode(data);
+            assert_eq!(b64_decode(&enc).unwrap(), data, "roundtrip {data:?}");
+        }
+        assert!(b64_decode("!!!!").is_err());
+    }
 }

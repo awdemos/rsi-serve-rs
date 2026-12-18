@@ -52,7 +52,7 @@ impl CostClass {
 /// Carried from the task-1 review: governance's `verify_write_acl` port does
 /// not enforce these, so the scheduler precheck (the M1 dispatch gate) does.
 ///
-/// HARDENED vs upstream `sandbox.py:636` — deliberate deviation:
+/// HARDENED vs upstream `sandbox.py:636` — deliberate deviation (pass 1):
 /// upstream's exact 6-key list blocks `LD_PRELOAD` but lets the equivalent
 /// loader/interpreter-hijack family through. The adversarial review
 /// (2026-12-17, HIGH-1) showed an LLM-proposed
@@ -67,25 +67,84 @@ impl CostClass {
 /// - `PYTHONHOME` / `PYTHONSTARTUP` / `PYTHONEXECUTABLE`: interpreter
 ///   startup/redirection hijack.
 ///
+/// HARDENED pass 2 (pass2-fix-verification N-4, 2026-12-17) — the proxy /
+/// TLS-interception / git family the first pass carried as a known gap:
+/// - `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY`: egress
+///   redirection + bypass control (`requests`/`urllib` honour every proxy
+///   var; interception of model fetches / API traffic);
+/// - `SSL_CERT_FILE` / `SSL_CERT_DIR` / `REQUESTS_CA_BUNDLE` /
+///   `CURL_CA_BUNDLE`: hostile trust anchors (MITM with a valid-looking
+///   cert chain);
+/// - `GIT_SSH_COMMAND` / `GIT_CONFIG_SYSTEM` / `GIT_CONFIG_GLOBAL`:
+///   arbitrary command execution / config rewrite on cold-restart checkouts
+///   and any git operation the engine performs.
+///
+/// Matching is case-insensitive on top of the trim (same N-4): CPython's
+/// proxy lookup lowercases the var name, so exact-case matching let
+/// `https_proxy` through; the `OPEN_RSI_` prefix test is case-insensitive
+/// too. Flipping to an allowlist remains the upstream-style endgame.
+///
 /// Skipped deliberately: `PYTHONNOUSERSITE` (harmless — only disables the
-/// user site-packages dir). Proxy/TLS-interception vars (`HTTPS_PROXY`,
-/// `SSL_CERT_FILE`, …) remain a known gap tracked separately; flipping to an
-/// allowlist is the upstream-style endgame.
-const FORBIDDEN_ENV: &[&str] = &[
+/// user site-packages dir).
+pub const FORBIDDEN_ENV: &[&str] = &[
     "CUDA_VISIBLE_DEVICES",
     "ASCEND_RT_VISIBLE_DEVICES",
     "HIP_VISIBLE_DEVICES",
     "PYTHONPATH",
     "PATH",
     "LD_PRELOAD",
-    // --- HARDENED additions (sec-hardening; see block above) ---
+    // --- HARDENED additions, pass 1 (sec-hardening; see block above) ---
     "LD_LIBRARY_PATH",
     "DYLD_LIBRARY_PATH",
     "DYLD_INSERT_LIBRARIES",
     "PYTHONHOME",
     "PYTHONSTARTUP",
     "PYTHONEXECUTABLE",
+    // --- HARDENED additions, pass 2 (proxy/TLS/git family, N-4) ---
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSH_COMMAND",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_GLOBAL",
 ];
+
+/// Shared protected-env fence (pass2-fix-verification N-3): ONE function
+/// backs BOTH gates — this module's dispatch precheck (step 2) and the team
+/// workflow's `validate_candidate` — so the repair loop rejects candidates
+/// touching the controller-protected env surface before submit instead of
+/// the agent learning about it at scheduler-reject time. No dep inversion:
+/// `rsi-team` already depends on `rsi-scheduler`, so the hardened list and
+/// matching rules live here and nowhere else.
+///
+/// Matching (HARDENED, see the [`FORBIDDEN_ENV`] block): keys are trimmed
+/// first (the task-3 padded-key bypass), then compared CASE-INSENSITIVELY
+/// against the denylist (N-4 — CPython's proxy lookup and git accept
+/// lowercase spellings, so exact-case matching was a bypass), plus the
+/// `OPEN_RSI_` controller-namespace prefix (also case-insensitive). The
+/// reject message keeps the upstream shape, rendering the RAW key via
+/// [`py_repr`] for CPython `{ek!r}` fidelity.
+pub fn protected_env_reject(
+    env_updates: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    for key in env_updates.keys() {
+        let k = key.trim();
+        if FORBIDDEN_ENV.iter().any(|f| k.eq_ignore_ascii_case(f))
+            || k.to_ascii_uppercase().starts_with("OPEN_RSI_")
+        {
+            return Some(format!(
+                "Environment variable {} is protected and cannot be modified",
+                py_repr(key)
+            ));
+        }
+    }
+    None
+}
 
 /// Result of the CPU precheck: enqueue with a cost class, or reject with the
 /// upstream-parity reason string (recorded as `precheck_reject`).
@@ -136,22 +195,15 @@ pub fn run_cpu_precheck(req: &PatchRequest) -> PrecheckDecision {
     }
 
     // 2. Protected environment keys (upstream `sandbox.py:636-640`).
-    //    Upstream: `str(ek).strip() in forbidden_env or str(ek).startswith("OPEN_RSI_")`
-    //    — the strip closes a whitespace-padding bypass on the forbidden set.
-    //    Parity judgment: upstream's prefix test runs on the RAW key (so
-    //    " OPEN_RSI_X" slips past upstream); we trim before the prefix check
-    //    too — the T3 review's suggested fix trims both, and a padded key in
-    //    the controller's own OPEN_RSI_ namespace is exactly what the gate
-    //    exists to stop. The message renders the RAW key (upstream `{ek!r}`),
-    //    via [`py_repr`] for CPython repr fidelity.
-    for key in req.env_updates.keys() {
-        let k = key.trim();
-        if FORBIDDEN_ENV.contains(&k) || k.starts_with("OPEN_RSI_") {
-            return PrecheckDecision::Reject(format!(
-                "Environment variable {} is protected and cannot be modified",
-                py_repr(key)
-            ));
-        }
+    //    Shared seam with the team workflow gate (N-3); the HARDENED
+    //    trim + case-insensitive matching and the upstream-parity message
+    //    are documented on [`protected_env_reject`]. Upstream ran the
+    //    `OPEN_RSI_` prefix test on the RAW key (so " OPEN_RSI_X" slips
+    //    past upstream); we trim before the prefix check too — a padded key
+    //    in the controller's own namespace is exactly what the gate exists
+    //    to stop (T3 review's suggested fix trims both).
+    if let Some(reason) = protected_env_reject(&req.env_updates) {
+        return PrecheckDecision::Reject(reason);
     }
 
     // 3. Native-extension ACL fence (sec-hardening, adversarial-review

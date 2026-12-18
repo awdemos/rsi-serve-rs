@@ -144,6 +144,18 @@ pub trait EngineAdapter: Send + Sync {
         false
     }
 
+    /// Upstream `getattr(eng, "_hook_supported", True) or
+    /// getattr(eng, "_vllm_control_enabled", False)` — whether the engine's
+    /// live control channel can accept hot actions (M2-B T4, T12 minor).
+    /// Default `true` mirrors the Python `_hook_supported` default so M1
+    /// implementors and the mock path stay source-compatible; adapters
+    /// without a live channel override with their real state. The nested
+    /// workflow's CPU preflight classifies with this flag (a dead channel
+    /// makes every candidate cold-restart).
+    fn hot_channel_active(&self) -> bool {
+        true
+    }
+
     /// Upstream `current_git_head` (hotswap.py:844-851): short HEAD, "" when
     /// the engine tree is unavailable.
     fn current_git_head(&self) -> String {
@@ -1088,6 +1100,12 @@ mod tests {
         assert_eq!(adapter.launch_cfg().unwrap()["tp"], Value::from(8));
         assert!(!adapter.current_git_head().is_empty());
         assert!(adapter.requires_structural_reload(&edit_req("p1"), None));
+
+        // M2-B T4 (T12 minor): the hook-channel flag defaults to `true`
+        // (the Python `_hook_supported` default) for every existing
+        // implementor — mock, fake worktree, trait-only adapters.
+        assert!(adapter.hot_channel_active());
+        assert!(MockEngineAdapter::new(tree()).hot_channel_active());
 
         let same = PatchRequest {
             launch_updates: {
