@@ -1263,7 +1263,13 @@ pub struct EngineLifecycle {
     pub ipc_weight_cache_blacklisted: bool,
     hook_supported: bool,
     server_dirty: bool,
-    kill: Box<dyn FnMut(u32, KillSignal) -> io::Result<()>>,
+    // M4 T18 ruling: the `+ Send` bound makes `EngineLifecycle` genuinely
+    // `Send` (every other field already is — `ProcHandle` via its
+    // `ProcInner: Send` supertrait), so the cli controller's
+    // `SendLifecycle` wrapper no longer needs an `unsafe impl Send`.
+    // Production installs the stateless `os_kill`; test overrides capture
+    // `Arc`/`Mutex` state, which is `Send`. Both call sites comply.
+    kill: Box<dyn FnMut(u32, KillSignal) -> io::Result<()> + Send>,
 }
 
 impl EngineLifecycle {
@@ -1293,8 +1299,12 @@ impl EngineLifecycle {
     }
 
     /// Replace the signal delivery used by `terminate_owned` (tests record
-    /// instead of killing).
-    pub fn with_kill(mut self, kill: Box<dyn FnMut(u32, KillSignal) -> io::Result<()>>) -> Self {
+    /// instead of killing). The hook must be `Send` (M4 T18): the cli
+    /// controller moves the lifecycle across threads behind a Mutex.
+    pub fn with_kill(
+        mut self,
+        kill: Box<dyn FnMut(u32, KillSignal) -> io::Result<()> + Send>,
+    ) -> Self {
         self.kill = kill;
         self
     }
