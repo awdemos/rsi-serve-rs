@@ -7,3 +7,8 @@ edition = "2024"
 [dependencies]
 axum = { workspace = true }
 tokio = { workspace = true, features = ["net"] }
+# M3 T2 (board JSON API): typed board schema + JSON serving. Both are
+# pre-existing workspace members/deps — no new external packages, the lock
+# only gains rsi-web dependency edges.
+rsi-board = { path = "../board" }
+serde_json = { workspace = true }
