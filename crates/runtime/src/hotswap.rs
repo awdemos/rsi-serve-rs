@@ -37,8 +37,8 @@ use rsi_governance::{PatchRequest, sha256_hex};
 use serde_json::{Map, Value, json};
 
 use crate::golden::{
-    GoldenError, GoldenState, PackAnchorStrength, PackContext,
-    lock_verified_golden_reference, lock_verified_golden_reference_anchored, run_golden_accuracy,
+    GoldenError, GoldenState, PackAnchorStrength, PackContext, lock_verified_golden_reference,
+    lock_verified_golden_reference_anchored, run_golden_accuracy,
 };
 use crate::hook_channel::{HookChannel, HookCmd};
 use crate::measurement::SpeedSample;

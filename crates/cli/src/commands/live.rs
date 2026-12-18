@@ -862,6 +862,15 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
             "[rsi-serve] WARNING: golden gate lock returned no anchor strength (unanchored lock)"
         ),
     }
+    // The journal-sink anchor (thread 2): pack sha + honest strength ride
+    // into every team runner's journal lines, stamped from the REAL
+    // per-round gate result; fail-closed when the gate is unanchored.
+    let gate_anchor = rsi_team::workflow::GateAnchor {
+        pack_sha: gate.pack_sha().to_owned(),
+        strength: gate
+            .anchor_strength()
+            .unwrap_or(PackAnchorStrength::WeakSidecar),
+    };
 
     // -- adapter + baseline ----------------------------------------------------
     let mut hs = HotSwapState::new(engine_dir.clone(), &ws.engine_kind);
@@ -990,6 +999,7 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
                 engine_dir: engine_dir.clone(),
                 hot_plugged,
                 explicit_files: vec![],
+                gate_anchor: Some(gate_anchor.clone()),
             })
         });
         match runner.run_round().await {

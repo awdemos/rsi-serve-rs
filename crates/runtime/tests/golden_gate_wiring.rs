@@ -27,8 +27,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rsi_governance::PatchRequest;
 use rsi_runtime::SpeedSample;
 use rsi_runtime::golden::{
-    GoldenInput, GoldenState, PackAnchorStrength, PackContext, WorkloadContract,
-    repo_anchor_dir, save_reference_pack,
+    GoldenInput, GoldenState, PackAnchorStrength, PackContext, WorkloadContract, repo_anchor_dir,
+    save_reference_pack,
 };
 use rsi_runtime::hook_channel::{HookChannel, HookCmd, ScriptedHookChannel};
 use rsi_runtime::hotswap::{
@@ -657,7 +657,10 @@ fn lock_anchored_load_without_pin_degrades_to_weak_sidecar_loudly() {
         Some(&anchor_dir),
     )
     .expect("weak-anchor lock must succeed (loudly)");
-    assert_eq!(gate.anchor_strength(), Some(PackAnchorStrength::WeakSidecar));
+    assert_eq!(
+        gate.anchor_strength(),
+        Some(PackAnchorStrength::WeakSidecar)
+    );
     let diag = gate.anchor_diagnostic().expect("weak diagnostic required");
     assert!(diag.contains("weak anchor"), "{diag}");
     assert!(diag.contains("out-of-band"), "{diag}");
