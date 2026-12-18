@@ -235,6 +235,29 @@ impl Harness {
         plan: &PlannedRound,
         explicit_files: Vec<String>,
     ) -> ParallelNestedWorkflowRunner<FixtureClient> {
+        self.runner_with(llm, plan, explicit_files, None)
+    }
+
+    /// The live-boot shape: a wired golden-gate anchor (pack sha + honest
+    /// strength) that the journal sink must stamp from the REAL per-round
+    /// gate result (M3 integration thread 2).
+    fn runner_with_gate_anchor(
+        &self,
+        llm: Arc<FixtureClient>,
+        plan: &PlannedRound,
+        explicit_files: Vec<String>,
+        gate_anchor: rsi_team::workflow::GateAnchor,
+    ) -> ParallelNestedWorkflowRunner<FixtureClient> {
+        self.runner_with(llm, plan, explicit_files, Some(gate_anchor))
+    }
+
+    fn runner_with(
+        &self,
+        llm: Arc<FixtureClient>,
+        plan: &PlannedRound,
+        explicit_files: Vec<String>,
+        gate_anchor: Option<rsi_team::workflow::GateAnchor>,
+    ) -> ParallelNestedWorkflowRunner<FixtureClient> {
         ParallelNestedWorkflowRunner::new(RunnerCfg {
             agent_id: plan.agent_id.clone(),
             role: plan.role.clone(),
@@ -247,6 +270,7 @@ impl Harness {
             engine_dir: self.engine_dir.clone(),
             hot_plugged: false,
             explicit_files,
+            gate_anchor,
         })
     }
 
@@ -536,6 +560,7 @@ async fn cuda_extension_rejected_for_role_without_allow_cuda_ext() {
         engine_dir: h.engine_dir.clone(),
         hot_plugged: false,
         explicit_files: vec![],
+        gate_anchor: None,
     });
 
     let outcome = runner.run_round().await.expect("blocked is not an error");
@@ -584,6 +609,7 @@ async fn cuda_extension_allowed_role_passes_the_workflow_gate() {
         engine_dir: h.engine_dir.clone(),
         hot_plugged: false,
         explicit_files: vec![],
+        gate_anchor: None,
     });
 
     let outcome = runner.run_round().await.expect("round must not error");
@@ -628,6 +654,7 @@ async fn env_fence_rejects_forbidden_env_updates_before_dispatch() {
         engine_dir: h.engine_dir.clone(),
         hot_plugged: false,
         explicit_files: vec![],
+        gate_anchor: None,
     });
 
     let outcome = runner.run_round().await.expect("blocked is not an error");
@@ -668,6 +695,7 @@ async fn env_fence_allows_harmless_env_updates_through_to_submit() {
         engine_dir: h.engine_dir.clone(),
         hot_plugged: false,
         explicit_files: vec![],
+        gate_anchor: None,
     });
 
     let outcome = runner.run_round().await.expect("round must not error");
@@ -769,6 +797,7 @@ async fn hostile_agent_id_cannot_escape_the_artifact_dir() {
         engine_dir: h.engine_dir.clone(),
         hot_plugged: false,
         explicit_files: vec![],
+        gate_anchor: None,
     });
 
     let outcome = runner.run_round().await.expect("abstain is not an error");
@@ -867,6 +896,7 @@ async fn duplicate_fingerprint_blocked_then_repaired() {
             engine_dir: h.engine_dir.clone(),
             hot_plugged: false,
             explicit_files: vec![],
+            gate_anchor: None,
         });
 
     let r1 = runner.run_round().await.expect("round 1 adopts");
@@ -1429,6 +1459,7 @@ async fn launch_only_proposal_targets_launch_scope() {
         engine_dir: h.engine_dir.clone(),
         hot_plugged: false,
         explicit_files: vec![],
+        gate_anchor: None,
     });
     // No fixture registered for this fingerprint -> mock default verdict is a
     // reject; the point is the request shape + non-abstain path.
@@ -1524,6 +1555,7 @@ async fn fast_eval_role_boundary_rejects_cold_proposal() {
         engine_dir: h.engine_dir.clone(),
         hot_plugged: false,
         explicit_files: vec![],
+        gate_anchor: None,
     });
 
     let outcome = runner.run_round().await.expect("blocked is not an error");
@@ -1567,6 +1599,7 @@ async fn topology_memory_coupling_rejected_at_preflight() {
         engine_dir: h.engine_dir.clone(),
         hot_plugged: false,
         explicit_files: vec![],
+        gate_anchor: None,
     });
 
     let outcome = runner.run_round().await.expect("blocked is not an error");
@@ -1679,6 +1712,7 @@ async fn pessimistic_cold_declaration_on_hot_change_is_not_blocked() {
         engine_dir: h.engine_dir.clone(),
         hot_plugged: false,
         explicit_files: vec![],
+        gate_anchor: None,
     });
 
     let outcome = runner.run_round().await.expect("round succeeds");
@@ -1787,6 +1821,7 @@ async fn fast_eval_role_boundary_uses_adapter_hot_channel_flag() {
         engine_dir: h.engine_dir.clone(),
         hot_plugged: false,
         explicit_files: vec![],
+        gate_anchor: None,
     });
 
     let outcome = runner.run_round().await.expect("blocked is not an error");
@@ -1834,6 +1869,7 @@ async fn fast_eval_role_boundary_passes_with_live_channel_adapter() {
         engine_dir: h.engine_dir.clone(),
         hot_plugged: false,
         explicit_files: vec![],
+        gate_anchor: None,
     });
 
     let outcome = runner.run_round().await.expect("round succeeds");
@@ -1842,5 +1878,136 @@ async fn fast_eval_role_boundary_passes_with_live_channel_adapter() {
         RoundKind::PreflightBlocked,
         "a live channel must not trigger the cold-channel blocker: {:?}",
         outcome.kind
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M3 integration thread 2 — LosslessStamp live-sink wiring (prereq-
+// httpseam-live-start concern 1 + prereq-runtime-carryovers §4): the
+// journal sink stamps lossless_verified/lossless_pack_sha from the REAL
+// gate result (the attempt verdict's parity flags) + the boot anchor, and
+// fails closed when the gate result or the anchor is absent. A
+// WeakSidecar anchor is NEVER logged as out-of-band.
+// ---------------------------------------------------------------------------
+
+const STAMP_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+fn anchor_of(strength: rsi_runtime::golden::PackAnchorStrength) -> rsi_team::workflow::GateAnchor {
+    rsi_team::workflow::GateAnchor {
+        pack_sha: STAMP_SHA.to_owned(),
+        strength,
+    }
+}
+
+#[tokio::test]
+async fn journal_stamp_carries_real_gate_result_when_anchor_wired() {
+    // Adopted round with the live-boot anchor wired: the journal line
+    // claims lossless verification ONLY because the verdict carried
+    // byte-exact + unit-test parity — and the honest OOB strength rides
+    // alongside (never downgraded/upgraded).
+    let mut h = Harness::new("stamp-oob", true);
+    h.plan_sequential(1);
+    let proposal = h.plan[0].proposal.clone();
+    let llm = llm_with(vec![proposal]);
+    let runner = h.runner_with_gate_anchor(
+        llm,
+        &h.plan[0],
+        vec![],
+        anchor_of(rsi_runtime::golden::PackAnchorStrength::OutOfBand),
+    );
+    let outcome = runner.run_round().await.expect("round succeeds");
+    assert_eq!(outcome.kind, RoundKind::Adopted);
+
+    let line = &h.journal_lines()[0];
+    assert_eq!(line["outcome"], "adopted");
+    assert_eq!(line["lossless_verified"], true);
+    assert_eq!(line["lossless_pack_sha"], STAMP_SHA);
+    assert_eq!(line["lossless_stamp_v"], 1);
+    assert_eq!(line["golden_anchor_strength"], "out_of_band");
+}
+
+#[tokio::test]
+async fn journal_stamp_fail_closed_without_gate_anchor() {
+    // No anchor wired (mock-engine shape): the line still appends with the
+    // additive stamp keys, but claims NOTHING — fail-closed default.
+    let mut h = Harness::new("stamp-noanchor", true);
+    h.plan_sequential(1);
+    let proposal = h.plan[0].proposal.clone();
+    let llm = llm_with(vec![proposal]);
+    let runner = h.runner(llm, &h.plan[0], vec![]);
+    let outcome = runner.run_round().await.expect("round succeeds");
+    assert_eq!(outcome.kind, RoundKind::Adopted);
+
+    let line = &h.journal_lines()[0];
+    assert_eq!(line["outcome"], "adopted");
+    assert_eq!(line["lossless_verified"], false);
+    assert!(line["lossless_pack_sha"].is_null());
+    assert_eq!(line["lossless_stamp_v"], 1);
+    assert!(
+        line.get("golden_anchor_strength").is_none(),
+        "no anchor wired -> no strength claim"
+    );
+}
+
+#[tokio::test]
+async fn journal_stamp_weak_sidecar_never_logged_out_of_band() {
+    // The honest-strength rule: a WeakSidecar anchor is stamped
+    // "weak_sidecar" — a consumer can never mistake it for a
+    // pinned out-of-band verification.
+    let mut h = Harness::new("stamp-weak", true);
+    h.plan_sequential(1);
+    let proposal = h.plan[0].proposal.clone();
+    let llm = llm_with(vec![proposal]);
+    let runner = h.runner_with_gate_anchor(
+        llm,
+        &h.plan[0],
+        vec![],
+        anchor_of(rsi_runtime::golden::PackAnchorStrength::WeakSidecar),
+    );
+    let outcome = runner.run_round().await.expect("round succeeds");
+    assert_eq!(outcome.kind, RoundKind::Adopted);
+
+    let line = &h.journal_lines()[0];
+    assert_eq!(line["outcome"], "adopted");
+    assert_eq!(line["lossless_verified"], true);
+    assert_eq!(line["lossless_pack_sha"], STAMP_SHA);
+    assert_eq!(line["golden_anchor_strength"], "weak_sidecar");
+}
+
+#[tokio::test]
+async fn journal_stamp_gate_failure_claims_nothing() {
+    // Anchor wired but the REAL gate result failed (parity flags false):
+    // the line claims nothing — a failing gate never carries a digest
+    // claim, and the strength tag rides only with a verified claim.
+    let mut h = Harness::new("stamp-gatefail", true);
+    let proposal = h.scenario.proposal_for(&h.roster[0].1, 0);
+    h.plan_single_with(
+        proposal.clone(),
+        MockEvalScript {
+            accepted: false,
+            byte_exact_passed: false,
+            unit_test_passed: false,
+            reject_reason: "Lossless accuracy gate failed: golden #0 diverged".to_owned(),
+            ..Default::default()
+        },
+    );
+    let llm = llm_with(vec![proposal]);
+    let runner = h.runner_with_gate_anchor(
+        llm,
+        &h.plan[0],
+        vec![],
+        anchor_of(rsi_runtime::golden::PackAnchorStrength::OutOfBand),
+    );
+    let outcome = runner.run_round().await.expect("round succeeds");
+    assert_eq!(outcome.kind, RoundKind::Rejected);
+
+    let line = &h.journal_lines()[0];
+    assert_eq!(line["outcome"], "rejected");
+    assert_eq!(line["lossless_verified"], false);
+    assert!(line["lossless_pack_sha"].is_null());
+    assert_eq!(line["lossless_stamp_v"], 1);
+    assert!(
+        line.get("golden_anchor_strength").is_none(),
+        "a failed gate claims nothing, strength included"
     );
 }

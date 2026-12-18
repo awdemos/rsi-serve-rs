@@ -34,12 +34,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rsi_board::LiveBoard;
+use rsi_board::{LiveBoard, LosslessStamp};
 use rsi_governance::{
     IMMUTABLE_LAUNCH_KEYS, PatchRequest, TargetDigest, build_target_digest, now_unix_ts,
     sandbox::check_cuda_ext_permission, verify_write_acl,
 };
 use rsi_llm::{LlmClient, LlmError};
+use rsi_runtime::golden::PackAnchorStrength;
 use rsi_scheduler::CentralScheduler;
 use serde_json::{Map, Value, json};
 
@@ -143,6 +144,41 @@ impl From<serde_json::Error> for WorkflowError {
     }
 }
 
+/// The boot-time golden-gate anchor fact the live journal sink stamps
+/// (M3 integration thread 2 — prereq-httpseam-live-start concern 1 +
+/// prereq-runtime-carryovers §4): the anchored reference-pack sha plus the
+/// HONEST anchor strength from `GoldenGate::lock`'s out-of-band delegation.
+///
+/// The journal line claims lossless verification only from the REAL
+/// per-round gate result (the attempt verdict's `byte_exact_passed` /
+/// `unit_test_passed` parity flags) — never from the anchor alone, never
+/// on hearsay; with no anchor wired the stamp is fail-closed
+/// [`LosslessStamp::not_verified`] (mock-engine runs keep their lines,
+/// apart from the additive stamp keys). The golden board schema is NOT
+/// touched — journal lines only.
+#[derive(Debug, Clone)]
+pub struct GateAnchor {
+    /// The anchored reference-pack sha256 (`GoldenGate::pack_sha`).
+    pub pack_sha: String,
+    /// The honest out-of-band anchor strength — a
+    /// [`PackAnchorStrength::WeakSidecar`] gate is NEVER logged as
+    /// out-of-band (the journal carries the tag verbatim).
+    pub strength: PackAnchorStrength,
+}
+
+impl GateAnchor {
+    /// The strength tag stamped on verified journal lines
+    /// (`golden_anchor_strength`): `"out_of_band"` / `"weak_sidecar"` —
+    /// never conflated.
+    #[must_use]
+    pub fn strength_str(&self) -> &'static str {
+        match self.strength {
+            PackAnchorStrength::OutOfBand => "out_of_band",
+            PackAnchorStrength::WeakSidecar => "weak_sidecar",
+        }
+    }
+}
+
 /// Everything one specialist runner needs (upstream constructor kwargs).
 pub struct RunnerCfg<L: LlmClient> {
     pub agent_id: String,
@@ -159,6 +195,10 @@ pub struct RunnerCfg<L: LlmClient> {
     /// Explicitly mounted source files for seed discovery (M1 has no
     /// profiler producer for the upstream hotpath/introspection channels).
     pub explicit_files: Vec<String>,
+    /// The live-boot golden-gate anchor for journal stamping (M3
+    /// integration thread 2); `None` = unanchored (mock-engine) — the
+    /// journal stamp then fails closed ([`LosslessStamp::not_verified`]).
+    pub gate_anchor: Option<GateAnchor>,
 }
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -177,6 +217,7 @@ pub struct ParallelNestedWorkflowRunner<L: LlmClient> {
     engine_dir: PathBuf,
     hot_plugged: bool,
     explicit_files: Vec<String>,
+    gate_anchor: Option<GateAnchor>,
     round: Mutex<u64>,
     digest_cache: Mutex<Option<(String, TargetDigest)>>,
     last_feedback: Mutex<String>,
@@ -196,6 +237,7 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
             engine_dir: cfg.engine_dir,
             hot_plugged: cfg.hot_plugged,
             explicit_files: cfg.explicit_files,
+            gate_anchor: cfg.gate_anchor,
             round: Mutex::new(0),
             digest_cache: Mutex::new(None),
             last_feedback: Mutex::new(String::new()),
@@ -1083,7 +1125,7 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
         request: Option<&PatchRequest>,
         verdict: Option<&rsi_governance::AttemptRecord>,
     ) -> Result<(), WorkflowError> {
-        let line = json!({
+        let mut line = json!({
             "ts": now_unix_ts(),
             "round": round,
             "agent_id": self.agent_id,
@@ -1093,8 +1135,31 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
             "request": request,
             "verdict": verdict,
         });
+        // M3 integration thread 2 — the live journal sink: the lossless
+        // stamp comes from the REAL gate result (the attempt verdict's
+        // parity flags) + the boot anchor, never from the anchor alone and
+        // never on hearsay. Fail-closed when either is absent (mock-engine
+        // runs: additive keys only, `lossless_verified: false`). The
+        // honest anchor-strength tag rides with a verified claim — a
+        // WeakSidecar gate is never logged as out-of-band.
+        let stamp = match (&self.gate_anchor, verdict) {
+            (Some(anchor), Some(rec)) if rec.accepted => {
+                let gate_passed = rec.byte_exact_passed && rec.unit_test_passed;
+                let lossless = LosslessStamp::from_gate_result(gate_passed, Some(&anchor.pack_sha));
+                if lossless.verified
+                    && let Value::Object(obj) = &mut line
+                {
+                    obj.insert(
+                        "golden_anchor_strength".to_owned(),
+                        json!(anchor.strength_str()),
+                    );
+                }
+                lossless
+            }
+            _ => LosslessStamp::not_verified(),
+        };
         self.board
-            .append_journal_line(&line)
+            .append_stamped_journal_line(&line, &stamp)
             .map_err(|e| WorkflowError::Io(std::io::Error::other(e.to_string())))
     }
 }

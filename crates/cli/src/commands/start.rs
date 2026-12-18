@@ -593,6 +593,7 @@ async fn execute(args: &StartArgs) -> Result<()> {
                 engine_dir: engine_dir.clone(),
                 hot_plugged: false,
                 explicit_files: vec![scenario.anchor_file(role).to_string()],
+                gate_anchor: None,
             })
         });
         match runner.run_round().await {
