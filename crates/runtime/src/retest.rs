@@ -481,13 +481,14 @@ pub fn run_replay(
     }
     // :85-86 — output identity first (upstream writes validator.pid before
     // any source check, so even a rejected run leaves a failed status).
+    // No-follow publish (M3 adv-review residue; the output dir is
+    // operator-chosen and often shared) — bytes identical to the old write.
     std::fs::create_dir_all(output_dir)
         .map_err(|e| RetestError::new("RuntimeError", e.to_string()))?;
-    std::fs::write(
-        output_dir.join("validator.pid"),
-        format!("{}\n", std::process::id()),
-    )
-    .map_err(|e| RetestError::new("RuntimeError", e.to_string()))?;
+    let pid_path = output_dir.join("validator.pid");
+    let pid_text = format!("{}\n", std::process::id());
+    write_no_follow(&pid_path, pid_text.as_bytes())
+        .map_err(|e| RetestError::new("RuntimeError", e.to_string()))?;
     let candidate_launch = match replay_preconditions(source, output_dir) {
         Ok(v) => v,
         Err(err) => {
