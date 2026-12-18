@@ -1,0 +1,465 @@
+{
+ "clusters": [
+  {
+   "accepted_commits": [
+    {
+     "after_tok_s": 2021.5,
+     "gpu_eval_sec": 49.8,
+     "mode": "tier3_cached",
+     "role": "global_coordinator",
+     "scope": "topology::tp4_dp2_data_parallel_attn",
+     "seq_id": 4,
+     "speedup_pct": 89.0
+    },
+    {
+     "after_tok_s": 3583.2,
+     "gpu_eval_sec": 24.6,
+     "mode": "hot_graph",
+     "role": "spec_graph",
+     "scope": "speculative::multi_step_verify_cuda_graph",
+     "seq_id": 11,
+     "speedup_pct": 77.25
+    },
+    {
+     "after_tok_s": 4941.6,
+     "gpu_eval_sec": 22.9,
+     "mode": "hot_code",
+     "role": "kernel_attn",
+     "scope": "srt/speculative/eagle_utils.py::memoize_verify_idx",
+     "seq_id": 18,
+     "speedup_pct": 37.91
+    },
+    {
+     "after_tok_s": 4995.0,
+     "gpu_eval_sec": 17.8,
+     "mode": "hot_sched",
+     "role": "schedule",
+     "scope": "scheduler::chunked_prefill_16384_token_budget",
+     "seq_id": 27,
+     "speedup_pct": 1.08
+    },
+    {
+     "after_tok_s": 5059.3,
+     "gpu_eval_sec": 18.1,
+     "mode": "hot_sched",
+     "role": "global_coordinator",
+     "scope": "scheduler::dp_prefix_affinity_admission",
+     "seq_id": 34,
+     "speedup_pct": 1.29
+    }
+   ],
+   "accepted_count": 5,
+   "agents": [
+    {
+     "accepts": 0,
+     "agent_id": "agent_comm_compile",
+     "completion_tokens": 9800,
+     "detail": "Queued custom NVLS symmetric all-reduce threshold patch",
+     "llm_tok_s": 57.1,
+     "prompt_tokens": 64000,
+     "rejects": 4,
+     "role": "comm_compile",
+     "stage": "5/6_queued_sjf",
+     "state": "queued"
+    },
+    {
+     "accepts": 2,
+     "agent_id": "agent_coordinator",
+     "completion_tokens": 18400,
+     "detail": "Evaluating DP2xTP4 KV headroom & chunked prefill synergy",
+     "llm_tok_s": 58.2,
+     "prompt_tokens": 112000,
+     "rejects": 6,
+     "role": "global_coordinator",
+     "stage": "2/6_analyze",
+     "state": "working"
+    },
+    {
+     "accepts": 1,
+     "agent_id": "agent_kernel_attn",
+     "completion_tokens": 24100,
+     "detail": "Tier-2 hot-swapping fused speculative verify mask kernel",
+     "llm_tok_s": 61.5,
+     "prompt_tokens": 148000,
+     "rejects": 9,
+     "role": "kernel_attn",
+     "stage": "testing_on_gpu",
+     "state": "gpu_eval"
+    },
+    {
+     "accepts": 1,
+     "agent_id": "agent_schedule",
+     "completion_tokens": 12600,
+     "detail": "Queued Tier-1 live policy refresh for prefill token budget (18.3s est.)",
+     "llm_tok_s": 59.0,
+     "prompt_tokens": 82000,
+     "rejects": 4,
+     "role": "schedule",
+     "stage": "5/6_queued_sjf",
+     "state": "queued"
+    },
+    {
+     "accepts": 1,
+     "agent_id": "agent_spec_graph",
+     "completion_tokens": 21900,
+     "detail": "Expanding CUDA Graph batch buckets [1..64] for multi-step draft verify",
+     "llm_tok_s": 54.7,
+     "prompt_tokens": 131000,
+     "rejects": 8,
+     "role": "spec_graph",
+     "stage": "3/6_implement",
+     "state": "working"
+    }
+   ],
+   "baseline_tok_s": 1069.6,
+   "best_tok_s": 5059.3,
+   "card": "8x NVIDIA H800 (80GB HBM3 \u00b7 SGLang RSI-Adapted)",
+   "engine": "RSI-Adapted Engine",
+   "eval_agents": 1,
+   "gain_pct": 373.01,
+   "gpu_lock": {
+    "holder": "agent_kernel_attn",
+    "locked": true,
+    "stage": "Tier-2 Graph Hot-Swap & E2E \u0394p Gate",
+    "target_scope": "sglang/srt/layers/attention/flashinfer_backend.py"
+   },
+   "host": "local",
+   "hw": {
+    "avg_util_pct": 68.4,
+    "count": 8,
+    "devices": [
+     {
+      "id": 0,
+      "mem_total_mb": 81920.0,
+      "mem_used_mb": 64200.0,
+      "util": 72.0
+     },
+     {
+      "id": 1,
+      "mem_total_mb": 81920.0,
+      "mem_used_mb": 64200.0,
+      "util": 72.0
+     },
+     {
+      "id": 2,
+      "mem_total_mb": 81920.0,
+      "mem_used_mb": 64200.0,
+      "util": 72.0
+     },
+     {
+      "id": 3,
+      "mem_total_mb": 81920.0,
+      "mem_used_mb": 64200.0,
+      "util": 72.0
+     },
+     {
+      "id": 4,
+      "mem_total_mb": 81920.0,
+      "mem_used_mb": 64200.0,
+      "util": 65.0
+     },
+     {
+      "id": 5,
+      "mem_total_mb": 81920.0,
+      "mem_used_mb": 64200.0,
+      "util": 65.0
+     },
+     {
+      "id": 6,
+      "mem_total_mb": 81920.0,
+      "mem_used_mb": 64200.0,
+      "util": 65.0
+     },
+     {
+      "id": 7,
+      "mem_total_mb": 81920.0,
+      "mem_used_mb": 64200.0,
+      "util": 65.0
+     }
+    ],
+    "max_util_pct": 72.0,
+    "mem_total_gb": 640.0,
+    "mem_used_gb": 501.6,
+    "vendor": "nvidia"
+   },
+   "id": "run-x",
+   "label": "run-x",
+   "llm_telemetry": {
+    "kv_usage_pct": 31.2,
+    "max_running_reqs": 32,
+    "model": "deepseek-chat",
+    "running_reqs": 4,
+    "server_gen_tok_s": 218.4,
+    "total_calls": 64,
+    "waiting_reqs": 0
+   },
+   "log_tail": [],
+   "median_hot_eval_s": 19.4,
+   "model": "Qwen-27B",
+   "no_ready_sec": 0.0,
+   "ready_q_depth": 2,
+   "recent_rejects": [
+    {
+     "gpu_eval_sec": 0.01,
+     "reason": "Pre-GPU Zero-Trust Block: modification outside editable engine surface rejected in 10ms",
+     "role": "kernel_attn",
+     "seq_id": 29
+    },
+    {
+     "gpu_eval_sec": 2.1,
+     "reason": "E2E Lossless Fidelity Gate: mean \u0394p=0.0182 > calibrated floor 0.0025 -> instant atomic rollback",
+     "role": "spec_graph",
+     "seq_id": 31
+    },
+    {
+     "gpu_eval_sec": 19.4,
+     "reason": "Throughput 5012.4 tok/s (-0.93% vs 5059.3 frontier) -> transactional symbol revert",
+     "role": "comm_compile",
+     "seq_id": 35
+    }
+   ],
+   "rejected_count": 3,
+   "run_dir": "/x/run-x",
+   "sched_busy_pct": 38.8,
+   "sol_pct": 84.6,
+   "sol_tok_s": 5980.0,
+   "speedup_mult": 4.73,
+   "started_ts": 1797260315.4615874,
+   "status": "running",
+   "stop_reason": "",
+   "total_agents": 5,
+   "trajectory": [
+    {
+     "label": "Baseline (1.00x)",
+     "t_min": 0.0,
+     "tok_s": 1069.6
+    },
+    {
+     "label": "#4 global_coordinator (+89.0%)",
+     "t_min": 7.2,
+     "tok_s": 2021.5
+    },
+    {
+     "label": "#11 spec_graph (+77.25%)",
+     "t_min": 11.0,
+     "tok_s": 3583.2
+    },
+    {
+     "label": "#18 kernel_attn (+37.91%)",
+     "t_min": 14.9,
+     "tok_s": 4941.6
+    },
+    {
+     "label": "#27 schedule (+1.08%)",
+     "t_min": 21.83,
+     "tok_s": 4995.0
+    },
+    {
+     "label": "#34 global_coordinator (+1.29%)",
+     "t_min": 26.5,
+     "tok_s": 5059.3
+    }
+   ],
+   "updated_ts": 1765929600.5,
+   "wall_sec": 1680.0,
+   "workflow_evolution": {
+    "dead_symbols_count": 2,
+    "fleet_events": [
+     {
+      "agent_id": "agent_kernel_norm",
+      "op": "-prune",
+      "reason": "RMSNorm share dropped <2.1%",
+      "role": "kernel_norm",
+      "ts": 1797260935.4615874
+     },
+     {
+      "agent_id": "agent_schedule",
+      "op": "+spawn",
+      "reason": "Prefill queue contention rose to 28%",
+      "role": "schedule",
+      "ts": 1797260940.4615874
+     },
+     {
+      "agent_id": "agent_comm_compile",
+      "op": "+spawn",
+      "reason": "AllReduce share rose to 24%",
+      "role": "comm_compile",
+      "ts": 1797261295.4615874
+     }
+    ],
+    "generation": 4,
+    "mode": "adaptive_dual_loop"
+   },
+   "working_agents": 5
+  }
+ ],
+ "last_poll_ts": 1765929600.5,
+ "poll_count": 1,
+ "report_benchmarks": [
+  {
+   "base": "0.50 QPS",
+   "best": "9.60 QPS",
+   "busy_pct": 57.0,
+   "cluster": "16\u00d7 Ascend 950DT",
+   "engine": "vLLM-Ascend",
+   "eval_s": 28.4,
+   "fidelity": "100% Lossless",
+   "model": "Qwen-VL (40K Multimodal Agent)",
+   "mult": 19.2,
+   "regime": "Long-Horizon (From Scratch)"
+  },
+  {
+   "base": "1069.6 tok/s",
+   "best": "5059.3 tok/s",
+   "busy_pct": 38.8,
+   "cluster": "8\u00d7 NVIDIA H800",
+   "engine": "SGLang",
+   "eval_s": 23.9,
+   "fidelity": "\u0394p = 0.0000",
+   "model": "Qwen-27B",
+   "mult": 4.73,
+   "regime": "Online Serving (Controlled)"
+  },
+  {
+   "base": "96.3 tok/s",
+   "best": "429.7 tok/s",
+   "busy_pct": 45.0,
+   "cluster": "16\u00d7 Ascend 910C",
+   "engine": "vLLM-Ascend",
+   "eval_s": 31.2,
+   "fidelity": "\u0394p = 0.0149 (Pass)",
+   "model": "DS-V4.1 (685B)",
+   "mult": 4.46,
+   "regime": "Batch Throughput"
+  },
+  {
+   "base": "1125.9 tok/s",
+   "best": "4605.9 tok/s",
+   "busy_pct": 68.4,
+   "cluster": "8\u00d7 GPU-HM",
+   "engine": "SGLang",
+   "eval_s": 24.5,
+   "fidelity": "\u0394p = 0.0000",
+   "model": "DS-V4.1 (685B)",
+   "mult": 4.1,
+   "regime": "Batch Throughput"
+  },
+  {
+   "base": "85.1 tok/s",
+   "best": "228.8 / 256.3 tok/s",
+   "busy_pct": 46.8,
+   "cluster": "16\u00d7 Ascend 910C",
+   "engine": "vLLM-Ascend",
+   "eval_s": 27.1,
+   "fidelity": "Lossless Pass",
+   "model": "DS-V4.1 (685B)",
+   "mult": 2.69,
+   "regime": "Online Serving (Controlled 5h / 24h)"
+  },
+  {
+   "base": "943.0 tok/s",
+   "best": "2294.0 tok/s",
+   "busy_pct": 61.5,
+   "cluster": "8\u00d7 GPU-HM",
+   "engine": "SGLang",
+   "eval_s": 24.1,
+   "fidelity": "\u0394p = 0.0000",
+   "model": "DS-V4.1 (476-Round)",
+   "mult": 2.43,
+   "regime": "Long-Horizon Online"
+  },
+  {
+   "base": "1436.6 tok/s",
+   "best": "2742.9 tok/s",
+   "busy_pct": 96.3,
+   "cluster": "8\u00d7 NVIDIA H800",
+   "engine": "SGLang",
+   "eval_s": 21.6,
+   "fidelity": "\u0394p = 0.0000",
+   "model": "Qwen-Next",
+   "mult": 1.91,
+   "regime": "Online Serving (Controlled)"
+  },
+  {
+   "base": "1.68 QPS",
+   "best": "2.93 QPS",
+   "busy_pct": 54.2,
+   "cluster": "8\u00d7 NVIDIA H800",
+   "engine": "SGLang",
+   "eval_s": 25.0,
+   "fidelity": "\u0394p = 0.0000",
+   "model": "Qwen-Flash (200-Round)",
+   "mult": 1.74,
+   "regime": "Long-Horizon Multimodal"
+  },
+  {
+   "base": "1612.1 tok/s",
+   "best": "2353.4 tok/s",
+   "busy_pct": 62.9,
+   "cluster": "16\u00d7 Ascend 950DT",
+   "engine": "vLLM-Ascend",
+   "eval_s": 28.0,
+   "fidelity": "\u0394p = 0.0000",
+   "model": "Qwen-VL",
+   "mult": 1.46,
+   "regime": "Batch Throughput"
+  },
+  {
+   "base": "717.8 tok/s",
+   "best": "949.2 tok/s",
+   "busy_pct": 31.5,
+   "cluster": "4\u00d7 NVIDIA H20",
+   "engine": "SGLang",
+   "eval_s": 27.4,
+   "fidelity": "\u0394p = 0.0000",
+   "model": "Hy4-Flash",
+   "mult": 1.32,
+   "regime": "Online Serving (Controlled)"
+  },
+  {
+   "base": "991.1 tok/s",
+   "best": "1294.7 tok/s",
+   "busy_pct": 17.1,
+   "cluster": "8\u00d7 NVIDIA H800",
+   "engine": "vLLM",
+   "eval_s": 26.2,
+   "fidelity": "\u0394p = 0.0000",
+   "model": "Qwen-27B",
+   "mult": 1.31,
+   "regime": "Online Serving (Controlled)"
+  },
+  {
+   "base": "709.5 tok/s",
+   "best": "898.6 tok/s",
+   "busy_pct": 70.3,
+   "cluster": "8\u00d7 NVIDIA H20",
+   "engine": "SGLang",
+   "eval_s": 29.4,
+   "fidelity": "\u0394p = 0.0000",
+   "model": "DS-V4.1 (685B)",
+   "mult": 1.27,
+   "regime": "Online Serving (Controlled)"
+  }
+ ],
+ "server_ts": 1765929600.5,
+ "summary": {
+  "active_clusters": 1,
+  "avg_hw_util_pct": 68.4,
+  "avg_sched_util_pct": 38.8,
+  "llm_backend": {
+   "kv_usage_pct": 31.2,
+   "max_running_reqs": 32,
+   "model": "deepseek-chat",
+   "running_reqs": 4,
+   "server_gen_tok_s": 218.4,
+   "total_calls": 64,
+   "waiting_reqs": 0
+  },
+  "peak_live_mult": 4.73,
+  "peak_report_mult": 19.2,
+  "total_accelerators": 8,
+  "total_agents": 5,
+  "total_clusters": 1,
+  "working_agents": 5
+ }
+}
