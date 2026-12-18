@@ -10,6 +10,7 @@ pub mod golden;
 mod hardware;
 pub mod hook_channel;
 pub mod hotswap;
+pub mod investigator;
 pub mod launch_cfg;
 pub mod lifecycle;
 mod measurement;
@@ -69,6 +70,14 @@ pub use hotswap::{
     DEFAULT_MIN_GAIN_PCT, GoldenGate, GoldenGateMeasurements, HotSwapState,
     TransactionMeasurements, TransactionResult, UnitTestReport, WarmupKind, WarmupSpec,
     apply_verify_and_commit_or_revert,
+};
+pub use investigator::{
+    ALLOWED_TOOLS, CliLauncher, CliRunFailure, CliRunOutput, EXTENSION_INCREMENT_SEC,
+    EXTENSION_INCREMENT_STEPS, ExternalCLIInvestigator, HARD_CAP_SEC, HARD_CAP_STEPS,
+    InvestigateRequest, InvestigationBudget, InvestigationToolbox, InvestigatorBackend,
+    InvestigatorError, MAX_ZERO_INFO_STREAK, MicroProbe, NativeReActInvestigator, RealCliLauncher,
+    RealSteadyClock, SOFT_BUDGET_SEC, SOFT_BUDGET_STEPS, SteadyClock, StepRunner, TaskNotesManager,
+    TokenUsage, ToolOutput, sanitize_untrusted_text, tool_arguments,
 };
 pub use launch_cfg::{LaunchCfg, LaunchDerivation, build_default_launch_cfg};
 pub use lifecycle::{
