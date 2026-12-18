@@ -15,7 +15,7 @@ read-only reference and is never modified from here.
 
 ```bash
 cargo build --release
-./scripts/check.sh                                # fmt + clippy -D warnings + 664 tests
+./scripts/check.sh                                # fmt + clippy -D warnings + 864 tests
 cargo run -q -p rsi-serve -- doctor --json        # preflight; read recommended_mode
 cargo run -q -p rsi-serve -- doctor --json --check-api   # M2: live API probe (tri-state reachable)
 cargo run -q -p rsi-serve -- demo --once          # 0-GPU demo -> runs/latest/shared_board.json
@@ -28,7 +28,7 @@ cargo run -q -p rsi-serve -- stop                 # M2: SIGTERM daemon, wait, cl
 Note the package name: the binary crate is **`rsi-serve`** (not `cli`), so `-p rsi-serve`
 is correct everywhere.
 
-## Status — M0 + M1 + M2 + M2-B complete (of M0–M4)
+## Status — M0 + M1 + M2 + M2-B + M3 complete (of M0–M4)
 
 | Milestone | Scope (from spec) | Status |
 |---|---|---|
@@ -36,7 +36,7 @@ is correct everywhere.
 | **M1** inner loop | governance + scheduler + llm + team + nested workflow, Mock engine adapter, full trial lifecycle offline | ✅ done (`m1-inner-loop`, Tasks 1–6; gates green, 207/207 workspace tests) |
 | **M2** runtime | real `EngineAdapter`s, worktree snapshot, hot-swap routing, lossless gate, lifecycle (end-to-end needs a GPU pod) | ✅ done (`m2-core`, Tasks 1–12; gates green, 465/465 workspace tests; all reviews approved) — runtime core verified at stub level on this 0-GPU host; live-engine E2E waits for a GPU pod (spec resolution #3) |
 | **M2-B** wiring + hardening endgame | golden-gate production wiring, real hook channel, retest/quality_retest, remaining runtime modules, CLI/daemon closeout, spark verification | ✅ done (`m2b`, Tasks 1–9; gates green, 664/664 workspace tests; spark GB10 probe PASS) — [docs/PORT_MAP.md §6.5](docs/PORT_MAP.md); open items re-pinned to M3 |
-| **M3** evolution + observability | outer loop, skills KB, TUI, web, `evolve` | planned — stub: [docs/superpowers/plans/2026-12-17-m3-plan.md](docs/superpowers/plans/2026-12-17-m3-plan.md) |
+| **M3** evolution + observability | outer loop, skills KB, web observatory, `evolve`, live-engine start | ✅ done (`m3`, T1–T7 + 6 prereq/gap clusters; gates green, 864/864 workspace tests) — [docs/PORT_MAP.md §6.6](docs/PORT_MAP.md); `rsi-tui` kanban re-pinned to M4 |
 | **M4** parity hardening | test-intent port, journal + `replay`, `cargo vendor` (air-gap), `ablation` subcommand, docs hardening | planned |
 
 ### New in M2
@@ -80,16 +80,47 @@ is correct everywhere.
   demo, mock lifecycle, stop (evidence:
   `.superpowers/sdd/2026-12-17-m2b/task-t8-spark-probe.md`).
 
+### New in M3
+
+- **Web observatory** — loopback-only axum server (`rsi-web`): constant-time token
+  auth, Host/Origin loopback gate, request/served body caps, and the upstream
+  `observatory.html` vendored byte-identical (sha256-pinned) and served with zero
+  server-side substitution under a hash-only page CSP (no `unsafe-inline`) as a
+  compensating sandbox. Note: the `rsi-serve web` CLI subcommand is still an exit-2
+  stub — the crate is complete and tested; CLI wiring is deferred.
+- **Board JSON API** — read-only `GET /api/board` (+ `/api/status` alias) serving the
+  typed 35-key `SharedBoard` view; fixed 503 bodies, symlink refusal, GET-only.
+- **KB experience store** — `rsi-evolution::kb` mirroring `skills_kb.py` (JSONL
+  ledger + byte-exact `build_role_context`), with prompt-injection containment:
+  sanitize-before-persist, provenance fields, bounded/re-sanitized read side.
+- **`evolve` outer loop** — `outer_evolution.py` parity (Pareto gate + monotonic
+  rollback, trajectory summarize, scoped-rules distill) with a KB-fed auditor prompt;
+  CLI `evolve --run-dir [--kb-dir] [--scenario-id] [--llm-audit]` (LLM audit loud
+  until an `AuditorLlm` client is wired).
+- **Live-engine start** — bare `start` (no `--mock-engine`) now runs the real flow:
+  fail-closed preflight in upstream order, engine boot, generation-bound hook channel,
+  `HttpSeam` inference, anchored golden gate, real-LLM rounds. Needs `--model`,
+  `--reference-pack`, and a serving engine (GPU pod).
+- **1P1D + vLLM hook channels** — prefill/decode fan-out and the vLLM `_vllm_control`
+  channel behind a transport seam (SSH legs typed-not-available pending live wiring).
+- **`compare.py` port** — matched-budget Latin-square arm comparison in
+  `rsi-runtime::compare`, parity-verified against read-only upstream execution.
+- **Out-of-band reference-pack anchoring** — pin under `<repo_root>/.redrsi/anchors`;
+  mismatch = hard reject, missing pin = loud `WeakSidecar` (never silent), honest
+  anchor-strength stamping in the journal.
+
 ### CLI subcommands (10 total — `crates/cli/src/main.rs`)
 
 | Subcommand | Status |
 |---|---|
 | `doctor` | ✅ M0 + M2 — golden-schema parity vs `fixtures/doctor_golden.json`; `--check-api` live probe (tri-state) |
 | `demo` | ✅ M0 — synthetic board, strict parity vs `fixtures/board_golden.json` |
-| `start` | ✅ M1 + M2 + M2-B — offline lifecycle via `--mock-engine --rounds N`; `--daemon` detach + signals; accelerator lease in ALL start modes (M2-B T3; contended start → exit 1, exact rejection). Without `--mock-engine`: exit 2, live-engine start needs M3 + GPU pod |
+| `start` | ✅ M1 + M2 + M2-B + M3 — offline lifecycle via `--mock-engine --rounds N`; `--daemon` detach + signals; accelerator lease in ALL start modes (M2-B T3; contended start → exit 1, exact rejection). Without `--mock-engine`: live-engine flow (M3) — fail-closed preflight, needs `--model` + `--reference-pack` + serving engine (GPU pod) |
 | `stop` | ✅ M2 + M2-B — SIGTERM + pidfile cleanup + flock-release verify; identity-verified pidfile/argv needle |
 | `tui` | ✅ M2 — pure board reader (`--once` / interval) |
-| `web`, `evolve`, `prepare-engine`, `add-agent`, `replay` | ⏳ stubs — exit 2 with `not implemented` (`web`/`evolve` land in M3) |
+| `evolve` | ✅ M3 — outer-loop distillation over a finished run: `--run-dir` (default `runs/latest`), `--kb-dir`, `--scenario-id`, `--llm-audit` (loud until an `AuditorLlm` client is wired) |
+| `web` | ⏳ stub — exit 2 with `not implemented`; the `rsi-web` server crate is complete + tested (M3 T1–T3), CLI wiring deferred |
+| `prepare-engine`, `add-agent`, `replay` | ⏳ stubs — exit 2 with `not implemented` |
 
 (`ablation` is a planned M4 subcommand, not yet in the enum; until then `doctor`
 recommends the upstream Python harness for 3-way ablation.)
@@ -100,20 +131,22 @@ recommends the upstream Python harness for 3-way ablation.)
 |---|---|
 | `rsi-board` | ✅ M0 + M1 — typed `SharedBoard` (35 golden keys), atomic writes, `runs/latest`; M1 adds `live.rs` `LiveBoard` (mutex-serialized claims/journal/finalize, proven under 4-agent concurrency) |
 | `rsi-parity` | ✅ M0 — `assert_schema_match` + `load_fixture`; golden fixtures in `fixtures/` |
-| `rsi-runtime` | ✅ M0 + M2 + M2-B — M0 probes; M2: taxonomy + tables, measurement gate, golden lossless gate + `HttpSeam`, hotswap transaction, workspace + launch_cfg, lifecycle + spawner, ownership, ablation seam; M2-B: golden-gate accept wiring + pack anchoring, real hook channel, retest/quality_retest, async_benchmark/profiling/operator_probe/device_observer/deliverable, IO hardening |
-| `rsi-serve` (bin) | ✅ M0–M2 — `doctor` (+`--check-api` probe) + `demo` + `start` (mock, `--daemon`) + `stop` + `tui`; 5 stubs |
+| `rsi-runtime` | ✅ M0 + M2 + M2-B + M3 — M0 probes; M2: taxonomy + tables, measurement gate, golden lossless gate + `HttpSeam`, hotswap transaction, workspace + launch_cfg, lifecycle + spawner, ownership, ablation seam; M2-B: golden-gate accept wiring + pack anchoring, real hook channel, retest/quality_retest, async_benchmark/profiling/operator_probe/device_observer/deliverable, IO hardening; M3: out-of-band pack anchoring + gate delegation, `HttpSeam::from_config`, 1P1D/vLLM hook channels, compare port, gzip traces, `verify_vllm_workers` fix + sitecustomize sweep |
+| `rsi-serve` (bin) | ✅ M0–M3 — `doctor` (+`--check-api` probe) + `demo` + `start` (mock `--daemon` + live-engine) + `stop` + `tui` + `evolve`; 4 stubs (`web`, `prepare-engine`, `add-agent`, `replay`) |
 | `rsi-governance` | ✅ M1 — contracts/roofline/sandbox/ast_digest (T1–T2; fingerprints + ACL globs byte-parity vs CPython) |
 | `rsi-scheduler` | ✅ M1 — SJF + aging + CPU precheck (T3; parity fixes in `4e16575`) |
 | `rsi-llm` | ✅ M1 — OpenAI-compatible client + proposal extractor (T4; 30/30 differential parity) |
 | `rsi-team` | ✅ M1 — specialist fleet + autoscaler + 6-step nested workflow runner (T5–T6; 42 golden prompts byte-equal) |
-| `rsi-evolution`, `rsi-tui`, `rsi-web` | ⏳ M3 stubs (plan stub: [2026-12-17-m3-plan.md](docs/superpowers/plans/2026-12-17-m3-plan.md)) |
+| `rsi-evolution` | ✅ M3 — `kb` experience store (JSONL + byte-exact context render, injection-contained) + `outer` loop (Pareto gate, monotonic rollback, KB-fed audit); 57 tests |
+| `rsi-web` | ✅ M3 — loopback-only axum observatory: token auth + origin gate, board JSON API, vendored template + hash-only CSP; 46 tests (CLI wiring deferred) |
+| `rsi-tui` | ⏳ stub — ratatui kanban re-pinned to M4 (`rsi-serve tui` board reader already real since M2) |
 
 ## Repository layout
 
 - `crates/` — workspace crates (see table above)
 - `fixtures/` — golden `shared_board.json` + `doctor --json` captures; **never edit**
 - `scripts/check.sh` — the gate: `cargo fmt --check` + `cargo clippy -D warnings` + `cargo test --workspace`
-- `docs/PORT_MAP.md` — every upstream Python module → Rust crate (or "stays Python"); §6.3 tracks the M1-review prerequisites (1/2/4 closed in M2; 3/5/6 open), §6.5 the M2-B backlog (closed 2026-12-17; open items re-pinned to M3+)
+- `docs/PORT_MAP.md` — every upstream Python module → Rust crate (or "stays Python"); §6.3 tracks the M1-review prerequisites (1/2/4 closed in M2; 3/5/6 open), §6.5 the M2-B backlog (closed 2026-12-17), §6.6 the M3 backlog (closed 2026-12-17; honest open list there)
 - `AGENTS.md` — machine-readable reproduction protocol for coding agents
 - `.superpowers/sdd/` — SDD process ledger (briefs, reviews, reports)
 
