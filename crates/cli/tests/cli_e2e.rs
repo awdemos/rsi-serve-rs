@@ -366,3 +366,70 @@ fn stub_exits_2() {
         "stub stderr must say 'not implemented', got: {stderr}"
     );
 }
+
+/// Upstream `tests/test_doctor_and_repro.py:172-177` +
+/// `tests/test_opensource_and_bilingual.py:176-184`
+/// (test_cli_subcommands_help_and_python_resolution): every subcommand's
+/// `--help` must exit 0 and render clap usage — no argparse internals
+/// (`option_strings` reprs) may leak into the surface. The port's clap
+/// derive replaces upstream's argparse, so this pins the same user-facing
+/// contract (usage line + no leaked internals) across the whole subcommand
+/// set, including the upstream eight plus the Rust-only additions.
+#[test]
+fn every_subcommand_help_exits_zero_without_argparse_leak() {
+    let dir = TempDir::new("help-surface");
+    let subcommands = [
+        "doctor",
+        "demo",
+        "tui",
+        "web",
+        "start",
+        "stop",
+        "evolve",
+        "ablation",
+        "prepare-engine",
+        "add-agent",
+        "replay",
+    ];
+    // Root help too (upstream pins `--help` on the entry script).
+    let root = rsi_serve()
+        .current_dir(&dir.0)
+        .arg("--help")
+        .output()
+        .expect("spawn rsi-serve --help");
+    assert!(
+        root.status.success(),
+        "root --help must exit 0, got {:?}\nstderr: {}",
+        root.status.code(),
+        String::from_utf8_lossy(&root.stderr)
+    );
+    let root_text = String::from_utf8_lossy(&root.stdout);
+    assert!(root_text.contains("Usage"), "root help: {root_text}");
+    assert!(
+        !root_text.contains("option_strings"),
+        "root help leaked argparse internals: {root_text}"
+    );
+    for sub in subcommands {
+        let out = rsi_serve()
+            .current_dir(&dir.0)
+            .arg(sub)
+            .arg("--help")
+            .output()
+            .unwrap_or_else(|e| panic!("spawn rsi-serve {sub} --help: {e}"));
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "{sub} --help must exit 0, got {:?}\nstderr: {stderr}",
+            out.status.code()
+        );
+        assert!(
+            text.contains("Usage"),
+            "{sub} --help must render usage, got: {text}"
+        );
+        assert!(
+            !text.contains("option_strings") && !stderr.contains("option_strings"),
+            "{sub} --help leaked argparse internals: {text}{stderr}"
+        );
+    }
+}
