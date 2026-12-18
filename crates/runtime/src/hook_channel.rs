@@ -407,9 +407,11 @@ fn http_post_hook(port: u16, payload: &Value, timeout: Duration) -> Result<Vec<u
 /// The generalized single-request transport: host/path/auth parameterized
 /// so the 1P1D decode leg (hotswap.py:133, `host=decode_host`) and the
 /// vLLM control endpoint share the capped HTTP/1.1 client. The
-/// single-host caller's wire bytes are unchanged (regression-pinned in
-/// tests/hook_channel_pd_vllm.rs).
-fn http_post_to(
+/// The single-host caller's wire bytes are unchanged (regression-pinned in
+/// tests/hook_channel_pd_vllm.rs). `pub(crate)` since M4 group C: the
+/// lifecycle pulse adapter reuses this exact capped client (one HTTP
+/// implementation, no second wire to keep in sync).
+pub(crate) fn http_post_to(
     host: &str,
     port: u16,
     path: &str,

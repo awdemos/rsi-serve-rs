@@ -56,11 +56,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 
 use crate::hook_channel::{
-    HookChannel, HookCmd, VllmControlChannel, VllmControlChannelConfig,
+    HookChannel, HookCmd, VllmControlChannel, VllmControlChannelConfig, http_post_to,
     real_hook_channel_for_lifecycle, real_vllm_control_channel_for_lifecycle,
 };
 use crate::launch_cfg::LaunchCfg;
 use crate::ownership::{KillSignal, os_kill, owned_processes, terminate_owned};
+use crate::profiling::{PulseEngine, PulseRecovery};
+use crate::seam::{HttpSeamConfig, SeamError};
 use crate::spawner::{ProcHandle, ProcessSpawner, SpawnError};
 use crate::workspace::{
     CliSchema, MAX_ARTIFACT_READ, MAX_LOG_READ, SITECUSTOMIZE_SHIM, launch_module_args,
@@ -2357,5 +2359,196 @@ pub fn boot_hook_channel_for_lifecycle(
         _ => Err(LifecycleError::Startup(
             "unknown engine kind for hook-channel boot".to_owned(),
         )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M4 group C — pulse/quality seam wiring (profiling.rs + seam.rs adapters)
+// ---------------------------------------------------------------------------
+
+/// Live pulse-engine configuration. Timeouts pin the upstream leg budgets
+/// (profiling.py:248 start 20s, evaluation.py:87 infer 60s, :259 stop 30s,
+/// :147 flush 90s); the admin bearer defaults to the lifecycle's
+/// [`ADMIN_KEY`] (hardware.py:100-103 `admin=True` header).
+#[derive(Clone)]
+pub struct LifecyclePulseEngineConfig {
+    pub host: String,
+    pub port: u16,
+    pub admin_token: String,
+    pub start_timeout: Duration,
+    pub infer_timeout: Duration,
+    pub stop_timeout: Duration,
+    pub flush_timeout: Duration,
+}
+
+impl Default for LifecyclePulseEngineConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            admin_token: ADMIN_KEY.to_owned(),
+            start_timeout: Duration::from_secs(20),
+            infer_timeout: Duration::from_secs(60),
+            stop_timeout: Duration::from_secs(30),
+            flush_timeout: Duration::from_secs(90),
+        }
+    }
+}
+
+/// The live [`PulseEngine`] adapter: the admin-HTTP legs of
+/// profiling.py:246-269 / :147 over the shared capped client
+/// (`hook_channel::http_post_to` — one wire implementation for the whole
+/// crate). Errors are the fixed sanitized vocabulary — the transport's
+/// HookError (itself sanitized) folds into `"pulse engine request failed"`;
+/// a non-JSON body is `"pulse engine response is not JSON"`. The runner
+/// (`run_profile_pulse`) suppresses stop-profile errors exactly as
+/// upstream's `contextlib.suppress` does.
+pub struct LifecyclePulseEngine {
+    cfg: LifecyclePulseEngineConfig,
+}
+
+impl LifecyclePulseEngine {
+    #[must_use]
+    pub fn new(cfg: LifecyclePulseEngineConfig) -> Self {
+        Self { cfg }
+    }
+
+    /// Boot construction: the lifecycle's own serving endpoint
+    /// (`spec.port`), loopback host, admin bearer default. The 1P1D caller
+    /// builds one adapter per barrier target (prefill + decode) — the seam
+    /// trait is single-endpoint by design (`endpoint_label` singular).
+    #[must_use]
+    pub fn from_lifecycle(lifecycle: &EngineLifecycle) -> Self {
+        Self::new(LifecyclePulseEngineConfig {
+            port: lifecycle.spec.port,
+            ..Default::default()
+        })
+    }
+
+    fn post(
+        &self,
+        path: &str,
+        payload: &Value,
+        admin: bool,
+        timeout: Duration,
+    ) -> Result<Value, SeamError> {
+        let auth = if admin {
+            Some(self.cfg.admin_token.as_str())
+        } else {
+            None
+        };
+        let raw = http_post_to(&self.cfg.host, self.cfg.port, path, payload, auth, timeout)
+            .map_err(|_| SeamError::new("pulse engine request failed"))?;
+        serde_json::from_slice(&raw)
+            .map_err(|_| SeamError::new("pulse engine response is not JSON"))
+    }
+}
+
+impl PulseEngine for LifecyclePulseEngine {
+    fn endpoint_label(&self) -> String {
+        // profiling.py:149 barrier-refusal label `{host}:{port}`.
+        format!("{}:{}", self.cfg.host, self.cfg.port)
+    }
+
+    fn start_profile(&self, request: &Value) -> Result<(), SeamError> {
+        self.post("/start_profile", request, true, self.cfg.start_timeout)
+            .map(|_| ())
+    }
+
+    fn pulse_infer(&self, input_ids: &[i64], max_new_tokens: usize) -> Result<(), SeamError> {
+        // evaluation.py:85-95 `_infer_one` sglang body: temperature 0.0,
+        // ignore_eos TRUE (pulse sampling ignores EOS), logprobs off.
+        // NOT the quality-seam body (that one pins ignore_eos false).
+        let payload = json!({
+            "sampling_params": {
+                "temperature": 0.0,
+                "max_new_tokens": max_new_tokens,
+                "ignore_eos": true,
+            },
+            "return_logprob": false,
+            "input_ids": input_ids,
+        });
+        self.post("/generate", &payload, false, self.cfg.infer_timeout)
+            .map(|_| ())
+    }
+
+    fn stop_profile(&self) -> Result<(), SeamError> {
+        self.post("/stop_profile", &json!({}), true, self.cfg.stop_timeout)
+            .map(|_| ())
+    }
+
+    fn flush_cache(&self) -> Result<Value, SeamError> {
+        self.post("/flush_cache", &json!({}), true, self.cfg.flush_timeout)
+    }
+}
+
+/// Server-restart leg of post-profile recovery — injected because
+/// `start_or_restart_server` needs the boot's spawner/health/hooks trio
+/// (the profile runner cannot own them). `Err` propagates exactly as
+/// upstream's uncaught restart branch does (profiling.py:154-158).
+pub trait PulseRestart: Send + Sync {
+    fn restart_server(&self) -> Result<(), SeamError>;
+}
+
+/// Golden re-gate leg: `Ok(None)` = gate passed, `Ok(Some(reason))` = gate
+/// failed with `reason` (the runner raises the exact
+/// `Post-profile service recovery failed numerical gate: {reason}`).
+pub trait GoldenRegate: Send + Sync {
+    fn regate(&self) -> Result<Option<String>, SeamError>;
+}
+
+/// The recovery composition the pulse runner needs
+/// (`PulseRecovery::restart_and_regate`, profiling.py:151-159): restart,
+/// then re-gate — verdict mapping left to the legs.
+pub struct LifecyclePulseRecovery<R, G> {
+    restart: R,
+    regate: G,
+}
+
+impl<R, G> LifecyclePulseRecovery<R, G> {
+    #[must_use]
+    pub fn new(restart: R, regate: G) -> Self {
+        Self { restart, regate }
+    }
+}
+
+impl<R: PulseRestart, G: GoldenRegate> PulseRecovery for LifecyclePulseRecovery<R, G> {
+    fn restart_and_regate(&self) -> Result<Option<String>, SeamError> {
+        self.restart.restart_server()?;
+        self.regate.regate()
+    }
+}
+
+/// Unwired re-gate installer (the `DeferredPulseRecovery` precedent one
+/// level down): refuses loudly — a refused barrier can never masquerade
+/// as a passing numerical gate. The retest owner's runner is the future
+/// injection point.
+pub struct DeferredGoldenRegate;
+
+impl GoldenRegate for DeferredGoldenRegate {
+    fn regate(&self) -> Result<Option<String>, SeamError> {
+        Err(SeamError::new(
+            "golden re-gate not wired: boot must inject the retest runner \
+             (profiling.py:154-158)",
+        ))
+    }
+}
+
+/// Boot construction point for the quality seam
+/// ([`QualityHttpSeam`](crate::seam::QualityHttpSeam) via
+/// `HttpSeam::from_config`): loopback base from the lifecycle's serving
+/// port, engine kind rides through (the seam picks the body builder),
+/// no bearer (the quality legs are unauthenticated — quality_retest.py),
+/// and the timeout pins the 300s upstream parity (quality_retest.py:133 —
+/// the port's `HttpSeam::new` default of 120s would cut quality runs
+/// short).
+#[must_use]
+pub fn quality_seam_config_for(lifecycle: &EngineLifecycle) -> HttpSeamConfig {
+    HttpSeamConfig {
+        engine_kind: lifecycle.spec.engine_kind.clone(),
+        base_url: format!("http://127.0.0.1:{}", lifecycle.spec.port),
+        token: None,
+        model: String::new(),
+        timeout: Duration::from_secs(300),
     }
 }
