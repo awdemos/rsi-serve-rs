@@ -17,11 +17,22 @@
 //!   exception propagates into the transaction's `except` path). Error
 //!   strings use sanitized vocabulary — never the generation token, the
 //!   admin bearer, engine-supplied body text, or raw OS text.
-//! - [`RealHookChannel`] ports the single-host sglang path only
-//!   (hotswap.py:106-140). The 1P1D branch (:127-176) stages the nonce
-//!   file on a `decode_host` over SSH and fans out to two ports — that
-//!   peer-sync transport is out of scope for the loopback wire port; the
-//!   vLLM `_vllm_control` channel is likewise not ported here.
+//! - M3 closed the two T5 carryover channels: [`PdHookChannel`] ports the
+//!   1P1D prefill/decode fan-out (hotswap.py:123-172) behind the
+//!   [`HookPeerTransport`] seam — the SSH legs (tar-over-ssh nonce staging
+//!   + remote status `cat; rm -f`) are [`LoopbackPeerTransport`] (hermetically
+//!     tested) or [`SshTransport`] (typed not-available until the M3+
+//!     live-engine wiring, the `workspace.rs` deferred-seam precedent);
+//!     [`VllmControlChannel`] ports the `_vllm_control` endpoint + `results`
+//!     fold (lifecycle.py:164-167, hotswap.py:86-105) — one HTTP POST per
+//!     command, the engine fans out across TP/DP workers via `collective_rpc`
+//!     internally (vllm_entrypoint.py:52-58).
+//! - The 1P1D port evaluates the prefill leg before the decode leg
+//!   sequentially (upstream fires both futures concurrently,
+//!   hotswap.py:142-146): a decode-side effect after a prefill failure is
+//!   possible upstream but never happens here; the transaction sees the
+//!   same typed error either way and rolls back via fan-out `revert`
+//!   (hotswap.py:372).
 //! - The nonce cmd file is written `O_CREAT|O_EXCL` 0600 (the repo's
 //!   symlink-resistant write pattern, cf. `ablation.rs::open_capture_new`)
 //!   instead of upstream's truncating `write_text`: a nonce collision
@@ -30,11 +41,13 @@
 //! - The HTTP response body is capped at 1 MiB (hook replies are tiny
 //!   JSON; a hostile peer must not grow the controller's memory).
 
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -278,10 +291,126 @@ fn open_hook_file_new(path: &std::path::Path) -> std::io::Result<fs::File> {
     opts.open(path)
 }
 
+/// Shared first half of `_send_hook_cmd` (hotswap.py:107-114): mint the
+/// µs-clock nonce (`int(time.time() * 1000000) % 2_000_000_000`, :107),
+/// unlink a stale status file (:112), write `orsi_cmd_{nonce}.json` =
+/// payload + `action` + `status_file` + `generation` (:113-114, O_EXCL
+/// hardened — module deviations). Returns `(nonce, cmd path, status path)`.
+/// Used byte-identically by the single-host and 1P1D channels: the 1P1D
+/// branch stages THIS file on the decode host (:124).
+fn write_hook_cmd_file(
+    run_dir: &Path,
+    generation: &str,
+    cmd: &HookCmd,
+) -> Result<(i64, PathBuf, PathBuf), HookError> {
+    let micros = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros())
+        .unwrap_or(0);
+    let nonce = (micros as i128 % NONCE_MODULUS as i128) as i64;
+    let cmd_p = run_dir.join(format!("orsi_cmd_{nonce}.json"));
+    let status_p = run_dir.join(format!("hook_status_{nonce}.json"));
+
+    // status_p.unlink(missing_ok=True) (:112)
+    let _ = fs::remove_file(&status_p);
+
+    // {**cmd, "status_file": str(status_p), 'generation': ...} (:113)
+    let mut wire = match &cmd.payload {
+        Value::Object(m) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    wire.insert("action".into(), json!(cmd.action));
+    wire.insert("status_file".into(), json!(status_p.to_string_lossy()));
+    wire.insert("generation".into(), json!(generation));
+    let wire_bytes = serde_json::to_vec(&Value::Object(wire))
+        .map_err(|_| HookError::new("hook command serialization failed"))?;
+
+    // cmd_p.write_text(...) — hardened O_EXCL variant (module
+    // deviations); nothing to clean up when the open itself fails.
+    let mut file =
+        open_hook_file_new(&cmd_p).map_err(|_| HookError::new("hook command file write failed"))?;
+    if let Err(e) = file.write_all(&wire_bytes).and_then(|()| file.flush()) {
+        let _ = fs::remove_file(&cmd_p);
+        return Err(hook_io_err(e));
+    }
+    drop(file);
+    Ok((nonce, cmd_p, status_p))
+}
+
+/// `bool(resp) and (all(resp) if isinstance(resp, list) else True)`
+/// (hotswap.py:119 single-host, :129 prefill leg, :139 decode leg).
+/// Unparsable bodies: upstream's urllib fallback returns the raw text,
+/// whose `bool()` is True when non-empty — mirrored.
+fn reply_updated(resp_body: &[u8]) -> bool {
+    match serde_json::from_slice::<Value>(resp_body) {
+        Ok(v) => py_truthy(&v) && v.as_array().is_none_or(|a| a.iter().all(py_truthy)),
+        Err(_) => !resp_body.is_empty(),
+    }
+}
+
+/// `info = json.loads(status_p.read_text()) if status_p.is_file() else {}`
+/// (hotswap.py:120/:128). An unparsable/absent-object status file raised
+/// upstream (the `finally` cleanup still ran); typed here per module
+/// deviations.
+fn read_hook_status_file(status_p: &Path) -> Result<Value, HookError> {
+    if !status_p.is_file() {
+        return Ok(json!({}));
+    }
+    match fs::read_to_string(status_p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .filter(|v| v.is_object())
+    {
+        Some(v) => Ok(v),
+        None => Err(HookError::new("hook status file unreadable")),
+    }
+}
+
+/// Python `x or {}` for the merged-info maps (hotswap.py:157-161/:164-165):
+/// falsy or absent → `{}`.
+fn py_or_empty(v: Option<&Value>) -> Value {
+    match v {
+        Some(x) if py_truthy(x) => x.clone(),
+        _ => json!({}),
+    }
+}
+
+/// `int(v or 0)` for the call-count merges (hotswap.py:99-101/:166):
+/// falsy → 0, numbers truncate toward zero (`int(3.7) == 3`), numeric
+/// strings parse (`int("3") == 3`). `None` = the upstream `int()` would
+/// raise into the transaction's except path (typed here).
+fn py_int_or_zero(v: &Value) -> Option<i64> {
+    match v {
+        Value::Null => Some(0),
+        Value::Bool(b) => Some(i64::from(*b)),
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f.trunc() as i64)),
+        Value::String(s) if s.is_empty() => Some(0),
+        Value::String(s) => s.parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
 /// Hand-rolled HTTP/1.1 POST (same transport pattern as `seam.rs`, plus
 /// the `admin=True` bearer header of `_http_json_url`, hardware.py:96-112).
 fn http_post_hook(port: u16, payload: &Value, timeout: Duration) -> Result<Vec<u8>, HookError> {
-    let addr = ("127.0.0.1", port)
+    let auth = format!("Bearer {ADMIN_KEY}");
+    http_post_to("127.0.0.1", port, HOOK_PATH, payload, Some(&auth), timeout)
+}
+
+/// The generalized single-request transport: host/path/auth parameterized
+/// so the 1P1D decode leg (hotswap.py:133, `host=decode_host`) and the
+/// vLLM control endpoint share the capped HTTP/1.1 client. The
+/// single-host caller's wire bytes are unchanged (regression-pinned in
+/// tests/hook_channel_pd_vllm.rs).
+fn http_post_to(
+    host: &str,
+    port: u16,
+    path: &str,
+    payload: &Value,
+    auth: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<u8>, HookError> {
+    let addr = (host, port)
         .to_socket_addrs()
         .map_err(hook_io_err)?
         .next()
@@ -296,9 +425,18 @@ fn http_post_hook(port: u16, payload: &Value, timeout: Duration) -> Result<Vec<u
 
     let body = serde_json::to_vec(payload)
         .map_err(|_| HookError::new("hook request serialization failed"))?;
+    let auth_line = match auth {
+        Some(a) => {
+            let mut s = String::from("Authorization: ");
+            s.push_str(a);
+            s.push_str("\r\n");
+            s
+        }
+        None => String::new(),
+    };
     let mut req = format!(
-        "POST {HOOK_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAuthorization: Bearer {ADMIN_KEY}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\n{auth_line}Content-Length: {len}\r\nConnection: close\r\n\r\n",
+        len = body.len()
     )
     .into_bytes();
     req.extend_from_slice(&body);
@@ -384,39 +522,11 @@ impl HookChannel for RealHookChannel {
     /// info.ok` → unlink both files (the upstream `finally`, on every
     /// path).
     fn send(&self, cmd: &HookCmd, timeout: Duration) -> Result<HookReply, HookError> {
-        let micros = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_micros())
-            .unwrap_or(0);
-        let nonce = (micros as i128 % NONCE_MODULUS as i128) as i64;
-        let cmd_p = self.run_dir.join(format!("orsi_cmd_{nonce}.json"));
-        let status_p = self.run_dir.join(format!("hook_status_{nonce}.json"));
+        // Nonce + cmd-file lifecycle (:107-114), shared with the 1P1D
+        // channel (which stages the same file on the decode host, :124).
+        let (_nonce, cmd_p, status_p) = write_hook_cmd_file(&self.run_dir, &self.generation, cmd)?;
 
-        // status_p.unlink(missing_ok=True) (:112)
-        let _ = fs::remove_file(&status_p);
-
-        // {**cmd, "status_file": str(status_p), 'generation': ...} (:113)
-        let mut wire = match &cmd.payload {
-            Value::Object(m) => m.clone(),
-            _ => serde_json::Map::new(),
-        };
-        wire.insert("action".into(), json!(cmd.action));
-        wire.insert("status_file".into(), json!(status_p.to_string_lossy()));
-        wire.insert("generation".into(), json!(self.generation));
-        let wire_bytes = serde_json::to_vec(&Value::Object(wire))
-            .map_err(|_| HookError::new("hook command serialization failed"))?;
-
-        // cmd_p.write_text(...) — hardened O_EXCL variant (module
-        // deviations); nothing to clean up when the open itself fails.
-        let mut file = open_hook_file_new(&cmd_p)
-            .map_err(|_| HookError::new("hook command file write failed"))?;
-        if let Err(e) = file.write_all(&wire_bytes).and_then(|()| file.flush()) {
-            let _ = fs::remove_file(&cmd_p);
-            return Err(hook_io_err(e));
-        }
-        drop(file);
-
-        let result = self.dispatch(nonce, &status_p, timeout);
+        let result = self.dispatch(_nonce, &status_p, timeout);
 
         // finally: cmd_p.unlink(missing_ok=True); status_p.unlink(...) (:174-176)
         let _ = fs::remove_file(&cmd_p);
@@ -443,29 +553,12 @@ impl RealHookChannel {
             timeout,
         )?;
 
-        // updated = bool(resp) and (all(resp) if isinstance(resp, list) else True)
-        // (:119). Unparsable bodies: upstream's urllib fallback returns the
-        // raw text, whose `bool()` is True when non-empty — mirrored.
-        let updated = match serde_json::from_slice::<Value>(&resp_body) {
-            Ok(v) => py_truthy(&v) && v.as_array().is_none_or(|a| a.iter().all(py_truthy)),
-            Err(_) => !resp_body.is_empty(),
-        };
+        // updated (:119)
+        let updated = reply_updated(&resp_body);
 
-        // info = json.loads(status_p.read_text()) if status_p.is_file() else {}
-        // (:120). An unparsable/absent-object status file raised upstream
+        // info (:120). Unparsable/absent-object status file raised upstream
         // (finally cleanup still ran); typed here per module deviations.
-        let info = if status_p.is_file() {
-            match fs::read_to_string(status_p)
-                .ok()
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .filter(|v| v.is_object())
-            {
-                Some(v) => v,
-                None => return Err(HookError::new("hook status file unreadable")),
-            }
-        } else {
-            json!({})
-        };
+        let info = read_hook_status_file(status_p)?;
 
         // return bool(updated and info.get("ok", False)), info (:121)
         let ok = updated && py_truthy(info.get("ok").unwrap_or(&Value::Null));
@@ -493,5 +586,621 @@ pub fn real_hook_channel_for_lifecycle(
         run_dir: lifecycle.spec.run_dir.clone(),
         port: lifecycle.spec.port,
         generation: lifecycle.generation_id().to_owned(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// M3 carryover channel 2 — vLLM `_vllm_control` (lifecycle.py:164-167,
+// hotswap.py:86-105, vllm_entrypoint.py:39-85)
+// ---------------------------------------------------------------------------
+
+/// `min(timeout, 65.0)` (hotswap.py:88): the control endpoint caps every
+/// call at 65s regardless of the caller's budget (the entrypoint's own
+/// `collective_rpc` wait is capped at 65s, vllm_entrypoint.py:52-57).
+#[must_use]
+pub fn vllm_control_timeout(timeout: Duration) -> Duration {
+    timeout.min(Duration::from_secs(65))
+}
+
+/// The dedicated vLLM control endpoint (vllm_entrypoint.py:85
+/// `app.add_api_route("/orsi/control", ...)`); distinct from the sglang
+/// hook's `/set_internal_state`.
+const VLLM_CONTROL_PATH: &str = "/orsi/control";
+
+/// Wire identity for [`VllmControlChannel`]: the engine API server's
+/// loopback `port` and the generation-specific control bearer
+/// (`secrets.token_hex(32)`, lifecycle.py:521, injected as
+/// `OPEN_RSI_CONTROL_TOKEN`, lifecycle.py:153-154; the entrypoint compares
+/// it constant-time and 401s on mismatch, vllm_entrypoint.py:40-42).
+#[derive(Clone)]
+pub struct VllmControlChannelConfig {
+    pub port: u16,
+    pub control_token: String,
+}
+
+/// Real vLLM control channel: the Rust counterpart of
+/// `EngineLifecycle._vllm_control` (lifecycle.py:164-167) plus the
+/// `results` fold of `_send_hook_cmd`'s vLLM branch (hotswap.py:86-105).
+/// One HTTP POST per command — the engine fans out across TP/DP workers
+/// internally via `collective_rpc` (vllm_entrypoint.py:52-58), so this
+/// channel has NO controller-side multi-host leg.
+pub struct VllmControlChannel {
+    port: u16,
+    control_token: String,
+}
+
+impl VllmControlChannel {
+    #[must_use]
+    pub fn new(config: VllmControlChannelConfig) -> Self {
+        Self {
+            port: config.port,
+            control_token: config.control_token,
+        }
+    }
+}
+
+impl std::fmt::Debug for VllmControlChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The control bearer is a live per-generation secret: redacted
+        // (the generation id in [`RealHookChannel`] is echoed engine-side
+        // and logged; this token never leaves the Authorization header).
+        f.debug_struct("VllmControlChannel")
+            .field("port", &self.port)
+            .field("control_token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl HookChannel for VllmControlChannel {
+    /// Upstream vLLM branch (hotswap.py:86-105): flat `{"action": ...,
+    /// ...payload}` body (`{k: v for k, v in cmd.items() if k != "action"}`
+    /// re-wrapped with the action, lifecycle.py:166), capped timeout, then
+    /// the `results` fold — `ok` = workers non-empty && all ok (:91), info
+    /// = first bad worker else the first (:92-93), per-key max-merged
+    /// `call_counts`/`eager_call_counts` when ANY worker carries a
+    /// `call_counts` dict (:94-103). A dict without `results` (the
+    /// `profile_start`/`profile_stop` shape, vllm_entrypoint.py:69/:81)
+    /// folds on its `ok` key (:105); a non-dict reply (urllib's raw-text
+    /// fallback for unparsable bodies) is `(false, {})`.
+    fn send(&self, cmd: &HookCmd, timeout: Duration) -> Result<HookReply, HookError> {
+        let mut body = match &cmd.payload {
+            Value::Object(m) => m.clone(),
+            _ => serde_json::Map::new(),
+        };
+        body.insert("action".into(), json!(cmd.action));
+        let auth = format!("Bearer {}", self.control_token);
+        let resp_body = http_post_to(
+            "127.0.0.1",
+            self.port,
+            VLLM_CONTROL_PATH,
+            &Value::Object(body),
+            Some(&auth),
+            vllm_control_timeout(timeout),
+        )?;
+
+        let resp = match serde_json::from_slice::<Value>(&resp_body) {
+            Ok(v) if v.is_object() => v,
+            // Non-dict (JSON scalar/array or unparsable raw text):
+            // `isinstance(resp, dict)` fails at :89/:105 => (False, {}).
+            _ => {
+                return Ok(HookReply {
+                    ok: false,
+                    info: json!({}),
+                });
+            }
+        };
+
+        if resp.get("results").is_none() {
+            // {"ok": bool} shape: bool(resp.get("ok")), resp (:105).
+            return Ok(HookReply {
+                ok: py_truthy(resp.get("ok").unwrap_or(&Value::Null)),
+                info: resp,
+            });
+        }
+
+        // workers = [w for w in (resp.get("results") or []) if isinstance(w, dict)]
+        // (:90). Falsy results => []; a truthy non-list iterates to nothing
+        // dict-shaped upstream (a truthy non-iterable would raise there —
+        // typed malformed here).
+        let results = resp.get("results").unwrap_or(&Value::Null);
+        let workers: Vec<&Value> = match results {
+            Value::Array(a) => a.iter().filter(|w| w.is_object()).collect(),
+            Value::Null | Value::Bool(false) | Value::Number(_) | Value::String(_)
+                if !py_truthy(results) =>
+            {
+                Vec::new()
+            }
+            // Upstream iterates the truthy value: a string yields chars and
+            // an object yields keys — never dicts, so both fold to [].
+            Value::String(_) | Value::Object(_) => Vec::new(),
+            // Truthy non-iterables (bool true, nonzero numbers) raise
+            // `TypeError` upstream into the except path; typed here.
+            _ => {
+                return Err(HookError::new("hook response malformed"));
+            }
+        };
+        let ok_all = !workers.is_empty()
+            && workers
+                .iter()
+                .all(|w| py_truthy(w.get("ok").unwrap_or(&Value::Null)));
+        // base_info = dict(first_bad if first_bad is not None else (workers[0] if workers else {}))
+        let mut base = workers
+            .iter()
+            .find(|w| !py_truthy(w.get("ok").unwrap_or(&Value::Null)))
+            .or(workers.first())
+            .map(|w| (*w).clone())
+            .unwrap_or_else(|| json!({}));
+
+        // if any(isinstance(w.get("call_counts"), dict) ...): per-key max
+        // merge of BOTH count maps across every worker (:94-103) — note
+        // the gate is `call_counts` presence, but the merge loop also
+        // folds `eager_call_counts`.
+        let any_counts = workers
+            .iter()
+            .any(|w| w.get("call_counts").is_some_and(Value::is_object));
+        if any_counts {
+            let mut merged_cc = serde_json::Map::new();
+            let mut merged_ec = serde_json::Map::new();
+            for w in &workers {
+                for (src, dst) in [
+                    (w.get("call_counts"), &mut merged_cc),
+                    (w.get("eager_call_counts"), &mut merged_ec),
+                ] {
+                    let Some(obj) = src.and_then(Value::as_object) else {
+                        continue;
+                    };
+                    for (k, v) in obj {
+                        let iv = py_int_or_zero(v)
+                            .ok_or_else(|| HookError::new("hook response malformed"))?;
+                        let prev = dst.get(k).and_then(Value::as_i64).unwrap_or(0);
+                        dst.insert(k.clone(), json!(prev.max(iv)));
+                    }
+                }
+            }
+            if let Some(obj) = base.as_object_mut() {
+                obj.insert("call_counts".into(), Value::Object(merged_cc));
+                obj.insert("eager_call_counts".into(), Value::Object(merged_ec));
+            }
+        }
+
+        Ok(HookReply {
+            ok: ok_all,
+            info: base,
+        })
+    }
+}
+
+/// M3: bind a [`VllmControlChannel`] to a LIVE vLLM lifecycle — the
+/// construction point for the `_vllm_control_enabled` boot path (the
+/// lifecycle regenerates the control bearer every boot;
+/// `EngineLifecycle::control_token()`). Use ONLY when
+/// `spec.vllm_control_enabled`: a disabled boot keeps an empty token and
+/// the entrypoint would 401 every call (vllm_entrypoint.py:35-37).
+#[must_use]
+pub fn real_vllm_control_channel_for_lifecycle(
+    lifecycle: &crate::lifecycle::EngineLifecycle,
+) -> VllmControlChannel {
+    VllmControlChannel::new(VllmControlChannelConfig {
+        port: lifecycle.spec.port,
+        control_token: lifecycle.control_token().to_owned(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// M3 carryover channel 1 — 1P1D prefill/decode fan-out
+// (hotswap.py:123-172; SSH legs per workspace.py:115-144)
+// ---------------------------------------------------------------------------
+
+/// Peer-file transport for the two SSH legs of the 1P1D branch: upstream
+/// `_sync_rel_paths_to_decode` stages the nonce cmd file on the decode host
+/// (hotswap.py:124 — tar over the ControlMaster ssh, workspace.py:115-144),
+/// and the decode status is read back + cleaned with one remote
+/// `cat <status> 2>/dev/null; rm -f <cmd> <status>` (hotswap.py:134-137).
+/// The direct HTTP triggers to both engines are plain TCP (upstream uses
+/// urllib against `127.0.0.1:prefill_port` and `decode_host:decode_port`,
+/// :127/:133) and stay real std code — only the SSH legs are seam-ified,
+/// mirroring the `workspace.rs` deferred-seam precedent
+/// (`DeferredPeerWorkspaceSync`).
+pub trait HookPeerTransport: Send + Sync {
+    /// Push `local` onto `peer` under the same basename (upstream stages
+    /// the file so the decode engine sees it at the identical run_dir
+    /// path — the run dir is prepared on every node, workspace.py:162).
+    fn stage_file(&self, peer: &str, local: &Path) -> Result<(), HookError>;
+
+    /// `cat <status> 2>/dev/null; rm -f <cmd> <status>` on `peer`
+    /// (hotswap.py:134-137): returns the status stdout (EMPTY when the
+    /// engine never wrote one — `2>/dev/null` swallows the miss) and
+    /// always removes both files. Missing peer / IO failure is a typed
+    /// error (upstream: the ssh exception propagates into the
+    /// transaction's except path).
+    fn fetch_remove(
+        &self,
+        peer: &str,
+        status_path: &Path,
+        cmd_path: &Path,
+    ) -> Result<Vec<u8>, HookError>;
+}
+
+/// One staging operation, recorded for assertions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StagedFileRecord {
+    pub peer: String,
+    pub file_name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Loopback [`HookPeerTransport`]: every peer maps to a local directory
+/// standing in for its filesystem. The hermetic 1P1D tests run both legs
+/// through it; it is also the reference semantics for a future same-host
+/// multi-engine wiring.
+#[derive(Default)]
+pub struct LoopbackPeerTransport {
+    peers: Mutex<HashMap<String, PathBuf>>,
+    staged: Mutex<Vec<StagedFileRecord>>,
+    fail_staging: AtomicBool,
+}
+
+impl LoopbackPeerTransport {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bind `peer` to the directory simulating its filesystem.
+    pub fn map_peer(&self, peer: &str, dir: impl Into<PathBuf>) {
+        self.peers
+            .lock()
+            .expect("peer map poisoned")
+            .insert(peer.to_owned(), dir.into());
+    }
+
+    /// Test hook: make every subsequent `stage_file` fail (upstream: the
+    /// tar-over-ssh leg raising, hotswap.py:139-140 → RuntimeError).
+    pub fn set_fail_staging(&self, fail: bool) {
+        self.fail_staging.store(fail, Ordering::Relaxed);
+    }
+
+    /// Every staging operation so far, in order.
+    #[must_use]
+    pub fn staged(&self) -> Vec<StagedFileRecord> {
+        self.staged.lock().expect("staging log poisoned").clone()
+    }
+}
+
+impl HookPeerTransport for LoopbackPeerTransport {
+    fn stage_file(&self, peer: &str, local: &Path) -> Result<(), HookError> {
+        let fail = || HookError::new("hook peer staging failed");
+        if self.fail_staging.load(Ordering::Relaxed) {
+            return Err(fail());
+        }
+        let dir = self
+            .peers
+            .lock()
+            .expect("peer map poisoned")
+            .get(peer)
+            .cloned()
+            .ok_or_else(fail)?;
+        let bytes = fs::read(local).map_err(|_| fail())?;
+        let name = local
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .ok_or_else(fail)?;
+        // Upstream tar overwrites; O_EXCL is deliberately NOT used here —
+        // the nonce makes re-staging unreachable in practice anyway.
+        fs::write(dir.join(&name), &bytes).map_err(|_| fail())?;
+        self.staged
+            .lock()
+            .expect("staging log poisoned")
+            .push(StagedFileRecord {
+                peer: peer.to_owned(),
+                file_name: name,
+                bytes,
+            });
+        Ok(())
+    }
+
+    fn fetch_remove(
+        &self,
+        peer: &str,
+        status_path: &Path,
+        cmd_path: &Path,
+    ) -> Result<Vec<u8>, HookError> {
+        let dir = self
+            .peers
+            .lock()
+            .expect("peer map poisoned")
+            .get(peer)
+            .cloned()
+            .ok_or_else(|| HookError::new("hook peer transport failed"))?;
+        let base = |p: &Path| {
+            p.file_name()
+                .map(std::ffi::OsString::from)
+                .unwrap_or_default()
+        };
+        let status = dir.join(base(status_path));
+        // `cat ... 2>/dev/null`: a missing status file is EMPTY stdout, not
+        // an error (hotswap.py:138 then reads {} — the call is not ok).
+        let out = fs::read(&status).unwrap_or_default();
+        let _ = fs::remove_file(&status);
+        if let Some(cmd_name) = cmd_path.file_name() {
+            let _ = fs::remove_file(dir.join(cmd_name));
+        }
+        Ok(out)
+    }
+}
+
+/// SSH [`HookPeerTransport`] stub: the ControlMaster ssh legs
+/// (workspace.py:81-113) are not hermetically portable, so both ops return
+/// a typed not-available error until the M3+ live-engine wiring lands —
+/// the `workspace.rs` `DeferredPeerWorkspaceSync` /
+/// `DeferredHookShimInstaller` precedent. Arg construction, per-peer
+/// identity, nonce semantics, and partial-failure rules are fully covered
+/// now by the [`LoopbackPeerTransport`] tests.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SshTransport;
+
+impl HookPeerTransport for SshTransport {
+    fn stage_file(&self, _peer: &str, _local: &Path) -> Result<(), HookError> {
+        Err(HookError::new("hook peer transport not available"))
+    }
+
+    fn fetch_remove(
+        &self,
+        _peer: &str,
+        _status_path: &Path,
+        _cmd_path: &Path,
+    ) -> Result<Vec<u8>, HookError> {
+        Err(HookError::new("hook peer transport not available"))
+    }
+}
+
+/// Wire identity for [`PdHookChannel`]: the controller's `run_dir`
+/// (identical absolute path on every node — the staged file and the
+/// status readback both resolve against it), the prefill loopback
+/// `prefill_port` (hotswap.py:127), the decode `decode_host` +
+/// `decode_port` (:133), the shared `generation` (:113), and the peer-file
+/// transport for the two SSH legs (:124, :134-137).
+#[derive(Clone)]
+pub struct PdHookChannelConfig {
+    pub run_dir: PathBuf,
+    pub prefill_port: u16,
+    pub decode_host: String,
+    pub decode_port: u16,
+    pub generation: String,
+    pub transport: Arc<dyn HookPeerTransport>,
+}
+
+/// Real 1P1D hook channel: the Rust counterpart of the
+/// `decode_host` branch of `_send_hook_cmd` (hotswap.py:123-172). One
+/// nonce cmd file, staged once on the decode host, triggers BOTH engines;
+/// partial failure fails the whole call (no controller-side rollback —
+/// the transaction issues a fan-out `revert`, hotswap.py:372) and the
+/// failed peer's info is what the transaction sees (:147).
+pub struct PdHookChannel {
+    run_dir: PathBuf,
+    prefill_port: u16,
+    decode_host: String,
+    decode_port: u16,
+    generation: String,
+    transport: Arc<dyn HookPeerTransport>,
+}
+
+impl PdHookChannel {
+    #[must_use]
+    pub fn new(config: PdHookChannelConfig) -> Self {
+        Self {
+            run_dir: config.run_dir,
+            prefill_port: config.prefill_port,
+            decode_host: config.decode_host,
+            decode_port: config.decode_port,
+            generation: config.generation,
+            transport: config.transport,
+        }
+    }
+}
+
+impl HookChannel for PdHookChannel {
+    /// Upstream 1P1D branch (hotswap.py:123-172), sequential port (module
+    /// deviations): stage one nonce cmd file on the decode host → trigger
+    /// prefill (loopback HTTP + local status readback) → trigger decode
+    /// (HTTP to `decode_host` + remote status `cat; rm -f`) → per-peer
+    /// `(ok, info)` fold → merged info → local `finally` cleanup.
+    fn send(&self, cmd: &HookCmd, timeout: Duration) -> Result<HookReply, HookError> {
+        // :107-114 — the SAME wire command file as single-host.
+        let (nonce, cmd_p, status_p) = write_hook_cmd_file(&self.run_dir, &self.generation, cmd)?;
+
+        let result = self.dispatch(cmd, nonce, &cmd_p, &status_p, timeout);
+
+        // finally: local cmd/status unlinked on every path (:170-172).
+        // (The decode-side copies are the transport's `rm -f` leg,
+        // :134-137 — a decode POST that never lands leaves them behind
+        // upstream too; stop-time workspace cleanup owns those.)
+        let _ = fs::remove_file(&cmd_p);
+        let _ = fs::remove_file(&status_p);
+        result
+    }
+}
+
+impl PdHookChannel {
+    fn dispatch(
+        &self,
+        cmd: &HookCmd,
+        nonce: i64,
+        cmd_p: &Path,
+        status_p: &Path,
+        timeout: Duration,
+    ) -> Result<HookReply, HookError> {
+        let nonce_body = json!({ "server_args": { "__orsi_cmd_nonce__": nonce } });
+        let admin_auth = format!("Bearer {ADMIN_KEY}");
+
+        // :124 — stage the cmd file on the decode host BEFORE any trigger.
+        self.transport.stage_file(&self.decode_host, cmd_p)?;
+
+        // Prefill leg (:126-130): loopback trigger + LOCAL status readback
+        // (the status path resolves on this node — identical run_dir).
+        let resp_p = http_post_to(
+            "127.0.0.1",
+            self.prefill_port,
+            HOOK_PATH,
+            &nonce_body,
+            Some(&admin_auth),
+            timeout,
+        )?;
+        let info_p = read_hook_status_file(status_p)?;
+        let ok_p = reply_updated(&resp_p) && py_truthy(info_p.get("ok").unwrap_or(&Value::Null));
+
+        // Decode leg (:132-140): remote trigger, then ONE ssh command
+        // `cat <status> 2>/dev/null; rm -f <cmd> <status>`.
+        let resp_d = http_post_to(
+            &self.decode_host,
+            self.decode_port,
+            HOOK_PATH,
+            &nonce_body,
+            Some(&admin_auth),
+            timeout,
+        )?;
+        let stdout = self
+            .transport
+            .fetch_remove(&self.decode_host, status_p, cmd_p)?;
+        // info_d = json.loads(stdout) if stdout.strip().startswith("{") else {}
+        // (:138). Unparsable raised upstream; typed here.
+        let trimmed = String::from_utf8_lossy(&stdout).trim().to_string();
+        let info_d = if trimmed.starts_with('{') {
+            serde_json::from_str::<Value>(&trimmed)
+                .ok()
+                .filter(|v| v.is_object())
+                .ok_or_else(|| HookError::new("hook status file unreadable"))?
+        } else {
+            json!({})
+        };
+        let ok_d = reply_updated(&resp_d) && py_truthy(info_d.get("ok").unwrap_or(&Value::Null));
+
+        merge_pd_reply(
+            cmd,
+            ok_p,
+            info_p,
+            ok_d,
+            info_d,
+            &self.run_dir.to_string_lossy(),
+            &self.generation,
+        )
+    }
+}
+
+/// Merged-info rules of the 1P1D branch (hotswap.py:147-168), pure so the
+/// fold is testable without IO:
+/// - `merged_info = dict(info_d if not ok_d else info_p)` (:147) — the
+///   FAILED decode peer's info wins when decode failed, else prefill's;
+/// - `hot_code`: sorted-union `graph_stages_recaptured` + per-node
+///   `graph_stages_by_node` (:148-151);
+/// - `ping`: per-peer run_dir + generation identity gates, silent (:152-156),
+///   plus `resolved_launch_by_stage` / `execution_capabilities_by_stage`
+///   (:157-161);
+/// - `hook_active` = both, key absent defaults true (:162);
+/// - `call_counts` summed across peers + per-side dicts (:163-168).
+///
+/// Returns `Err` only where upstream `int()` would raise on a garbage
+/// count (typed per module deviations).
+fn merge_pd_reply(
+    cmd: &HookCmd,
+    ok_p: bool,
+    info_p: Value,
+    ok_d: bool,
+    info_d: Value,
+    run_dir: &str,
+    generation: &str,
+) -> Result<HookReply, HookError> {
+    let mut ok_p = ok_p;
+    let mut ok_d = ok_d;
+    // :147 — selection happens on the PRE-gate ok values.
+    let mut merged = if ok_d { info_p.clone() } else { info_d.clone() };
+
+    if cmd.action == "hot_code" {
+        let stages = |v: &Value| -> Vec<String> {
+            v.get("graph_stages_recaptured")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let sp = stages(&info_p);
+        let sd = stages(&info_d);
+        // sorted(set(prefill ∪ decode)) (:149)
+        let sorted: Vec<String> = sp
+            .iter()
+            .chain(sd.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if let Some(obj) = merged.as_object_mut() {
+            obj.insert("graph_stages_recaptured".into(), json!(sorted));
+            obj.insert(
+                "graph_stages_by_node".into(),
+                json!({"prefill": sp, "decode": sd}),
+            );
+        }
+    }
+
+    if cmd.action == "ping" {
+        // :153-156 — identity gates are silent: no error text is added,
+        // the transaction just sees ok=false.
+        ok_p = ok_p
+            && info_p.get("run_dir").and_then(Value::as_str) == Some(run_dir)
+            && info_p.get("generation").and_then(Value::as_str) == Some(generation);
+        ok_d = ok_d
+            && info_d.get("run_dir").and_then(Value::as_str) == Some(run_dir)
+            && info_d.get("generation").and_then(Value::as_str) == Some(generation);
+        if let Some(obj) = merged.as_object_mut() {
+            obj.insert(
+                "resolved_launch_by_stage".into(),
+                json!({
+                    "prefill": py_or_empty(info_p.get("resolved_launch")),
+                    "decode": py_or_empty(info_d.get("resolved_launch")),
+                }),
+            );
+            obj.insert(
+                "execution_capabilities_by_stage".into(),
+                json!({
+                    "prefill": py_or_empty(info_p.get("execution_capabilities")),
+                    "decode": py_or_empty(info_d.get("execution_capabilities")),
+                }),
+            );
+        }
+    }
+
+    // :162 — bool(info_p.get("hook_active", True) and info_d.get(..., True)):
+    // key absent defaults true; a present null is falsy.
+    let ha = |v: &Value| v.get("hook_active").map(py_truthy).unwrap_or(true);
+    if let Some(obj) = merged.as_object_mut() {
+        obj.insert("hook_active".into(), json!(ha(&info_p) && ha(&info_d)));
+    }
+
+    // :163-168 — summed counts + per-side dicts, gated on EITHER side
+    // carrying a call_counts dict.
+    let cp = info_p.get("call_counts").filter(|v| v.is_object());
+    let cd = info_d.get("call_counts").filter(|v| v.is_object());
+    if cp.is_some() || cd.is_some() {
+        let cp_map = cp.and_then(Value::as_object).cloned().unwrap_or_default();
+        let cd_map = cd.and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut sum = serde_json::Map::new();
+        for k in cp_map.keys().chain(cd_map.keys()) {
+            let pv = cp_map.get(k).and_then(py_int_or_zero).unwrap_or(0);
+            let dv = cd_map.get(k).and_then(py_int_or_zero).unwrap_or(0);
+            sum.insert(k.clone(), json!(pv + dv));
+        }
+        if let Some(obj) = merged.as_object_mut() {
+            obj.insert("call_counts".into(), Value::Object(sum));
+            obj.insert("prefill_call_counts".into(), Value::Object(cp_map));
+            obj.insert("decode_call_counts".into(), Value::Object(cd_map));
+        }
+    }
+
+    Ok(HookReply {
+        ok: ok_p && ok_d,
+        info: merged,
     })
 }
