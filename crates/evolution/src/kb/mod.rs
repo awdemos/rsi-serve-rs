@@ -109,9 +109,12 @@
 //! truncations, unicode rawness) is untouched: sanitization is a no-op
 //! on well-formed fields.
 
-mod containment;
+// M3 fix (adv-review kb-outer-hooks MEDIUM-2/3): the sibling `outer` module
+// reuses these primitives for the artifact/board IO hardening; crate-internal
+// visibility only (no public API surface added).
+pub(crate) mod containment;
 pub(crate) mod pyfmt;
-mod sanitize;
+pub(crate) mod sanitize;
 mod sha256;
 
 use std::path::{Path, PathBuf};
