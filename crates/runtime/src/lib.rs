@@ -5,6 +5,7 @@ pub mod async_benchmark;
 pub mod compare;
 pub mod deliverable;
 pub mod device_observer;
+pub mod direct_goal;
 mod envfile;
 pub mod golden;
 mod hardware;
@@ -51,6 +52,12 @@ pub use deliverable::{
 pub use device_observer::{
     DeviceSample, IDLE_THRESHOLD_PCT, MEASUREMENT_SCOPE, ObserverConfig, ObserverStats,
     RealNvidiaSmi, SmiSource, owner_alive, owner_birth, parse_smi_csv, run_observer, sample_once,
+};
+pub use direct_goal::{
+    AgentStatusUpdate, BARE_DIRECT_TOOLS, BLACK_BOX_RESULT_FIELDS, DirectGoalBoard,
+    DirectGoalError, DirectGoalLlm, DirectGoalRunner, DirectGoalScheduler, DirectGoalSnapshot,
+    bare_tool_arguments, compact_history, project_bare_snapshot, reject_tool_message,
+    strip_eval_record, system_prompt,
 };
 pub use envfile::{EnvSource, load_redrsi_env, load_redrsi_env_with_provenance, parse_env_file};
 pub use golden::{
