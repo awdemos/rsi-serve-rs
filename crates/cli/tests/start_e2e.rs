@@ -266,18 +266,22 @@ fn rerun_creates_second_run_dir_without_duplicates() {
 }
 
 #[test]
-fn start_without_mock_engine_is_rejected() {
+fn start_without_mock_engine_goes_live_and_fails_closed() {
+    // M3 prereq item 2 replaced the M1 exit-2 rejection: bare `start` is
+    // now the LIVE flow, which fails closed at preflight with the --model
+    // diagnostic (exit 1) — never silently proceeding, no run dirs.
     let tmp = TempDir::new("no-mock");
     let out = rsi_serve()
         .arg("start")
         .current_dir(tmp.path())
+        .env("TMPDIR", tmp.lock_dir())
         .output()
         .expect("spawn rsi-serve");
-    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("--mock-engine"),
-        "error must point at the offline flag: {stderr}"
+        stderr.contains("--model"),
+        "error must point at the required live flag: {stderr}"
     );
     assert!(
         !tmp.path().join("runs").exists(),
