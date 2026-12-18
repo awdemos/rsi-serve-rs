@@ -672,3 +672,207 @@ fn web_refuses_symlinked_pidfile_and_victim_intact() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// M4 bootwire — observatory collector config passthroughs (--runs-root /
+// --clusters-json). Additive flags: default behavior (no flags) must be
+// byte-unchanged, token rules untouched, 401 bodies untouched.
+// ---------------------------------------------------------------------------
+
+/// Spawn `web` with extra raw args appended after the standard set.
+fn spawn_web_extra(
+    tmp: &TempDir,
+    run_dir: &Path,
+    port: u16,
+    token: Option<&str>,
+    sink: &OutSink,
+    extra: &[&str],
+) -> Child {
+    let out = fs::File::create(&sink.0).expect("open stdout sink");
+    let err = out.try_clone().expect("clone stderr sink");
+    let mut cmd = rsi_serve();
+    cmd.current_dir(tmp.path())
+        .args([
+            "web",
+            "--port",
+            &port.to_string(),
+            "--run-dir",
+            run_dir.to_str().expect("utf8 run dir"),
+        ])
+        .args(extra)
+        .env("TMPDIR", tmp.lock_dir())
+        .stdout(Stdio::from(out))
+        .stderr(Stdio::from(err));
+    if let Some(token) = token {
+        cmd.env("REDRSI_WEB_TOKEN", token);
+    }
+    cmd.spawn().expect("spawn rsi-serve web")
+}
+
+/// Wait for a child to exit within a bounded window (a refusal exits fast);
+/// kill + fail loudly otherwise so the suite never hangs.
+fn wait_exit_bounded(child: &mut Child, what: &str) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(Some(s)) = child.try_wait() {
+            return s;
+        }
+        if Instant::now() >= deadline {
+            let _ = unsafe { kill(child.id() as i32, SIGTERM) };
+            let _ = child.wait();
+            panic!("web must exit ({what}), not serve");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// `--runs-root` makes the collector scan sibling run dirs: with two runs
+/// under the root, `/api/status` serves BOTH clusters; with the flag absent
+/// the snapshot carries only the configured board (byte-unchanged default).
+#[test]
+fn web_runs_root_flag_scans_sibling_runs() {
+    let tmp = TempDir::new("runsroot");
+    let runs_root = tmp.path().join("runs");
+    fs::create_dir_all(&runs_root).expect("runs root");
+    let run_a = fixture_run_dir(&tmp, "a");
+    let run_b = fixture_run_dir(&tmp, "b");
+    assert!(
+        run_b.join("shared_board.json").is_file(),
+        "sibling fixture seeded"
+    );
+
+    // (a) default (no --runs-root): configured board only.
+    let port_default = free_port();
+    let sink_default = OutSink::new(tmp.path(), "default");
+    let mut child_default = spawn_web(
+        &tmp,
+        &run_a,
+        port_default,
+        Some("tok-runsroot"),
+        &sink_default,
+    );
+    wait_until(Duration::from_secs(10), "default healthz", || {
+        probe_healthz(port_default)
+    });
+    let (status, _, body) = http_get(port_default, "/api/status", Some("tok-runsroot"));
+    assert_eq!(status, 200, "default /api/status must serve");
+    let v: Value = serde_json::from_slice(&body).expect("snapshot json");
+    let clusters = v["clusters"].as_array().cloned().unwrap_or_default();
+    assert_eq!(
+        clusters.len(),
+        1,
+        "no --runs-root => exactly the configured board (byte-unchanged), got {clusters:?}"
+    );
+    let _ = unsafe { kill(child_default.id() as i32, SIGTERM) };
+    let _ = child_default.wait();
+
+    // (b) --runs-root: sibling run dirs join the snapshot.
+    let port_flag = free_port();
+    let sink_flag = OutSink::new(tmp.path(), "flag");
+    let mut child_flag = spawn_web_extra(
+        &tmp,
+        &run_a,
+        port_flag,
+        Some("tok-runsroot"),
+        &sink_flag,
+        &["--runs-root", runs_root.to_str().expect("utf8 root")],
+    );
+    wait_until(Duration::from_secs(10), "runs-root healthz", || {
+        probe_healthz(port_flag)
+    });
+    let (status, _, body) = http_get(port_flag, "/api/status", Some("tok-runsroot"));
+    assert_eq!(status, 200, "--runs-root /api/status must serve");
+    let v: Value = serde_json::from_slice(&body).expect("snapshot json");
+    let clusters = v["clusters"].as_array().cloned().unwrap_or_default();
+    assert_eq!(
+        clusters.len(),
+        2,
+        "--runs-root must add the sibling run (configured + sibling), got {clusters:?}"
+    );
+    let dirs: Vec<&str> = clusters
+        .iter()
+        .filter_map(|c| c["run_dir"].as_str())
+        .collect();
+    assert!(
+        dirs.iter().any(|d| d.contains("/a")) && dirs.iter().any(|d| d.contains("/b")),
+        "both run dirs must appear, got {dirs:?}"
+    );
+    let _ = unsafe { kill(child_flag.id() as i32, SIGTERM) };
+    let _ = child_flag.wait();
+}
+
+/// `--clusters-json` is a validated passthrough: a valid array serves
+/// (inert until the T5 prober — the local snapshot is unaffected), a
+/// malformed/non-array document is a typed fail-closed refusal with NO
+/// pidfile and NO serve.
+#[test]
+fn web_clusters_json_flag_validates_and_passes_through() {
+    let tmp = TempDir::new("clustersjson");
+    let run_dir = fixture_run_dir(&tmp, "r1");
+
+    // (a) valid array => serves; local snapshot unchanged (NoRemoteLeg).
+    let good = tmp.path().join("clusters.json");
+    fs::write(
+        &good,
+        r#"[{"id":"remote-1","ip":"10.0.0.9","card":"8xH800","engine":"sglang","model":"m","run_dir":"/r"}]"#,
+    )
+    .expect("seed clusters");
+    let port_good = free_port();
+    let sink_good = OutSink::new(tmp.path(), "good");
+    let mut child_good = spawn_web_extra(
+        &tmp,
+        &run_dir,
+        port_good,
+        Some("tok-clusters"),
+        &sink_good,
+        &["--clusters-json", good.to_str().expect("utf8")],
+    );
+    wait_until(Duration::from_secs(10), "clusters healthz", || {
+        probe_healthz(port_good)
+    });
+    let (status, _, body) = http_get(port_good, "/api/status", Some("tok-clusters"));
+    assert_eq!(status, 200, "valid --clusters-json must serve");
+    let v: Value = serde_json::from_slice(&body).expect("snapshot json");
+    let clusters = v["clusters"].as_array().cloned().unwrap_or_default();
+    assert_eq!(
+        clusters.len(),
+        1,
+        "remote inventory is inert without a probing leg (NoRemoteLeg), got {clusters:?}"
+    );
+    // 401 body unchanged by the new flags (token rules untouched) —
+    // checked while the server is still up.
+    let (status401, _, body401) = http_get(port_good, "/api/status", None);
+    assert_eq!(status401, 401);
+    assert_eq!(&body401[..], b"{\"error\":\"unauthorized\"}");
+    let _ = unsafe { kill(child_good.id() as i32, SIGTERM) };
+    let _ = child_good.wait();
+
+    // (b) non-array document => typed refusal, nonzero exit, NO pidfile.
+    let bad = tmp.path().join("clusters-bad.json");
+    fs::write(&bad, r#"{"id":"not-an-array"}"#).expect("seed bad clusters");
+    let port_bad = free_port();
+    let sink_bad = OutSink::new(tmp.path(), "bad");
+    let mut child_bad = spawn_web_extra(
+        &tmp,
+        &run_dir,
+        port_bad,
+        Some("tok-clusters"),
+        &sink_bad,
+        &["--clusters-json", bad.to_str().expect("utf8")],
+    );
+    let status = wait_exit_bounded(&mut child_bad, "non-array clusters-json refusal");
+    assert_ne!(
+        status.code(),
+        Some(0),
+        "non-array clusters-json must refuse"
+    );
+    let stderr = sink_bad.text();
+    assert!(
+        stderr.contains("clusters-json") && stderr.contains("array"),
+        "refusal must name the flag + shape, got: {stderr}"
+    );
+    assert!(
+        !run_dir.join("web.pid").exists(),
+        "a refused passthrough must leave no pidfile"
+    );
+}

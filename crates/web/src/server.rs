@@ -441,10 +441,20 @@ where
         token: Arc::from(config.token.as_str()),
     };
     // M4 group A collector: the configured board is cluster #1; sibling
-    // `runs/` enumeration + the remote prober are injectable seams (see
-    // `collector.rs` — production wiring of those needs a CLI flag, out of
-    // this crate's scope and reported as a follow-up).
-    let collector = Arc::new(ObservatoryCollector::new(config.board_path.clone()));
+    // `runs/` enumeration + the remote-cluster inventory are config
+    // passthroughs (M4 bootwire: `web --runs-root` / `--clusters-json` →
+    // `WebConfig` → here). With neither flag set the collector is built
+    // EXACTLY as before (byte-unchanged default). The remote probing leg
+    // itself is still the T5 seam (`NoRemoteLeg` default — validated
+    // entries are inert until it lands).
+    let mut collector = ObservatoryCollector::new(config.board_path.clone());
+    if let Some(root) = config.runs_root.clone() {
+        collector = collector.with_runs_root(root);
+    }
+    if !config.remote_clusters.is_empty() {
+        collector = collector.with_remote_clusters(config.remote_clusters.clone());
+    }
+    let collector = Arc::new(collector);
     // T2 board API: GET only; every other method is a fixed 405 (no write
     // endpoints exist — upstream's dashboard is read-only too). The board
     // path is captured per-request (axum 0.8 serves `Router<()>` only; see
