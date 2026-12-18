@@ -20,6 +20,7 @@ pub mod quality_retest;
 pub mod retest;
 pub mod seam;
 pub mod spawner;
+pub mod stagnation_doctor;
 pub mod taxonomy;
 pub mod taxonomy_tables;
 pub mod workload_observation;
@@ -121,6 +122,11 @@ pub use seam::{
 };
 pub use spawner::{
     FakeProcScript, FakeProcState, FakeSpawner, ProcessSpawner, RealSpawner, SpawnCall, SpawnError,
+};
+pub use stagnation_doctor::{
+    DOCTOR_PROMPT_CAP, DOCTOR_STEP, DiagnosisSeam, DoctorError, DoctorUsage,
+    HeuristicCoarseToFineAgent, StagnationDoctorInput, detect_systematic_baseline_drift,
+    run_stagnation_doctor, stagnation_doctor_schema,
 };
 pub use workload_observation::{
     EngineLogSource, FsLogSource, LocalWallTime, LogTail, OBSERVATION_SCOPE, ObserveOptions,
