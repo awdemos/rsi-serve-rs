@@ -1178,3 +1178,421 @@ fn pack_anchor_write_refuses_planted_symlink() {
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "intact");
     drop(std::fs::remove_dir_all(&td));
 }
+
+// ---------------------------------------------------------------------------
+// M3 prereq — out-of-band reference-pack anchoring (T4 report §1.2 close-out).
+// The run-dir sidecar can be rewritten by a run-dir-write attacker; the
+// out-of-band pin under <repo_root>/.redrsi/anchors cannot.
+// ---------------------------------------------------------------------------
+
+use rsi_runtime::golden::{
+    PackAnchorStrength, anchor_pin_path, load_reference_pack_anchored, repo_anchor_dir,
+    save_reference_pack_anchored,
+};
+
+#[test]
+fn anchored_save_writes_out_of_band_pin_under_repo_anchor_dir() {
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let repo_root = td.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let run = td.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let pack = run.join("reference_pack.json");
+    let anchors = repo_anchor_dir(&repo_root);
+    assert_eq!(anchors, repo_root.join(".redrsi").join("anchors"));
+
+    let state = state_one();
+    let sha =
+        save_reference_pack_anchored(&ctx(&model, "reference"), &state, &pack, &anchors).unwrap();
+    // In-run-dir sidecar (T4) AND out-of-band pin both carry the digest.
+    assert_eq!(
+        std::fs::read_to_string(anchor_path(&pack)).unwrap().trim(),
+        sha
+    );
+    let pin = anchor_pin_path(&anchors, &pack);
+    assert_eq!(pin, anchors.join("reference_pack.json.sha256"));
+    assert_eq!(std::fs::read_to_string(&pin).unwrap().trim(), sha);
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn anchored_load_accepts_when_out_of_band_pin_intact() {
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let anchors = td.join("anchors");
+    let pack = td.join("run").join("reference_pack.json");
+    std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+    let state = state_one();
+    let sha =
+        save_reference_pack_anchored(&ctx(&model, "reference"), &state, &pack, &anchors).unwrap();
+
+    let mut st = GoldenState {
+        tol_p95_p_diff: 999.0,
+        ..Default::default()
+    };
+    let out = load_reference_pack_anchored(&ctx(&model, "reference"), &mut st, &pack, &anchors)
+        .expect("anchored load with intact pin");
+    assert_eq!(out.sha, sha);
+    assert_eq!(out.strength, PackAnchorStrength::OutOfBand);
+    assert_eq!(out.diagnostic, None);
+    assert_eq!(st.tokens, vec![vec![4, 5]]);
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn run_dir_attacker_rewrites_pack_and_sidecar_but_out_of_band_pin_refuses() {
+    // The T4 §1.2 attack, upgraded: mutate the payload, recompute the
+    // in-file digest with the same canonical form, AND rewrite the
+    // run-dir sidecar to match (attacker owns the run dir). Sidecar-only
+    // load would accept; the out-of-band pin must still refuse.
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let anchors = td.join("anchors");
+    let run = td.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let pack = run.join("reference_pack.json");
+    let state = state_one();
+    save_reference_pack_anchored(&ctx(&model, "reference"), &state, &pack, &anchors).unwrap();
+
+    // Attacker: tokens [[4,5]] -> [[4,6]] (still numerically complete),
+    // recompute in-file sha, rewrite sidecar — everything in the run dir.
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pack).unwrap()).unwrap();
+    doc["payload"]["golden_acc_tokens"] = serde_json::json!([[4, 6]]);
+    let payload = doc["payload"].clone();
+    doc["sha256"] = serde_json::json!(pack_payload_digest(&payload));
+    std::fs::write(&pack, serde_json::to_string(&doc).unwrap()).unwrap();
+    std::fs::write(anchor_path(&pack), pack_payload_digest(&payload)).unwrap();
+
+    // Sidecar-only load accepts the tampered pack (documents the hole...).
+    let mut st = GoldenState::default();
+    load_reference_pack(&ctx(&model, "reference"), &mut st, &pack).unwrap();
+    assert_eq!(
+        st.tokens,
+        vec![vec![4, 6]],
+        "sidecar-only mode cannot see the tamper"
+    );
+
+    // ...but the anchored load refuses: the out-of-band pin is untouched.
+    let mut st2 = GoldenState::default();
+    let err = load_reference_pack_anchored(&ctx(&model, "reference"), &mut st2, &pack, &anchors)
+        .unwrap_err();
+    assert_eq!(err.message, "Reference pack out-of-band anchor mismatch");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn anchored_load_missing_pin_degrades_to_weak_anchor_diagnostic() {
+    // Pin missing (e.g. fresh clone, anchors dir never populated): fall
+    // back to sidecar-only mode — but LOUDLY. Never a silent fail-open.
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let anchors = td.join("anchors");
+    let pack = td.join("run").join("reference_pack.json");
+    std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+    let state = state_one();
+    let sha =
+        save_reference_pack_anchored(&ctx(&model, "reference"), &state, &pack, &anchors).unwrap();
+    std::fs::remove_file(anchor_pin_path(&anchors, &pack)).unwrap();
+
+    let mut st = GoldenState::default();
+    let out = load_reference_pack_anchored(&ctx(&model, "reference"), &mut st, &pack, &anchors)
+        .expect("weak-anchor fallback still verifies the sidecar");
+    assert_eq!(out.sha, sha);
+    assert_eq!(out.strength, PackAnchorStrength::WeakSidecar);
+    let diag = out.diagnostic.expect("weak anchor must carry a diagnostic");
+    assert!(diag.contains("weak anchor"), "{diag}");
+    assert!(diag.contains("sidecar-only"), "{diag}");
+
+    // Weak mode still REQUIRES the sidecar: strip it too and the load
+    // refuses as self-attested (no silent acceptance of a bare pack).
+    std::fs::remove_file(anchor_path(&pack)).unwrap();
+    let mut st2 = GoldenState::default();
+    let err = load_reference_pack_anchored(&ctx(&model, "reference"), &mut st2, &pack, &anchors)
+        .unwrap_err();
+    assert_eq!(
+        err.message,
+        "Reference pack lacks external digest anchor (self-attested)"
+    );
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn anchored_load_unreadable_pin_is_a_hard_reject() {
+    // A directory planted at the pin path is NOT "missing": only
+    // NotFound degrades to weak mode. Anything else is a hard reject.
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let anchors = td.join("anchors");
+    let pack = td.join("run").join("reference_pack.json");
+    std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+    let state = state_one();
+    save_reference_pack_anchored(&ctx(&model, "reference"), &state, &pack, &anchors).unwrap();
+    std::fs::remove_file(anchor_pin_path(&anchors, &pack)).unwrap();
+    std::fs::create_dir(anchor_pin_path(&anchors, &pack)).unwrap();
+
+    let mut st = GoldenState::default();
+    let err = load_reference_pack_anchored(&ctx(&model, "reference"), &mut st, &pack, &anchors)
+        .unwrap_err();
+    assert!(
+        err.message
+            .starts_with("Reference pack out-of-band anchor unreadable"),
+        "{}",
+        err.message
+    );
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn anchored_save_refuses_planted_symlink_at_pin_path() {
+    // The out-of-band pin is a new write sink outside the run dir: it must
+    // take the same symlink-resistant path as pack/sidecar (MEDIUM-2).
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let anchors = td.join("anchors");
+    std::fs::create_dir_all(&anchors).unwrap();
+    let pack = td.join("run").join("reference_pack.json");
+    std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+    let victim = td.join("victim.txt");
+    std::fs::write(&victim, "intact").unwrap();
+    std::os::unix::fs::symlink(&victim, anchor_pin_path(&anchors, &pack)).unwrap();
+    let state = state_one();
+    let err = save_reference_pack_anchored(&ctx(&model, "reference"), &state, &pack, &anchors)
+        .unwrap_err();
+    assert!(err.message.contains("symlink"), "{}", err.message);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "intact");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn anchored_lock_fresh_saves_pin_and_anchored_load_verifies() {
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let repo_root = td.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let anchors = repo_anchor_dir(&repo_root);
+    let run = td.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+
+    let seam = FakeSeam::new();
+    for _ in 0..2 {
+        seam.queue_infer(res("answer", vec![4, 5], vec![-0.1, -0.2]));
+    }
+    seam.queue_tf(Ok(vec![vec![-0.1, -0.2]]));
+    seam.queue_tf(Ok(vec![vec![-0.1, -0.2]]));
+    let mut state = GoldenState {
+        inputs: vec![GoldenInput {
+            ids: vec![1, 2, 3],
+            max_new: 2,
+        }],
+        speed_inputs: vec![vec![1, 2, 3], vec![7, 8, 9]],
+        probe_inputs: vec![vec![1, 2]],
+        ..Default::default()
+    };
+    let out = rsi_runtime::golden::lock_verified_golden_reference_anchored(
+        &ctx(&model, "head1"),
+        &mut state,
+        &*seam,
+        None,
+        &run,
+        &anchors,
+    )
+    .unwrap();
+    assert_eq!(out.strength, PackAnchorStrength::OutOfBand);
+    let pack = run.join("reference_pack.json");
+    assert_eq!(
+        std::fs::read_to_string(anchor_pin_path(&anchors, &pack))
+            .unwrap()
+            .trim(),
+        out.sha
+    );
+
+    // Reload through the anchored path with a gate pass: pin intact → ok.
+    seam.queue_infer(res("answer", vec![4, 5], vec![-0.1, -0.2]));
+    let mut st2 = GoldenState::default();
+    let out2 = rsi_runtime::golden::lock_verified_golden_reference_anchored(
+        &ctx(&model, "head1"),
+        &mut st2,
+        &*seam,
+        Some(&pack),
+        &run,
+        &anchors,
+    )
+    .unwrap();
+    assert_eq!(out2.sha, out.sha);
+    assert_eq!(out2.strength, PackAnchorStrength::OutOfBand);
+    drop(std::fs::remove_dir_all(&td));
+}
+
+// ---------------------------------------------------------------------------
+// M3 prereq — the four previously untested golden-gate branches (PORT_MAP
+// §6.5 carryover): ≥3-stable re-lock failure, initial Golden pass 2 failure,
+// incomplete benchmark workload, empty frozen tf_lps. Plus hostile pack
+// inputs: unparseable file, NaN/inf tolerance literals (serde rejects at
+// parse — the only way JSON can express them), finite-but-huge tolerance.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fresh_lock_pass2_failure_raises_with_prefix() {
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let run = td.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("a", vec![1, 1], vec![-0.1, -0.1])); // pass 1 ok
+    seam.queue_infer(Err("boom2".into())); // pass 2 fails
+    let mut state = GoldenState {
+        inputs: vec![GoldenInput {
+            ids: vec![1],
+            max_new: 2,
+        }],
+        ..Default::default()
+    };
+    let err = lock_verified_golden_reference(&ctx(&model, "h"), &mut state, &*seam, None, &run)
+        .unwrap_err();
+    assert_eq!(
+        err.message,
+        "Failed initial Golden pass 2: Golden #0 HTTP error: boom2"
+    );
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn fresh_lock_relock_failure_with_3_stable_raises() {
+    // p1/p2 disagree on item 3 only → 3 stable ≥ 3 → filtered re-lock
+    // runs; its first infer fails → typed "Failed re-locking ..." (never
+    // a silent keep of the unstable set).
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let run = td.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let seam = FakeSeam::new();
+    let inputs = || {
+        (0..4)
+            .map(|i| GoldenInput {
+                ids: vec![i],
+                max_new: 1,
+            })
+            .collect::<Vec<_>>()
+    };
+    // pass 1: items 0..3 → tokens [10],[20],[30],[40]
+    for t in [10, 20, 30, 40] {
+        seam.queue_infer(res("a", vec![t], vec![-0.1]));
+    }
+    // pass 2: items 0..2 agree, item 3 flips → 3 stable
+    seam.queue_infer(res("a", vec![10], vec![-0.1]));
+    seam.queue_infer(res("a", vec![20], vec![-0.1]));
+    seam.queue_infer(res("a", vec![30], vec![-0.1]));
+    seam.queue_infer(res("a", vec![99], vec![-0.1]));
+    // filtered re-lock over the 3 stable items: first infer fails
+    seam.queue_infer(Err("relock boom".into()));
+    let mut state = GoldenState {
+        inputs: inputs(),
+        ..Default::default()
+    };
+    let err = lock_verified_golden_reference(&ctx(&model, "h"), &mut state, &*seam, None, &run)
+        .unwrap_err();
+    assert_eq!(err.message, "Failed re-locking filtered Golden prompts");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn pack_load_rejects_incomplete_benchmark_workload() {
+    // golden_speed_inputs count must equal workload.requests exactly
+    // (reference_pack.py:70-71); a short speed set is a typed reject even
+    // when the numerical reference is complete and the anchors are valid.
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let pack = td.join("reference.json");
+    let mut state = state_one();
+    state.speed_inputs = vec![vec![1, 2, 3]]; // ctx.workload.requests == 2
+    save_reference_pack(&ctx(&model, "reference"), &state, &pack).unwrap();
+    let mut st = GoldenState::default();
+    let err = load_reference_pack(&ctx(&model, "reference"), &mut st, &pack).unwrap_err();
+    assert_eq!(err.message, "Incomplete benchmark workload");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn empty_frozen_tf_lps_falls_through_to_speculative_gate() {
+    // tf_lps = Some([]) must NOT take the teacher-forced branch (the
+    // `!t.is_empty()` guard, evaluation.py:504): it falls through to the
+    // speculative first-lp/Jaccard fallback instead of rejecting as
+    // 'unavailable' or dividing by zero.
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("changed", vec![2, 1], vec![-0.1, -0.1]));
+    // NOTE: no tf queued — if the gate took the TF branch this would hit
+    // the exhausted-script error and produce a different reason.
+    let mut state = GoldenState {
+        inputs: vec![GoldenInput {
+            ids: vec![10],
+            max_new: 2,
+        }],
+        tokens: vec![vec![1, 2]],
+        acc_bytes: b"old".to_vec(),
+        first_lps: vec![-0.1],
+        tf_lps: Some(vec![]),
+        ..Default::default()
+    };
+    let out = check(&mut state, &*seam);
+    assert!(out.ok);
+    // lp0 err 0.0000, jaccard {2,1}∩{1,2}/{1,2} = 1.00
+    assert_eq!(out.reason, "spec_lossless(lp0_err=0.0000,jac=1.00)");
+}
+
+#[test]
+fn hostile_pack_json_and_tolerance_literals_are_typed_rejects() {
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let pack = td.join("reference.json");
+
+    // Unparseable file → integrity/schema mismatch (no panic).
+    std::fs::write(&pack, b"{not json at all").unwrap();
+    let mut st = GoldenState::default();
+    let err = load_reference_pack(&ctx(&model, "reference"), &mut st, &pack).unwrap_err();
+    assert_eq!(err.message, "Reference pack integrity/schema mismatch");
+
+    // NaN / inf / out-of-range tolerance literals: JSON cannot express
+    // NaN/inf, and serde_json rejects 1e999 ("number out of range"), so
+    // every hostile non-finite tolerance vector dies at parse with the
+    // same typed reject — the is_finite() bound is belt-and-braces for
+    // any Value built in-process.
+    let good = {
+        let state = state_one();
+        save_reference_pack(&ctx(&model, "reference"), &state, &pack).unwrap();
+        std::fs::read_to_string(&pack).unwrap()
+    };
+    for literal in ["NaN", "1e999", "-1e999", "Infinity"] {
+        let hostile = good.replace("[0.025,0.095,0.025]", &format!("[{literal},0.095,0.025]"));
+        assert_ne!(hostile, good, "tolerance triple not found in pack");
+        std::fs::write(&pack, hostile.clone()).unwrap();
+        // Keep the sidecar consistent so the parse/integrity layer is what
+        // fires, not a stale anchor.
+        if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&hostile) {
+            let payload = doc["payload"].clone();
+            std::fs::write(anchor_path(&pack), pack_payload_digest(&payload)).unwrap();
+        }
+        let mut st2 = GoldenState::default();
+        let err = load_reference_pack(&ctx(&model, "reference"), &mut st2, &pack).unwrap_err();
+        assert_eq!(
+            err.message, "Reference pack integrity/schema mismatch",
+            "literal {literal}"
+        );
+    }
+
+    // Finite but huge (parses fine) → tolerance ceiling rejects. Refresh
+    // BOTH the in-file sha and the sidecar so the ceiling check is what
+    // fires, not a stale digest.
+    let hostile = good.replace("[0.025,0.095,0.025]", "[1.7e308,0.095,0.025]");
+    let mut doc: serde_json::Value = serde_json::from_str(&hostile).unwrap();
+    let payload = doc["payload"].clone();
+    doc["sha256"] = serde_json::json!(pack_payload_digest(&payload));
+    let text = serde_json::to_string(&doc).unwrap();
+    std::fs::write(&pack, &text).unwrap();
+    std::fs::write(anchor_path(&pack), pack_payload_digest(&payload)).unwrap();
+    let mut st3 = GoldenState::default();
+    let err = load_reference_pack(&ctx(&model, "reference"), &mut st3, &pack).unwrap_err();
+    assert_eq!(err.message, "Reference pack tolerances out of bounds");
+    drop(std::fs::remove_dir_all(&td));
+}

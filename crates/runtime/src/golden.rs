@@ -33,9 +33,17 @@
 //!   a `<pack>.sha256` sidecar and `load_reference_pack` REQUIRES it
 //!   (self-attested packs rejected), and load bounds the tolerance triple
 //!   (exactly 3 finite values ≤ 10× the calibration floors). The in-file
-//!   digest remains a corruption check; the sidecar is the anchor an
-//!   attacker with run-dir write access can still rewrite (out-of-band
-//!   authenticity is M3+ territory — see the report/PORT_MAP note).
+//!   digest remains a corruption check.
+//! - M3 prereq (T4 report §1.2 close-out): the sidecar lives in the same
+//!   run dir as the pack, so a run-dir-write attacker can rewrite both.
+//!   [`save_reference_pack_anchored`] / [`load_reference_pack_anchored`]
+//!   add an OUT-OF-BAND digest pin under [`repo_anchor_dir`]
+//!   (`<repo_root>/.redrsi/anchors` — outside any run dir): the pin is
+//!   authoritative when present (mismatch = hard reject), and its absence
+//!   degrades to sidecar-only mode with an explicit weak-anchor diagnostic
+//!   (returned + echoed to stderr — never a silent fail-open). The
+//!   unanchored [`save_reference_pack`] / [`load_reference_pack`] keep the
+//!   exact T4 behavior for existing callers (hotswap `GoldenGate::lock`).
 
 use std::collections::BTreeSet;
 use std::io;
@@ -670,6 +678,82 @@ fn anchor_path_of(pack: &Path) -> PathBuf {
 /// Sidecar pins are 64 hex chars; bound the read anyway (shared run dir).
 const MAX_ANCHOR_READ: u64 = 4096;
 
+// ---------------------------------------------------------------------------
+// Out-of-band anchoring (M3 prereq — T4 report §1.2 close-out)
+// ---------------------------------------------------------------------------
+
+/// Repo-side state dir for out-of-band reference-pack pins:
+/// `<repo_root>/.redrsi/anchors`. Boring-dot-dir convention consistent with
+/// the repo's `.redrsi.env` (envfile.rs) and deliberately OUTSIDE any run
+/// dir: a run-dir-write attacker (the T4 §1.2 threat) cannot reach it.
+/// The caller supplies the repo root; this helper only fixes the layout.
+pub fn repo_anchor_dir(repo_root: &Path) -> PathBuf {
+    repo_root.join(".redrsi").join("anchors")
+}
+
+/// Out-of-band pin path for `pack` under `anchor_dir`: same `<name>.sha256`
+/// convention as the run-dir sidecar, but in the (unwritable-by-attacker)
+/// state dir.
+pub fn anchor_pin_path(anchor_dir: &Path, pack: &Path) -> PathBuf {
+    let mut name = pack.file_name().unwrap_or_default().to_os_string();
+    name.push(".sha256");
+    anchor_dir.join(name)
+}
+
+/// How strongly a loaded pack's digest was anchored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackAnchorStrength {
+    /// Verified against the out-of-band pin — a run-dir-write attacker
+    /// cannot forge this (pin lives outside the run dir).
+    OutOfBand,
+    /// Out-of-band pin absent; the in-run-dir sidecar was the only anchor.
+    /// WEAK: a run-dir-write attacker can rewrite pack + sidecar together.
+    /// Always carries a diagnostic (returned + echoed) — never silent.
+    WeakSidecar,
+}
+
+/// Result of [`load_reference_pack_anchored`]: the pack sha256 plus the
+/// anchor-strength verdict the caller must surface (verdict/journal
+/// stamping can record it; nothing downstream may treat WeakSidecar as
+/// OutOfBand).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchoredPack {
+    pub sha: String,
+    pub strength: PackAnchorStrength,
+    /// `Some` exactly when `strength == WeakSidecar` — the explicit
+    /// weak-anchor diagnostic (also echoed to stderr at load time).
+    pub diagnostic: Option<String>,
+}
+
+/// `save_reference_pack` PLUS the out-of-band pin: writes the pack, its
+/// run-dir sidecar (T4 behavior), and the authoritative digest pin under
+/// `anchor_dir` (typically [`repo_anchor_dir`]). Fail-closed at save: if
+/// the pin cannot be written, this returns `Err` (the pack/sidecar may
+/// exist without a pin; the next load then degrades loudly to
+/// WeakSidecar). Integration point: `GoldenGate::lock` (hotswap.rs) should
+/// call [`lock_verified_golden_reference_anchored`] once the repo root is
+/// threaded to boot; the unanchored pair stays for existing callers.
+pub fn save_reference_pack_anchored(
+    ctx: &PackContext<'_>,
+    state: &GoldenState,
+    path: &Path,
+    anchor_dir: &Path,
+) -> Result<String, GoldenError> {
+    let sha = save_reference_pack(ctx, state, path)?;
+    std::fs::create_dir_all(anchor_dir)?;
+    write_no_follow(&anchor_pin_path(anchor_dir, path), sha.as_bytes())?;
+    Ok(sha)
+}
+
+/// Which anchor the load path enforces.
+enum AnchorMode<'a> {
+    /// T4 behavior exactly: sidecar required, nothing out-of-band.
+    SidecarOnly,
+    /// Out-of-band pin (under `dir`) is authoritative when present; its
+    /// absence degrades to the sidecar with a weak-anchor diagnostic.
+    OutOfBand(&'a Path),
+}
+
 /// Tolerance ceilings (M2-B T4, HIGH-2): 10× the calibration floor triple
 /// 0.025/0.095/0.025. A pack above these would make the Level-2 Δp screen
 /// a no-op (`div <= tol` always true) — the review's hard bound.
@@ -818,14 +902,64 @@ fn numerical_reference_complete(inputs: &[Value], tokens: &[Value]) -> bool {
 /// digest; missing/mismatched pins are typed rejects. Tolerances are bounded
 /// at load (exactly 3 finite values per slot within `TOL_CEILINGS`).
 /// Residual trust note: an attacker with run-dir write access can rewrite
-/// the pin too — full authenticity needs an out-of-band anchor (M3+); the
-/// bounded tolerances + identity/workload pins keep the screen useful
-/// regardless.
+/// the pin too — [`load_reference_pack_anchored`] closes that with an
+/// out-of-band pin; the bounded tolerances + identity/workload pins keep
+/// the screen useful regardless.
 pub fn load_reference_pack(
     ctx: &PackContext<'_>,
     state: &mut GoldenState,
     path: &Path,
 ) -> Result<String, GoldenError> {
+    load_reference_pack_inner(ctx, state, path, AnchorMode::SidecarOnly).map(|(sha, _)| sha)
+}
+
+/// Out-of-band-anchored load (M3 prereq — T4 report §1.2 close-out).
+///
+/// Anchor rules, in order:
+/// 1. The out-of-band pin under `anchor_dir` (written by
+///    [`save_reference_pack_anchored`]) is AUTHORITATIVE when present:
+///    it must equal the recomputed payload digest, else typed reject
+///    `"Reference pack out-of-band anchor mismatch"`. A run-dir-write
+///    attacker cannot forge it (the pin lives outside the run dir).
+/// 2. Pin absent → fall back to the T4 sidecar-only check (sidecar still
+///    REQUIRED — self-attested packs rejected) and return
+///    [`PackAnchorStrength::WeakSidecar`] with an explicit diagnostic
+///    (also echoed to stderr). Never a silent fail-open: the caller gets
+///    the verdict in [`AnchoredPack::diagnostic`] and must surface it.
+/// 3. Pin present but unreadable for a non-missing reason (permissions,
+///    oversized plant) → hard reject; only `NotFound` degrades.
+pub fn load_reference_pack_anchored(
+    ctx: &PackContext<'_>,
+    state: &mut GoldenState,
+    path: &Path,
+    anchor_dir: &Path,
+) -> Result<AnchoredPack, GoldenError> {
+    let (sha, weak) =
+        load_reference_pack_inner(ctx, state, path, AnchorMode::OutOfBand(anchor_dir))?;
+    let (strength, diagnostic) = match weak {
+        Some(diag) => {
+            eprintln!("{diag}");
+            (PackAnchorStrength::WeakSidecar, Some(diag))
+        }
+        None => (PackAnchorStrength::OutOfBand, None),
+    };
+    Ok(AnchoredPack {
+        sha,
+        strength,
+        diagnostic,
+    })
+}
+
+/// Shared load body. `AnchorMode` selects the anchor policy; everything
+/// after the anchor check (identity, workload, shape, tolerances) is
+/// identical for both. Returns `(sha, weak-anchor diagnostic)` — the
+/// diagnostic is `Some` only in OutOfBand mode when the pin was missing.
+fn load_reference_pack_inner(
+    ctx: &PackContext<'_>,
+    state: &mut GoldenState,
+    path: &Path,
+    mode: AnchorMode<'_>,
+) -> Result<(String, Option<String>), GoldenError> {
     // M2-B T1 (MEDIUM-1): stat-capped read before parsing (pack ≤ 64 MiB).
     let text = read_text_capped(path, MAX_PACK_READ)?;
     let document: Value = serde_json::from_str(&text)
@@ -843,20 +977,49 @@ pub fn load_reference_pack(
     if sha != digest(&data) || data.get("schema").and_then(Value::as_i64) != Some(1) {
         return Err(GoldenError::new("Reference pack integrity/schema mismatch"));
     }
-    // External anchor (HIGH-2): refuse self-attested packs (no sidecar) and
-    // pins that do not match the recomputed payload digest.
-    let anchor = anchor_path_of(path);
-    let pin = match read_capped(&anchor, MAX_ANCHOR_READ) {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_owned(),
-        Err(_) => {
-            return Err(GoldenError::new(
-                "Reference pack lacks external digest anchor (self-attested)",
-            ));
+    // External anchor: out-of-band pin authoritative when present (M3);
+    // otherwise the T4 sidecar rules (refuse self-attested packs and pins
+    // that do not match the recomputed payload digest).
+    let recomputed = digest(&data);
+    let weak = match mode {
+        AnchorMode::SidecarOnly => {
+            require_sidecar_anchor(path, &recomputed)?;
+            None
+        }
+        AnchorMode::OutOfBand(anchor_dir) => {
+            let pin = anchor_pin_path(anchor_dir, path);
+            match read_capped(&pin, MAX_ANCHOR_READ) {
+                Ok(bytes) => {
+                    let pin_text = String::from_utf8_lossy(&bytes).trim().to_owned();
+                    if pin_text != recomputed {
+                        return Err(GoldenError::new(
+                            "Reference pack out-of-band anchor mismatch",
+                        ));
+                    }
+                    None
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // Degrade to sidecar-only — but LOUDLY (M3 prereq:
+                    // never a silent fail-open).
+                    require_sidecar_anchor(path, &recomputed)?;
+                    Some(format!(
+                        "weak anchor: reference pack {} has no out-of-band pin at {} — \
+                         verified sidecar-only (a run-dir-write attacker can rewrite \
+                         pack and sidecar together)",
+                        path.display(),
+                        pin.display()
+                    ))
+                }
+                Err(e) => {
+                    return Err(GoldenError::new(format!(
+                        "Reference pack out-of-band anchor unreadable ({}): {}",
+                        pin.display(),
+                        e
+                    )));
+                }
+            }
         }
     };
-    if pin != digest(&data) {
-        return Err(GoldenError::new("Reference pack digest anchor mismatch"));
-    }
     if digest(&data["model_identity"]) != digest(&model_identity(ctx.model_path)) {
         return Err(GoldenError::new(
             "Reference pack belongs to different model metadata/weight manifest",
@@ -981,7 +1144,26 @@ pub fn load_reference_pack(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(sha)
+    Ok((sha, weak))
+}
+
+/// T4 sidecar rule extracted for sharing: `<pack>.sha256` REQUIRED and
+/// equal to the recomputed payload digest; missing/mismatched are typed
+/// rejects (exact T4 error strings — byte-stable for existing callers).
+fn require_sidecar_anchor(pack: &Path, recomputed: &str) -> Result<(), GoldenError> {
+    let anchor = anchor_path_of(pack);
+    let pin = match read_capped(&anchor, MAX_ANCHOR_READ) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_owned(),
+        Err(_) => {
+            return Err(GoldenError::new(
+                "Reference pack lacks external digest anchor (self-attested)",
+            ));
+        }
+    };
+    if pin != recomputed {
+        return Err(GoldenError::new("Reference pack digest anchor mismatch"));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1032,8 +1214,55 @@ pub fn lock_verified_golden_reference(
     reference_pack: Option<&Path>,
     run_dir: &Path,
 ) -> Result<String, GoldenError> {
+    lock_inner(ctx, state, seam, reference_pack, run_dir, None).map(|(sha, _)| sha)
+}
+
+/// Anchored lock (M3 prereq — T4 report §1.2 close-out): identical to
+/// [`lock_verified_golden_reference`] except that the reference pack is
+/// loaded through [`load_reference_pack_anchored`] and, on the fresh-lock
+/// path, saved through [`save_reference_pack_anchored`] with the out-of-band
+/// pin under `anchor_dir` (typically [`repo_anchor_dir`]). Returns the sha
+/// plus the anchor-strength verdict — callers (boot-time `GoldenGate`
+/// wiring, verdict/journal stamping) must surface a WeakSidecar diagnostic
+/// rather than dropping it. Integration point: `GoldenGate::lock`
+/// (hotswap.rs, out of this task's scope) should delegate here once the
+/// repo root is threaded to boot.
+pub fn lock_verified_golden_reference_anchored(
+    ctx: &PackContext<'_>,
+    state: &mut GoldenState,
+    seam: &dyn InferenceSeam,
+    reference_pack: Option<&Path>,
+    run_dir: &Path,
+    anchor_dir: &Path,
+) -> Result<AnchoredPack, GoldenError> {
+    let (sha, weak) = lock_inner(ctx, state, seam, reference_pack, run_dir, Some(anchor_dir))?;
+    let (strength, diagnostic) = match weak {
+        Some(diag) => (PackAnchorStrength::WeakSidecar, Some(diag)),
+        None => (PackAnchorStrength::OutOfBand, None),
+    };
+    Ok(AnchoredPack {
+        sha,
+        strength,
+        diagnostic,
+    })
+}
+
+fn lock_inner(
+    ctx: &PackContext<'_>,
+    state: &mut GoldenState,
+    seam: &dyn InferenceSeam,
+    reference_pack: Option<&Path>,
+    run_dir: &Path,
+    anchor_dir: Option<&Path>,
+) -> Result<(String, Option<String>), GoldenError> {
     if let Some(pack_path) = reference_pack {
-        let sha = load_reference_pack(ctx, state, pack_path)?;
+        let (sha, weak) = match anchor_dir {
+            Some(dir) => {
+                let ap = load_reference_pack_anchored(ctx, state, pack_path, dir)?;
+                (ap.sha, ap.diagnostic)
+            }
+            None => (load_reference_pack(ctx, state, pack_path)?, None),
+        };
         let outcome = run_golden_accuracy(state, false, true, seam)?;
         write_validation(run_dir, outcome.ok, &outcome.reason, &sha)?;
         if !outcome.ok {
@@ -1042,7 +1271,7 @@ pub fn lock_verified_golden_reference(
                 outcome.reason
             )));
         }
-        return Ok(sha);
+        return Ok((sha, weak));
     }
 
     // Fresh lock. `_tokenize_golden_texts_via_server` (:367) is deferred —
@@ -1101,7 +1330,12 @@ pub fn lock_verified_golden_reference(
             state.tol_w_kl = kl;
         }
     }
-    save_reference_pack(ctx, state, &run_dir.join("reference_pack.json"))
+    let pack_path = run_dir.join("reference_pack.json");
+    let sha = match anchor_dir {
+        Some(dir) => save_reference_pack_anchored(ctx, state, &pack_path, dir)?,
+        None => save_reference_pack(ctx, state, &pack_path)?,
+    };
+    Ok((sha, None))
 }
 
 // ---------------------------------------------------------------------------
