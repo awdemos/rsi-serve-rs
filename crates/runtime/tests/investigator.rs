@@ -2,7 +2,9 @@
 //! `redrsi_serve/investigator.py` (597 ln; M4 T14 / PORT_MAP §6.3-3).
 //!
 //! Hermetic by construction: scripted step runners, fake clocks, fake CLI
-//! launchers, temp-dir engine trees. No network, no GPU, no subprocess.
+//! launchers, temp-dir engine trees. No network, no GPU, no subprocess —
+//! except the M4-delta M3 fence tests at the tail, which deliberately
+//! spawn short-lived local helpers (the fence IS the subprocess boundary).
 //! Exact upstream reason strings are asserted wherever upstream pins one.
 
 use std::collections::BTreeMap;
@@ -13,8 +15,8 @@ use std::time::Duration;
 use rsi_runtime::{
     CliLauncher, CliRunFailure, CliRunOutput, ExternalCLIInvestigator, InvestigateRequest,
     InvestigationBudget, InvestigationToolbox, InvestigatorBackend, InvestigatorError, MicroProbe,
-    NativeReActInvestigator, RealSteadyClock, SOFT_BUDGET_SEC, SOFT_BUDGET_STEPS, SteadyClock,
-    StepRunner, TaskNotesManager, TokenUsage, sanitize_untrusted_text,
+    NativeReActInvestigator, RealCliLauncher, RealSteadyClock, SOFT_BUDGET_SEC, SOFT_BUDGET_STEPS,
+    SteadyClock, StepRunner, TaskNotesManager, TokenUsage, sanitize_untrusted_text,
 };
 use serde_json::{Value, json};
 
@@ -909,6 +911,70 @@ fn search_codebase_regex_semantics_parity() {
 }
 
 #[test]
+fn search_codebase_symlink_cycle_terminates_without_crash() {
+    // Hostile (M4-delta M3): engine_dir carries an a -> b, b -> a directory
+    // symlink cycle. Upstream's walker (`Path.rglob`, investigator.py:258)
+    // never descends symlinked dirs — verified on CPython 3.14 (and 3.12's
+    // `_RecursiveWildcardSelector` walks with follow_symlinks=False): the
+    // cycle terminates and yields nothing. The pre-fix Rust walker recursed
+    // on `path.is_dir()` (follows symlinks). NOTE: a 2-cycle alone is
+    // kernel-caught (stat hits ELOOP, so is_dir() is false and the review's
+    // exact repro cannot recurse) — the real unbounded trigger is a link
+    // resolving to an ancestor (`selflink -> .`): every stat succeeds and
+    // the walk never terminates → stack overflow abort. Must terminate with
+    // a typed outcome, controller alive.
+    let t = TempDir::new("symcycle");
+    let dir = t.path().join("eng");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("real.py"), "NEEDLE here\n").unwrap();
+    std::os::unix::fs::symlink("loopb", dir.join("loopa")).unwrap();
+    std::os::unix::fs::symlink("loopa", dir.join("loopb")).unwrap();
+    std::os::unix::fs::symlink(".", dir.join("selflink")).unwrap();
+    // Leak guard: symlink to a tree outside base with a marker. Upstream's
+    // rglob never enters it; per-match containment (:264) would skip it
+    // anyway — the marker must never surface.
+    let outside = TempDir::new("symcycle-out");
+    std::fs::write(outside.path().join("secret.py"), "NEEDLE outside\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.join("ext")).unwrap();
+
+    let tb = open_toolbox(&dir, json!({}), None, BTreeMap::new());
+    let out = tb
+        .execute_tool("search_codebase", &json!({"pattern": "NEEDLE"}))
+        .unwrap();
+    assert_eq!(out.value["ok"], json!(true));
+    let files: Vec<String> = out.value["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["file"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(files, vec!["real.py".to_owned()]);
+
+    // A symlinked FILE still matches (upstream parity: rglob yields it and
+    // `p.is_file()` follows the link) — the walker must not over-refuse.
+    std::os::unix::fs::symlink("real.py", dir.join("alias.py")).unwrap();
+    let out = tb
+        .execute_tool("search_codebase", &json!({"pattern": "NEEDLE"}))
+        .unwrap();
+    let files: Vec<String> = out.value["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["file"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(files, vec!["alias.py".to_owned(), "real.py".to_owned()]);
+
+    // Controller alive after the hostile walk.
+    let out = tb
+        .execute_tool(
+            "read_file_range",
+            &json!({"path": "real.py", "start_line": 1}),
+        )
+        .unwrap();
+    assert_eq!(out.value["ok"], json!(true));
+}
+
+#[test]
 fn inspect_runtime_state_aspect_lookup_and_truthiness() {
     let t = TempDir::new("irs");
     let snap =
@@ -1737,4 +1803,110 @@ fn external_cli_malformed_json_slice_is_typed_error() {
         matches!(&err, InvestigatorError::StepRunner(_)),
         "got {err:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// M4-delta M3 fence tests: RealCliLauncher wall-clock guarantee. These
+// intentionally spawn short-lived local helper processes (the only
+// subprocess use in this file) — the fence under test IS the subprocess
+// boundary.
+// ---------------------------------------------------------------------------
+
+fn write_script(path: &Path, body: &str) {
+    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn real_cli_launcher_timeout_kills_fd_holding_process_group() {
+    // Hostile (M4-delta M2): the CLI hangs while a forked grandchild keeps
+    // stdout+stderr open. Upstream `subprocess.run(timeout=...)`
+    // (investigator.py:562-568, TimeoutExpired at :588-597) bounds the wall
+    // clock via communicate's selector but kills only the DIRECT child; the
+    // pre-fix Rust fence joined the stderr drainer and blocked past the
+    // deadline until the sleeper died. The fence must fire at ~timeout and
+    // kill the whole process group.
+    let t = TempDir::new("cli-fence");
+    let pidfile = t.path().join("holder.pid");
+    let script = t.path().join("holder.sh");
+    write_script(
+        &script,
+        &format!("sleep 12 & echo $! > '{}'\nwait\n", pidfile.display()),
+    );
+    let start = std::time::Instant::now();
+    let res = RealCliLauncher.run(
+        &[script.display().to_string()],
+        t.path(),
+        Duration::from_secs(1),
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(res, Err(CliRunFailure::TimedOut)),
+        "expected TimedOut, got {res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "fence overshot deadline: {elapsed:?}"
+    );
+    // The fd-holding grandchild died with the group (killed, not orphaned).
+    let pid: u32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    for _ in 0..50 {
+        if !proc.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !proc.exists(),
+        "grandchild pid {pid} survived the group kill"
+    );
+}
+
+#[test]
+fn real_cli_launcher_success_path_bounded_with_fd_holding_grandchild() {
+    // Hostile (M4-delta M2), success leg: the child exits 0 immediately but
+    // a backgrounded holder keeps the stdout write end open. The post-exit
+    // stdout drain must be bounded (pre-fix: `read_to_end` blocked until the
+    // holder died — after the deadline logic had already exited).
+    let t = TempDir::new("cli-exit-holder");
+    let script = t.path().join("exit-holder.sh");
+    write_script(&script, "sleep 8 &\nexit 0\n");
+    let start = std::time::Instant::now();
+    let res = RealCliLauncher.run(
+        &[script.display().to_string()],
+        t.path(),
+        Duration::from_secs(3),
+    );
+    let elapsed = start.elapsed();
+    match res {
+        Ok(out) => assert_eq!(out.code, 0),
+        Err(e) => panic!("expected early-exit Ok, got {e:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "stdout drain outlived the holder: {elapsed:?}"
+    );
+}
+
+#[test]
+fn real_cli_launcher_captures_stdout_and_exit_code() {
+    // Positive control for the fence rewrite: ordinary capture is intact.
+    let t = TempDir::new("cli-ok");
+    let script = t.path().join("ok.sh");
+    write_script(&script, "echo hello-out\nexit 3\n");
+    let res = RealCliLauncher
+        .run(
+            &[script.display().to_string()],
+            t.path(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(res.code, 3);
+    assert!(res.stdout.contains("hello-out"), "got {:?}", res.stdout);
 }
