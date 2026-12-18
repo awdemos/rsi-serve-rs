@@ -1910,3 +1910,315 @@ fn real_cli_launcher_captures_stdout_and_exit_code() {
     assert_eq!(res.code, 3);
     assert!(res.stdout.contains("hello-out"), "got {:?}", res.stdout);
 }
+
+// ---------------------------------------------------------------------------
+// M4-delta LOW findings (L1-L6) — hostile regression tests
+// (.superpowers/adv-review-m4-2026-12-18/m4-delta.md, 'LOW findings').
+// ---------------------------------------------------------------------------
+
+/// Recursively assert every string leaf is free of C0/C1 control chars.
+fn assert_control_free(v: &Value, where_: &str) {
+    match v {
+        Value::String(s) => assert!(
+            s.chars().all(|c| !c.is_control()),
+            "control char in {where_}: {s:?}"
+        ),
+        Value::Array(items) => {
+            for (i, x) in items.iter().enumerate() {
+                assert_control_free(x, &format!("{where_}[{i}]"));
+            }
+        }
+        Value::Object(map) => {
+            for (k, x) in map {
+                assert_control_free(x, &format!("{where_}.{k}"));
+            }
+        }
+        _ => {}
+    }
+}
+
+// -- L1: symlinked notes artifacts refused; loaded leaves sanitized ----------
+
+#[test]
+fn notes_open_refuses_symlinked_notes_artifacts() {
+    let t = TempDir::new("notes-symlink");
+    // Crafted unsanitized notes behind a symlink (the review's plant).
+    let crafted = t.path().join("crafted.json");
+    std::fs::write(
+        &crafted,
+        "{\"confirmed_facts\": [\"\\u001b[31mFAKE\\u001b[0m fact\"], \"open_clues\": []}",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&crafted, t.path().join("task_notes.json")).unwrap();
+    let err = TaskNotesManager::open(t.path()).unwrap_err();
+    assert!(
+        matches!(err, InvestigatorError::NotesLoadRefused(_)),
+        "symlinked task_notes.json must be a typed refusal, got {err:?}"
+    );
+
+    // TASK_NOTES.md gets the same refusal (write twin: write_no_follow
+    // already refuses symlinked targets; open must not adopt them either).
+    let t2 = TempDir::new("notes-symlink-md");
+    std::os::unix::fs::symlink(&crafted, t2.path().join("TASK_NOTES.md")).unwrap();
+    let err2 = TaskNotesManager::open(t2.path()).unwrap_err();
+    assert!(
+        matches!(err2, InvestigatorError::NotesLoadRefused(_)),
+        "symlinked TASK_NOTES.md must be a typed refusal, got {err2:?}"
+    );
+    // The symlink target itself is untouched (victim-intact, V3 pattern).
+    assert!(
+        std::fs::symlink_metadata(&crafted)
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+}
+
+#[test]
+fn notes_open_sanitizes_loaded_leaves() {
+    let t = TempDir::new("notes-load-sanitize");
+    // Planted (regular-file) notes with ANSI + line-forging structure.
+    std::fs::write(
+        t.path().join("task_notes.json"),
+        "{\"confirmed_facts\": [\"\\u001b[2Jplanted\\n## forged header\", \"\\u0007bel\"], \
+         \"round_journal\": [{\"round\": 1, \"outcome_class\": \"OTHER\", \
+         \"hypothesis\": \"h\\u001b[31mx\", \"result\": \"r\"}]}",
+    )
+    .unwrap();
+    let mut notes = notes_in(t.path());
+    let facts = notes.to_dict()["confirmed_facts"]
+        .as_array()
+        .unwrap()
+        .clone();
+    // ANSI stripped, C0 folded to space — no forgeable line structure.
+    // (A stray BEL is DROPPED by strip_ansi_sequences per the team
+    // precedent rule table — not folded — cf. the :502 vector.)
+    assert_eq!(facts[0], json!("planted ## forged header"));
+    assert_eq!(facts[1], json!("bel"));
+    let md = notes.render_markdown(12);
+    assert!(
+        md.chars().all(|c| !c.is_control() || c == '\n'),
+        "planted content reached render_markdown with control chars"
+    );
+    assert!(
+        !md.lines().any(|l| l == "## forged header"),
+        "planted fact forged a markdown header line"
+    );
+    // Sanitized content also round-trips: next save rewrites clean.
+    notes.update_open_clues(&[]).unwrap();
+    let reloaded: Value =
+        serde_json::from_str(&std::fs::read_to_string(t.path().join("task_notes.json")).unwrap())
+            .unwrap();
+    assert_control_free(&reloaded, "saved task_notes.json");
+}
+
+// -- L2: count caps + typed oversized refusal --------------------------------
+
+#[test]
+fn notes_journal_count_cap_bounds_flood() {
+    let t = TempDir::new("notes-flood");
+    let mut notes = notes_in(t.path());
+    // Review test idea (20k calls) scaled to 2k = 8x the cap: the cap is
+    // enforced per push (truncate-oldest), so scale does not change what
+    // is proven, and every call pays write_no_follow fsyncs (~50ms each
+    // on a busy host — 20k made this suite ~100s slower for no extra
+    // coverage). The file must stay bounded, not grow toward the 8 MiB
+    // load cap.
+    const N: i64 = 2_000;
+    for i in 0..N {
+        notes
+            .record_round_outcome(i, "OTHER", &format!("h{i}"), &format!("r{i}"), None)
+            .unwrap();
+    }
+    let journal = notes.to_dict()["round_journal"].as_array().unwrap().clone();
+    assert_eq!(journal.len(), 256, "journal must be count-capped");
+    // Truncate-oldest: the NEWEST 256 rounds survive.
+    assert_eq!(journal[0]["round"], json!(N - 256));
+    assert_eq!(journal[255]["round"], json!(N - 1));
+    let bytes = std::fs::metadata(t.path().join("task_notes.json"))
+        .unwrap()
+        .len();
+    assert!(
+        bytes < 512 * 1024,
+        "flooded notes file grew to {bytes} bytes"
+    );
+}
+
+#[test]
+fn notes_oversized_load_is_typed_refusal() {
+    let t = TempDir::new("notes-oversized");
+    // >8 MiB planted notes file: typed refusal, never silent-empty.
+    let big = format!(
+        "{{\"confirmed_facts\": [\"{}\"]}}",
+        "x".repeat(9 * 1024 * 1024)
+    );
+    std::fs::write(t.path().join("task_notes.json"), big).unwrap();
+    let err = TaskNotesManager::open(t.path()).unwrap_err();
+    assert!(
+        matches!(err, InvestigatorError::NotesLoadRefused(_)),
+        "oversized notes must be a typed refusal, got {err:?}"
+    );
+}
+
+#[test]
+fn notes_load_caps_planted_arrays() {
+    let t = TempDir::new("notes-planted-arrays");
+    // Planted oversized array UNDER the byte cap: load truncates
+    // oldest-kept so memory (and the next save) stay bounded.
+    let journal: Vec<Value> = (0..10_000)
+        .map(|i| json!({"round": i, "outcome_class": "OTHER", "hypothesis": "h", "result": "r"}))
+        .collect();
+    std::fs::write(
+        t.path().join("task_notes.json"),
+        json!({"round_journal": journal}).to_string(),
+    )
+    .unwrap();
+    let notes = notes_in(t.path());
+    let j = notes.to_dict()["round_journal"].as_array().unwrap().clone();
+    assert_eq!(j.len(), 256);
+    assert_eq!(j[0]["round"], json!(9_744), "newest entries kept");
+}
+
+// -- L3: CLI decision sanitized in the report (native-path parity) -----------
+
+#[test]
+fn external_cli_decision_sanitized_in_report() {
+    let t = TempDir::new("cli-decision-sanitize");
+    seed_engine(t.path());
+    // Review test idea: \u{1b}[2J inside the CLI stdout JSON decision.
+    let stdout = "noise {\"action\": \"propose_candidate\", \"summary\": \"a\\u001b[2Jb\", \
+                  \"detail\": {\"n\": \"\\u0007\"}} tail"
+        .to_string();
+    let launcher = ScriptedLauncher::new(true, Ok(CliRunOutput { code: 0, stdout }));
+    let inv = cli_inv(launcher, "codex");
+    let tb = open_toolbox(t.path(), json!({}), None, BTreeMap::new());
+    let mut notes = notes_in(t.path());
+    let out_dir = t.path().join("out");
+    let report = inv
+        .investigate(
+            InvestigateRequest {
+                round_num: 1,
+                toolbox: &tb,
+                task_notes: &mut notes,
+                context: &json!({}),
+                budget: &default_budget(),
+                out_dir: &out_dir,
+            },
+            &RealSteadyClock,
+        )
+        .unwrap();
+    assert_eq!(report["decision"]["summary"], json!("ab"));
+    assert_eq!(report["decision"]["detail"]["n"], json!(""));
+    assert_control_free(&report, "cli report");
+    // The written artifact matches the returned report (write parity).
+    let written: Value = serde_json::from_str(
+        &std::fs::read_to_string(out_dir.join("investigation_report.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(written, report);
+}
+
+// -- L4: hostile line arguments saturate, never panic (debug builds) ---------
+
+#[test]
+fn read_file_range_hostile_line_args_saturate_no_panic() {
+    let t = TempDir::new("tbr-overflow");
+    seed_engine(t.path());
+    let tb = open_toolbox(t.path(), json!({}), None, BTreeMap::new());
+    // 9e18 fits i64, but start + count - 1 overflows (review :939).
+    let out = tb
+        .execute_tool(
+            "read_file_range",
+            &json!({
+                "path": "kernels/flash.py",
+                "start_line": 9_000_000_000_000_000_000i64,
+                "count": 9_000_000_000_000_000_000i64
+            }),
+        )
+        .unwrap();
+    assert_eq!(out.value["ok"], json!(true));
+    assert_eq!(out.value["content"], json!(""));
+    // 1e19 saturates int_or's float cast to i64::MAX — start + 160
+    // overflows (review :942).
+    let out2 = tb
+        .execute_tool(
+            "read_file_range",
+            &json!({
+                "path": "kernels/flash.py",
+                "start_line": 10_000_000_000_000_000_000u64,
+                "count": 10_000_000_000_000_000_000u64
+            }),
+        )
+        .unwrap();
+    assert_eq!(out2.value["ok"], json!(true));
+    assert_eq!(out2.value["content"], json!(""));
+}
+
+// -- L5: tool NAME sanitized before prior_steps prompt re-feed ---------------
+
+#[test]
+fn native_trace_tool_name_sanitized_before_prompt_refeed() {
+    let t = TempDir::new("native-tool-name");
+    seed_engine(t.path());
+    let runner = ScriptedRunner::new(vec![
+        // Hostile tool name: ESC[2J must not ride into the trace / next prompt.
+        Ok(tool_reply("x\u{1b}[2J", json!({}))),
+        Ok(reply("insufficient_evidence")),
+    ]);
+    let inv = NativeReActInvestigator::new(runner.clone());
+    let tb = open_toolbox(t.path(), json!({}), None, BTreeMap::new());
+    let mut notes = notes_in(t.path());
+    let out_dir = t.path().join("out");
+    let report = investigate(
+        &inv,
+        &tb,
+        &mut notes,
+        &json!({}),
+        &default_budget(),
+        &out_dir,
+        &RealSteadyClock,
+        1,
+    )
+    .unwrap();
+    assert_eq!(report["steps_trace"][0]["tool"], json!("x"));
+    // The live vector: the NEXT step's prompt window (prior_steps re-feed).
+    let calls = runner.call_log();
+    let prior = &calls[1].2["prior_steps"][0]["tool"];
+    assert_eq!(prior, &json!("x"));
+    assert_control_free(prior, "prior_steps tool");
+}
+
+// -- L6: outcome_class closed set, unknown -> typed fallback -----------------
+
+#[test]
+fn notes_outcome_class_closed_set() {
+    let t = TempDir::new("notes-outcome-class");
+    let mut notes = notes_in(t.path());
+    notes
+        .record_round_outcome(1, "CANDIDATE_ADOPTED", "hyp", "res", None)
+        .unwrap();
+    notes
+        .record_round_outcome(2, "CANDIDATE_REJECTED", "hyp2", "res2", None)
+        .unwrap();
+    // Hostile class: bidi/ESC spoof of an adopted marker.
+    notes
+        .record_round_outcome(3, "CANDIDATE_\u{1b}[2Jspoofed", "h3", "r3", None)
+        .unwrap();
+    let j = notes.to_dict()["round_journal"].clone();
+    assert_eq!(j[0]["outcome_class"], json!("CANDIDATE_ADOPTED"));
+    assert_eq!(j[1]["outcome_class"], json!("CANDIDATE_REJECTED"));
+    assert_eq!(j[2]["outcome_class"], json!("UNKNOWN"));
+    // Hostile class produced NO adopt/reject side effects.
+    assert_eq!(
+        notes.to_dict()["confirmed_facts"],
+        json!(["[R1 Adopted] hyp -> res"])
+    );
+    assert_eq!(
+        notes.to_dict()["falsified_hypotheses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_control_free(&j, "round_journal");
+}
