@@ -8,9 +8,15 @@
 //! Redaction contract: env-derived values (API base, API key) are consumed
 //! here and never appear in errors, `Debug` output, or logs.
 
+pub mod auditor;
 pub mod client;
 pub mod extract;
 
+pub use auditor::{
+    AUDITOR_MAX_TOKENS, AUDITOR_REQUEST_TIMEOUT, AUDITOR_SYSTEM_PROMPT, AUDITOR_TEMPERATURE,
+    Auditor, AuditorError, AuditorVerdict, MAX_RESPONSE_BYTES, build_audit_prompts,
+    resolve_auditor_model,
+};
 pub use client::{
     FixtureCall, FixtureClient, FixtureReply, LlmClient, LlmConfig, LlmError, ReqwestClient,
     config_from_env, cross_source_mismatch, is_private_or_local_url, resolve_config,
