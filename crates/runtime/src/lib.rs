@@ -96,12 +96,14 @@ pub use ownership::{
     reap_zombie_children, terminate_owned,
 };
 pub use profiling::{
-    DeviceHotspot, EngineRelResolver, FastProfileReport, HardwareHotspots, MAX_STACK_TRACE_BYTES,
-    MAX_TRACE_BYTES, NO_DEVICE_EVENTS_NOTE, PROFILE_WORKLOAD_SCOPE, PyFrame, PyHotpath,
-    StageHotspot, StageWaterfall, TRACE_VALID_CATEGORIES, WaterfallConfig, WaterfallMeasurement,
-    attribute_python_stacks, attribute_stage_hotspots, hardware_hotspots, hardware_profile_request,
-    load_trace_document, load_trace_events, measure_stage_waterfall, parse_py_frame,
-    profile_activities, stack_profile_request,
+    DeferredPulseRecovery, DeviceHotspot, EngineRelResolver, FastProfileReport, HardwareHotspots,
+    MAX_STACK_TRACE_BYTES, MAX_TRACE_BYTES, NO_DEVICE_EVENTS_NOTE, PROFILE_WORKLOAD_SCOPE,
+    PulseClock, PulseConfig, PulseEngine, PulseError, PulseOutcome, PulseRecovery, PyFrame,
+    PyHotpath, StageHotspot, StageWaterfall, SystemPulseClock, TRACE_VALID_CATEGORIES,
+    WaterfallConfig, WaterfallMeasurement, attribute_python_stacks, attribute_stage_hotspots,
+    hardware_hotspots, hardware_profile_request, load_trace_document, load_trace_events,
+    measure_stage_waterfall, parse_py_frame, profile_activities, run_profile_pulse,
+    stack_profile_request,
 };
 pub use quality_retest::{
     INSTRUCTION, PairedCycle, QualityConfig, QualityEngine, QualityEngineFactory, QualityError,
@@ -116,9 +118,9 @@ pub use retest::{
     run_replay, summarize,
 };
 pub use seam::{
-    HttpSeam, HttpSeamConfig, InferBatch, InferResult, InferenceSeam, SeamError,
-    build_sglang_payload, build_vllm_payload, last_n_tf, parse_sglang_response, parse_token_id,
-    parse_vllm_response,
+    HttpSeam, HttpSeamConfig, InferBatch, InferResult, InferenceSeam, QualityHttpSeam, SeamError,
+    build_quality_sglang_payload, build_quality_vllm_payload, build_sglang_payload,
+    build_vllm_payload, last_n_tf, parse_sglang_response, parse_token_id, parse_vllm_response,
 };
 pub use spawner::{
     FakeProcScript, FakeProcState, FakeSpawner, ProcessSpawner, RealSpawner, SpawnCall, SpawnError,

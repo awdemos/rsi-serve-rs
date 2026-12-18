@@ -656,3 +656,61 @@ fn ledger_tolerance_hostile_values_are_rejected_before_any_io() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ---------------------------------------------------------------------------
+// M4 follow-up (M3 residue): validator.pid publishes via write_no_follow —
+// a symlink plant in the (operator-chosen, possibly shared) output dir must
+// be refused, never redirected. Pattern: compare.rs 78f4b62.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn validator_pid_symlink_plant_is_refused_victim_intact() {
+    let dir = tempfile_dir("pid-plant");
+    let victim = dir.join("victim");
+    std::fs::write(&victim, b"intact\n").unwrap();
+    std::os::unix::fs::symlink(&victim, dir.join("validator.pid")).unwrap();
+
+    let state = Arc::new(Mutex::new(ReplayState::default()));
+    let mut factory = ScriptedFactory {
+        state: state.clone(),
+    };
+    // The pid write precedes every precondition (retest.py:85-86), so even a
+    // run that would be rejected downstream reaches the sink.
+    let mut src = source();
+    src.accepted.clear();
+    let err = run_replay(&src, &config(), &mut factory, &dir).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("symlink"),
+        "typed no-follow refusal expected, got: {msg}"
+    );
+    assert_eq!(
+        std::fs::read(&victim).unwrap(),
+        b"intact\n",
+        "planted symlink must never redirect the pid write"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validator_pid_bytes_are_exact_after_hardening() {
+    // 3bbd6f9 text-comparison precedent: hardening must not change artifact
+    // bytes — validator.pid stays "{pid}\n" (retest.py:86).
+    let dir = tempfile_dir("pid-exact");
+    let state = Arc::new(Mutex::new(ReplayState {
+        speeds: VecDeque::from([100.0, 120.0, 120.0, 100.0]),
+        ..Default::default()
+    }));
+    let mut factory = ScriptedFactory {
+        state: state.clone(),
+    };
+    let out = run_replay(&source(), &config(), &mut factory, &dir).unwrap();
+    assert!(out.ledger_check.unwrap().within_tolerance);
+    let pid_bytes = std::fs::read(dir.join("validator.pid")).unwrap();
+    assert_eq!(
+        pid_bytes,
+        format!("{}\n", std::process::id()).into_bytes(),
+        "validator.pid content must be byte-identical to the plain-write era"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
