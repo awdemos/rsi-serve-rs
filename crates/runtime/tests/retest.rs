@@ -523,3 +523,136 @@ fn retest_error_display_carries_upstream_exception_type() {
     let rec = err.to_failure_record();
     assert_eq!(rec.error, "RuntimeError: No accepted candidate to retest");
 }
+
+// ---------------------------------------------------------------------------
+// M3 prereq — retest ledger-tolerance re-rule (T6 report §4 / plan item 7).
+// Upstream retest.py has NO ledger comparison (summarize never reads the
+// board; retest.py:99-104 only checks a non-empty accepted_ledger + commit
+// ids), so the cross-check stays as a PORT-ADDED guard with a configurable
+// threshold whose default (5.0%) is documented in code — and the rule's
+// provenance rides into the artifact itself (status.json ledger_check).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ledger_check_records_default_tolerance_and_port_added_provenance() {
+    let dir = tempfile_dir("tol-default");
+    let state = Arc::new(Mutex::new(ReplayState {
+        speeds: VecDeque::from([100.0, 120.0, 120.0, 100.0]),
+        ..Default::default()
+    }));
+    let mut factory = ScriptedFactory {
+        state: state.clone(),
+    };
+    let out = run_replay(&source(), &config(), &mut factory, &dir).unwrap();
+    let check = out
+        .ledger_check
+        .expect("qualified replay checks the ledger");
+    // Default is the documented port-level constant, not an accident.
+    assert_eq!(check.tolerance_pct, 5.0);
+    assert_eq!(
+        check.provenance,
+        "port-added guard; upstream retest.py performs no ledger comparison"
+    );
+    // The artifact itself declares the rule's provenance.
+    let status = read_json(&dir.join("status.json"));
+    let lc = &status["ledger_check"];
+    assert_eq!(lc["tolerance_pct"], 5.0);
+    assert_eq!(
+        lc["provenance"],
+        "port-added guard; upstream retest.py performs no ledger comparison"
+    );
+    assert_eq!(lc["within_tolerance"], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ledger_tolerance_threshold_is_configurable_both_directions() {
+    // Same evidence (ledger 200 vs retested 120 → 40% deviation):
+    // a 50% tolerance accepts it, a 10% tolerance rejects it. The rule is
+    // a threshold a caller can dial, not a hardcoded verdict.
+    let dir = tempfile_dir("tol-wide");
+    let state = Arc::new(Mutex::new(ReplayState {
+        speeds: VecDeque::from([100.0, 120.0, 120.0, 100.0]),
+        ..Default::default()
+    }));
+    let mut factory = ScriptedFactory {
+        state: state.clone(),
+    };
+    let mut src = source();
+    src.accepted[0].after_tok_s = 200.0;
+    let mut wide = config();
+    wide.ledger_tol_pct = 50.0;
+    let out = run_replay(&src, &wide, &mut factory, &dir).unwrap();
+    let check = out.ledger_check.unwrap();
+    assert!(
+        check.within_tolerance,
+        "40% deviation is within a 50% tolerance"
+    );
+    assert_eq!(check.tolerance_pct, 50.0);
+    assert!(out.failures.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir2 = tempfile_dir("tol-narrow");
+    let state2 = Arc::new(Mutex::new(ReplayState {
+        speeds: VecDeque::from([100.0, 120.0, 120.0, 100.0]),
+        ..Default::default()
+    }));
+    let mut factory2 = ScriptedFactory {
+        state: state2.clone(),
+    };
+    let mut narrow = config();
+    narrow.ledger_tol_pct = 10.0;
+    let out2 = run_replay(&src, &narrow, &mut factory2, &dir2).unwrap();
+    let check2 = out2.ledger_check.unwrap();
+    assert!(!check2.within_tolerance); // outside at 10%
+    assert_eq!(check2.tolerance_pct, 10.0);
+    assert_eq!(out2.failures.len(), 1);
+    let status2 = read_json(&dir2.join("status.json"));
+    assert_eq!(status2["ledger_check"]["tolerance_pct"], 10.0);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn ledger_tolerance_zero_is_exact_match_only() {
+    // tol = 0.0 is legal (finite, non-negative): only a perfect
+    // reproduction passes; 120 vs 120 does, 120 vs 200 does not.
+    let dir = tempfile_dir("tol-zero");
+    let state = Arc::new(Mutex::new(ReplayState {
+        speeds: VecDeque::from([100.0, 120.0, 120.0, 100.0]),
+        ..Default::default()
+    }));
+    let mut factory = ScriptedFactory {
+        state: state.clone(),
+    };
+    let mut cfg = config();
+    cfg.ledger_tol_pct = 0.0;
+    let out = run_replay(&source(), &cfg, &mut factory, &dir).unwrap();
+    assert!(out.ledger_check.unwrap().within_tolerance);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ledger_tolerance_hostile_values_are_rejected_before_any_io() {
+    // NaN / inf / negative tolerances are typed ValueErrors, raised before
+    // the output dir is created (fail-closed, no partial artifacts).
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+        let dir = tempfile_dir("tol-hostile");
+        let state = Arc::new(Mutex::new(ReplayState::default()));
+        let mut factory = ScriptedFactory {
+            state: state.clone(),
+        };
+        let mut cfg = config();
+        cfg.ledger_tol_pct = bad;
+        let err = run_replay(&source(), &cfg, &mut factory, &dir).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "ValueError: Ledger tolerance must be finite and non-negative",
+            "tol={bad}"
+        );
+        assert!(
+            !dir.join("status.json").exists(),
+            "hostile tolerance must not leave a status artifact"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

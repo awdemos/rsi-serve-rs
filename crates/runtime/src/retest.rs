@@ -67,8 +67,25 @@ pub const RETEST_MANIFEST_SCOPE: &str = "matched replay workload; actual graph c
 pub const RETEST_SUMMARY_SCOPE: &str =
     "repeated performance plus frozen numerical screen; end-task quality pending";
 /// Port-default relative tolerance (percent) between the retested candidate
-/// median and the ledger's recorded `after_tok_s` (see module deviations).
+/// median and the ledger's recorded `after_tok_s`.
+///
+/// **Port-added guard — NOT upstream semantics.** Upstream `retest.py` has
+/// no ledger comparison at all: its `summarize` (:45-62) never reads the
+/// board (the board is read only for the non-empty `accepted_ledger`
+/// precondition and the two commit ids, :99-104), so there is no upstream
+/// tolerance to inherit. This check exists because a replay that silently
+/// reproduces a different throughput than the accepted ledger claims is
+/// exactly the failure mode an independent retest must surface (T6
+/// mandate). 5.0% is a port-level default — a round number above typical
+/// run-to-run noise, not a measured constant; override per run via
+/// [`RetestConfig::ledger_tol_pct`]. The threshold actually used, plus
+/// [`RETEST_LEDGER_CHECK_PROVENANCE`], is recorded in `status.json`'s
+/// `ledger_check` so the record itself declares where the rule came from.
 pub const RETEST_DEFAULT_LEDGER_TOL_PCT: f64 = 5.0;
+/// Provenance label recorded with every [`LedgerCheck`] (artifact field,
+/// not just a comment): the ledger cross-check is a port addition.
+pub const RETEST_LEDGER_CHECK_PROVENANCE: &str =
+    "port-added guard; upstream retest.py performs no ledger comparison";
 
 /// Replay arm — upstream's `arm` key (`'baseline'`/`'candidate'`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,7 +183,9 @@ pub struct CyclePerformance {
     pub speedup: f64,
 }
 
-/// Ledger cross-check (port addition — see module deviations).
+/// Ledger cross-check (port addition — see module deviations). `provenance`
+/// carries the port-added label into the artifact (status.json) so
+/// downstream consumers never mistake the rule for upstream semantics.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LedgerCheck {
     pub recorded_after_tok_s: f64,
@@ -174,6 +193,7 @@ pub struct LedgerCheck {
     pub tolerance_pct: f64,
     pub deviation_pct: f64,
     pub within_tolerance: bool,
+    pub provenance: &'static str,
 }
 
 /// `summarize` verdict — upstream dict (retest.py:48-62). `reason`/`scope`/
@@ -545,6 +565,7 @@ pub fn run_replay(
             tolerance_pct: config.ledger_tol_pct,
             deviation_pct,
             within_tolerance: within,
+            provenance: RETEST_LEDGER_CHECK_PROVENANCE,
         });
         if !within {
             failures.push(RetestFailure {
@@ -568,6 +589,7 @@ pub fn run_replay(
                     "tolerance_pct": c.tolerance_pct,
                     "deviation_pct": c.deviation_pct,
                     "within_tolerance": c.within_tolerance,
+                    "provenance": c.provenance,
                 })),
             }),
         ),
