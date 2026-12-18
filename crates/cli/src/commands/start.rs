@@ -73,6 +73,7 @@ use clap::Args;
 use rsi_board::{LiveBoard, write_atomic};
 
 use super::link_latest_run;
+use super::open_lock_append_no_follow;
 use super::write_no_follow;
 use rsi_llm::{FixtureClient, FixtureReply};
 use rsi_runtime::{accelerator_lock_path, enable_child_subreaper, reap_zombie_children};
@@ -252,10 +253,13 @@ fn controller_lease() -> Result<std::fs::File> {
     // `a+` parity (upstream :64): append+create. std opens with O_CLOEXEC
     // by default, which is exactly upstream's `set_inheritable(False)`
     // (:65) — spawned engine children can never inherit the lease fd.
-    let file = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&path)
+    // M3 residual (TMPDIR lock probes): upstream opens the lease plainly,
+    // but a planted TMPDIR symlink would alias the pod-wide flock onto an
+    // arbitrary inode (same-user availability) and a planted FIFO would
+    // block the open — HARDENED precedent (open_lock_append_no_follow,
+    // M-2/M-3) refuses both fail-closed. Regular-file behavior is
+    // byte-identical (append+create, never truncating).
+    let file = open_lock_append_no_follow(&path, true)
         .with_context(|| format!("failed to open accelerator lock {}", path.display()))?;
     // SAFETY: `flock(2)` is a total syscall wrapper; contention surfaces
     // as EWOULDBLOCK via errno, never trapped.

@@ -96,6 +96,17 @@
 //!    depth cap (hardening). Line-cited details at the fix sites; pinned
 //!    by `search_codebase_symlink_cycle_terminates_without_crash` and the
 //!    `real_cli_launcher_*` fence tests.
+//! 9. **Notes read side + trace sinks (M4-delta L1-L6, 2026-12-18).**
+//!    Upstream `_load` (investigator.py:69-80) follows symlinks, adopts
+//!    whatever parses, and swallows every load failure into defaults; the
+//!    notes arrays are count-uncapped (:84-127). Hardening: `open` refuses
+//!    symlinked `task_notes.json`/`TASK_NOTES.md` (typed
+//!    `NotesLoadRefused`, same class as `write_no_follow`), refuses
+//!    oversized (>8 MiB) loads typed instead of silent-empty, sanitizes
+//!    loaded leaves, and caps array counts (truncate-oldest, 256);
+//!    `outcome_class` is a closed set with a typed fallback (L6); the
+//!    trace tool name (L5) and the CLI report decision (L3) are sanitized
+//!    at their sinks; `read_file_range` line arithmetic saturates (L4).
 //!
 //! Hermetic tests: scripted runners/probes/clocks/launchers + temp-dir
 //! engine trees only. No network, no GPU, no subprocess.
@@ -128,6 +139,13 @@ pub const MAX_ZERO_INFO_STREAK: u32 = 2;
 
 /// `MAX_OPEN_CLUES` (:102).
 const MAX_OPEN_CLUES: usize = 12;
+/// M4-delta L2 entry-count cap for the notes arrays (HARDENED vs
+/// upstream — upstream arrays are count-uncapped, investigator.py:84-127:
+/// unbounded JSON growth then SILENT-EMPTY once the file passes the
+/// 8 MiB load cap). Truncate-oldest keeps the newest rounds; worst-case
+/// entry ~700 B → well under the cap per array. `open_clues` keeps its
+/// upstream count 12 (MAX_OPEN_CLUES).
+const MAX_NOTE_ENTRIES: usize = 256;
 /// `render_markdown` default window (:134).
 const DEFAULT_NOTES_MARKDOWN_ITEMS: usize = 12;
 /// `HYPOTHESIS_CHAR_CAP` / `RESULT_CHAR_CAP` (:118-119).
@@ -165,6 +183,13 @@ pub enum InvestigatorError {
     StepRunner(String),
     /// Micro-probe seam failure (fails closed; deviation 2).
     MicroProbe(String),
+    /// M4-delta L1/L2: persistent-notes artifact load refusal — a
+    /// symlinked notes artifact or an oversized (>8 MiB) notes file.
+    /// Typed, never silent-empty: quietly discarding a planted/oversized
+    /// notes file would fail open on exactly the tamper case. HARDENED
+    /// vs upstream (investigator.py `_load` :69-80 swallows every load
+    /// failure into the defaults dict).
+    NotesLoadRefused(String),
 }
 
 impl std::fmt::Display for InvestigatorError {
@@ -174,6 +199,7 @@ impl std::fmt::Display for InvestigatorError {
             InvestigatorError::PathTraversal(m) => write!(f, "ValueError: {m}"),
             InvestigatorError::StepRunner(m) => write!(f, "StepRunnerError: {m}"),
             InvestigatorError::MicroProbe(m) => write!(f, "MicroProbeError: {m}"),
+            InvestigatorError::NotesLoadRefused(m) => write!(f, "NotesLoadRefused: {m}"),
         }
     }
 }
@@ -633,6 +659,15 @@ fn sanitize_value_leaves(v: Value) -> Value {
     }
 }
 
+/// Map-level wrapper for [`sanitize_value_leaves`] (M4-delta L1: loaded
+/// notes objects are sanitized leaf-wise; object KEYS pass through — the
+/// prompt-fed renderers only read fixed keys and value leaves).
+fn sanitize_map_leaves(map: Map<String, Value>) -> Map<String, Value> {
+    map.into_iter()
+        .map(|(k, v)| (k, sanitize_value_leaves(v)))
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // InvestigationBudget (investigator.py:47-57)
 // ---------------------------------------------------------------------------
@@ -1072,14 +1107,18 @@ impl InvestigationToolbox {
         let rel = first_str(args, &["path", "file", "file_path"]);
         let start = int_or(args.get("start_line"), 1).max(1);
         // :224 — end_line alias, else count (default 91 → 91-line window).
+        // M4-delta L4: saturating arithmetic — a hostile LLM reply can
+        // carry i64::MAX-scale line args (int_or's float cast saturates);
+        // debug builds must not panic. Downstream `end_us` clamps to the
+        // file length regardless, so saturation is behavior-neutral.
         let requested_end = if py_truthy(args.get("end_line")) {
             int_or(args.get("end_line"), 1)
         } else {
             let count = int_or(args.get("count"), 91).max(1);
-            start + count - 1
+            start.saturating_add(count - 1)
         };
         // :225 — hard 160-line window cap.
-        let end = start.max((start + 160).min(requested_end));
+        let end = start.max(start.saturating_add(160).min(requested_end));
 
         let resolved = self.safe_resolve(&rel)?;
         if !resolved.is_file() {
@@ -1649,7 +1688,10 @@ fn seg_match_chars(p: &[char], s: &[char]) -> bool {
 
 /// Persistent per-run investigation state. Every text sink sanitizes
 /// (deviation 3) before it can ride into the next round's prompt via
-/// `render_markdown` (the prompt-injection persistence vector).
+/// `render_markdown` (the prompt-injection persistence vector) — M4-delta
+/// L1 closes the read side: [`TaskNotesManager::open`] refuses symlinked
+/// artifacts, sanitizes loaded leaves, and caps array counts.
+#[derive(Debug)]
 pub struct TaskNotesManager {
     run_root: PathBuf,
     data: Map<String, Value>,
@@ -1662,16 +1704,72 @@ const NOTE_KEYS: [&str; 4] = [
     "round_journal",
 ];
 
+/// M4-delta L6 (closed-set ruling — the review's STRONGER option): the
+/// outcome-class vocabulary is exactly the two upstream branches
+/// (investigator.py:122/:124; the port's team workflow and upstream
+/// nested_workflow.py:981/:1011 pass only these). Anything else coerces
+/// to the typed fallback token instead of riding raw into the journal —
+/// stronger than `sanitize_untrusted_text` because hostile text can
+/// never enter the field at all. HARDENED vs upstream (upstream stores
+/// the raw string, investigator.py:117).
+const OUTCOME_CLASSES: [&str; 2] = ["CANDIDATE_ADOPTED", "CANDIDATE_REJECTED"];
+const OUTCOME_CLASS_FALLBACK: &str = "UNKNOWN";
+
+fn normalize_outcome_class(raw: &str) -> String {
+    if OUTCOME_CLASSES.contains(&raw) {
+        raw.to_owned()
+    } else {
+        OUTCOME_CLASS_FALLBACK.to_owned()
+    }
+}
+
 impl TaskNotesManager {
     /// `_load` (:75-83) + deviation 6: missing/corrupt/partial files
     /// normalize to the default dict (upstream crashed with `KeyError`).
+    ///
+    /// M4-delta hardening on the read side (upstream `_load` follows
+    /// symlinks, adopts unsanitized content, and silently swallows
+    /// oversized loads):
+    /// - L1: symlinked `task_notes.json` / `TASK_NOTES.md` are REFUSED
+    ///   (`symlink_metadata`, same class as `write_no_follow` on the
+    ///   write side); loaded leaves go through `sanitize_value_leaves`
+    ///   before they can ride `render_markdown` / prompt feeds.
+    /// - L2: an oversized (>8 MiB) notes file is a typed refusal —
+    ///   never a silent-empty normalize; planted oversized arrays are
+    ///   truncated oldest-kept on load.
+    ///
+    /// Check-then-read has the same lstat/open race window as the write
+    /// side's refusal — the review's remediation is exactly this check,
+    /// and a run_root writer can plant regular files anyway (all sinks
+    /// sanitize regardless of origin).
     pub fn open(run_root: &Path) -> Result<Self, InvestigatorError> {
-        let mut data = Map::new();
         let json_path = run_root.join("task_notes.json");
+        let md_path = run_root.join("TASK_NOTES.md");
+        for p in [&json_path, &md_path] {
+            if let Ok(meta) = std::fs::symlink_metadata(p)
+                && meta.file_type().is_symlink()
+            {
+                return Err(InvestigatorError::NotesLoadRefused(format!(
+                    "{}: refusing symlinked persistent-notes artifact",
+                    p.display()
+                )));
+            }
+        }
+        if let Ok(meta) = std::fs::metadata(&json_path)
+            && meta.len() > MAX_ARTIFACT_READ
+        {
+            return Err(InvestigatorError::NotesLoadRefused(format!(
+                "{}: {} bytes exceeds {}-byte notes load cap; refusing to silently drop persistent notes",
+                json_path.display(),
+                meta.len(),
+                MAX_ARTIFACT_READ
+            )));
+        }
+        let mut data = Map::new();
         if let Ok(text) = read_text_capped(&json_path, MAX_ARTIFACT_READ)
             && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&text)
         {
-            data = obj;
+            data = sanitize_map_leaves(obj);
         }
         for key in NOTE_KEYS {
             let entry = data
@@ -1679,6 +1777,12 @@ impl TaskNotesManager {
                 .or_insert_with(|| Value::Array(Vec::new()));
             if !entry.is_array() {
                 *entry = Value::Array(Vec::new());
+            }
+            if let Some(arr) = entry.as_array_mut()
+                && arr.len() > MAX_NOTE_ENTRIES
+            {
+                let drop = arr.len() - MAX_NOTE_ENTRIES;
+                arr.drain(..drop);
             }
         }
         Ok(Self {
@@ -1709,6 +1813,11 @@ impl TaskNotesManager {
             .or_insert_with(|| Value::Array(Vec::new()));
         if let Some(arr) = self.data.get_mut(key).and_then(|v| v.as_array_mut()) {
             arr.push(v);
+            // M4-delta L2: truncate-oldest count cap (newest survive).
+            if arr.len() > MAX_NOTE_ENTRIES {
+                let drop = arr.len() - MAX_NOTE_ENTRIES;
+                arr.drain(..drop);
+            }
         }
     }
 
@@ -1783,6 +1892,10 @@ impl TaskNotesManager {
         result_summary: &str,
         next_clues: Option<&[String]>,
     ) -> Result<(), InvestigatorError> {
+        // M4-delta L6: closed-set coercion BEFORE the entry is built —
+        // the journal field can only ever hold a known class or the
+        // fallback token, never hostile text.
+        let outcome_class = normalize_outcome_class(outcome_class);
         self.push_arr(
             "round_journal",
             json!({
@@ -2098,11 +2211,14 @@ impl InvestigatorBackend for NativeReActInvestigator {
                 zero_info_streak += 1;
             }
             // :470-480 — trace entry (preview sanitized + 600-capped).
+            // M4-delta L5: the tool NAME rides `prior_steps` back into
+            // the next step's prompt window — sanitize it at insert
+            // (report assembly re-sanitizes; the fold is idempotent).
             let preview = cap_chars(&sanitize_untrusted_text(&py_json(&tool_out.value)), 600);
             steps_trace.push(json!({
                 "step": step_idx,
                 "action": "tool",
-                "tool": tool_name,
+                "tool": sanitize_untrusted_text(&tool_name),
                 "args": sanitize_value_leaves(tool_args),
                 "ok": py_truthy(tool_out.value.get("ok")),
                 "novel_info": novel,
@@ -2368,7 +2484,11 @@ Do NOT modify files or restart processes. Inspect `{}` and output a JSON block.\
             "cli_completed",
             1,
             py_round(t_done, 3),
-            decision.clone(),
+            // M4-delta L3: CLI stdout is subprocess-derived — sanitize
+            // the decision into the report like every other engine sink
+            // (the native path's report assembly already does). Legitimate
+            // decisions are control-free, so the fold is byte-identity.
+            sanitize_value_leaves(decision.clone()),
             json!([{
                 "step": 1,
                 "action": "external_cli",

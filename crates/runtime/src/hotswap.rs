@@ -45,6 +45,7 @@ use crate::measurement::SpeedSample;
 use crate::seam::InferenceSeam;
 use crate::taxonomy::{Tier, classify_engine_modification};
 use crate::taxonomy_tables::SGLANG_TIER1_HOT_GRAPH_KEYS;
+use crate::workspace::write_no_follow;
 
 /// Upstream default `min_gain_pct=0.35` (hotswap.py:279).
 pub const DEFAULT_MIN_GAIN_PCT: f64 = 0.35;
@@ -494,9 +495,15 @@ impl HotSwapState {
         paths.remove("");
 
         let result = (|| -> Result<String> {
-            fs::write(
+            // M3 residual (fixes-compare-outer.md out-of-scope list): the
+            // engine tree is the hostile surface `resolve_engine_rel`
+            // contains caller-supplied paths for — the fixed-name snapshot
+            // sinks carry the same guarantee via `write_no_follow` (upstream
+            // hotswap.py writes these plainly; HARDENED precedent). Bytes
+            // are identical; only the write primitive changed.
+            write_no_follow(
                 &launch_snap,
-                py_json_indent(&Value::Object(self.launch_cfg.clone())),
+                py_json_indent(&Value::Object(self.launch_cfg.clone())).as_bytes(),
             )?;
             // Persist empty overrides too: otherwise clearing the last
             // override leaves a stale accepted file that re-enables it on
@@ -506,7 +513,7 @@ impl HotSwapState {
                 "decode": self.decode_overrides,
                 "env": self.env_overrides,
             });
-            fs::write(&stage_snap, py_json_indent(&stage_overrides))?;
+            write_no_follow(&stage_snap, py_json_indent(&stage_overrides).as_bytes())?;
 
             let mut add: Vec<String> = vec!["add".to_owned(), "--".to_owned()];
             add.extend(paths.iter().cloned());
@@ -549,7 +556,11 @@ impl HotSwapState {
                             let _ = fs::remove_file(path);
                         }
                         Some(bytes) => {
-                            let _ = fs::write(path, bytes);
+                            // M3 residual closure: rollback restore is
+                            // no-follow too — a plant swapped in mid-
+                            // transaction must never receive the restore
+                            // bytes (best-effort: refusal is swallowed).
+                            let _ = write_no_follow(path, bytes);
                         }
                     }
                 }
@@ -905,15 +916,20 @@ impl Tx<'_> {
             let reset_refs: Vec<&str> = reset.iter().map(String::as_str).collect();
             git_checked(&self.state.engine_dir, &reset_refs)?;
         }
+        // M3 residual closure (fixes-compare-outer.md out-of-scope list,
+        // hotswap.rs :909): exception-path restore of captured originals
+        // is no-follow — a symlink planted at a captured path between
+        // capture and rollback must never receive the restore bytes
+        // (upstream restores plainly; HARDENED precedent).
         for (fp, raw) in &self.snap.orig_files {
-            fs::write(fp, raw)?;
+            write_no_follow(fp, raw)?;
         }
         for (fp, raw) in &self.snap.metadata_before {
             match raw {
                 None => {
                     let _ = fs::remove_file(fp);
                 }
-                Some(bytes) => fs::write(fp, bytes)?,
+                Some(bytes) => write_no_follow(fp, bytes)?,
             }
         }
         if (!self.state.decode_host.is_empty() || self.state.has_peers())

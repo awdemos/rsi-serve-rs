@@ -23,6 +23,8 @@ use rsi_runtime::{
     load_redrsi_env_with_provenance,
 };
 
+use crate::commands::open_lock_append_no_follow;
+use crate::commands::read_text_no_follow;
 use crate::commands::sys;
 use crate::doctor_report::{
     AcceleratorLockSection, AcceleratorSection, DiskSection, DoctorReport, EnginePackages,
@@ -32,6 +34,13 @@ use crate::doctor_report::{
 
 /// Minimum free disk (GiB) for `disk.ok` (upstream `_MIN_DISK_FREE_GB`).
 const MIN_DISK_FREE_GB: f64 = 10.0;
+
+/// Cap for the model-dir `config.json` probe read (M3 residual closure) —
+/// the MAX_BOARD_READ / MAX_ARTIFACT_READ class (8 MiB): a real HF-style
+/// config.json is a few KiB, so anything past this is pathological and is
+/// refused instead of buffered (uncapped read of a hostile/shared model
+/// dir was the residual).
+const MAX_CONFIG_JSON_READ: u64 = 8 * 1024 * 1024;
 
 /// API key values that do NOT count as configured — the FULL upstream
 /// `_PLACEHOLDER_KEYS` set (doctor.py:32-40). The two redaction-marker
@@ -414,7 +423,14 @@ fn env_files_found(repo_root: &Path, cwd: &Path) -> Vec<String> {
 /// error degrades to "not held" — the readiness gate must never lock up
 /// on a pathological lock file (the DoS this probe replaces).
 fn accelerator_lock_held(path: &Path) -> bool {
-    let Ok(file) = std::fs::OpenOptions::new().append(true).open(path) else {
+    // M3 residual (TMPDIR lock probes): O_NOFOLLOW open — a planted lock
+    // symlink must never alias the held-probe onto an arbitrary inode and
+    // a planted FIFO must never block the open (upstream opens plainly;
+    // HARDENED precedent). A symlink/FIFO refusal degrades to "not held"
+    // exactly like the old unopenable-file path — the readiness gate must
+    // never lock up, and the controller's own lease acquisition refuses
+    // the same plant fail-closed.
+    let Ok(file) = open_lock_append_no_follow(path, false) else {
         return false;
     };
     // SAFETY: `flock(2)` probe on our own fd; contention surfaces as
@@ -497,10 +513,18 @@ fn inspect_model_path(raw: &str) -> ModelSection {
     }
 
     let cfg_path = resolved.join("config.json");
-    let has_cfg = cfg_path.is_file();
+    // M3 residual (controller-side config read): never follow a planted
+    // config.json symlink (a hostile/shared model dir) and never buffer it
+    // uncapped — upstream reads plainly; HARDENED precedent
+    // (read_text_no_follow, MAX_BOARD_READ class). `symlink_metadata`
+    // keeps the presence flag honest (a symlink is not a config); the
+    // capped O_NOFOLLOW open is the atomic authority for the content.
+    // Refusal/oversize degrade exactly like the old unreadable-config
+    // path (no model_type) — diagnostics carry the path only.
+    let has_cfg = std::fs::symlink_metadata(&cfg_path).is_ok_and(|m| m.is_file());
     let mut model_type = String::new();
     if has_cfg
-        && let Ok(text) = std::fs::read_to_string(&cfg_path)
+        && let Ok(text) = read_text_no_follow(&cfg_path, MAX_CONFIG_JSON_READ)
         && let Ok(cfg) = serde_json::from_str::<Value>(&text)
     {
         model_type = cfg
@@ -703,4 +727,83 @@ fn format_human(r: &DoctorReport) -> String {
         ));
     }
     lines.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// M3 residual risk (fixes-web-cli.md sweep list): the controller-side model
+// config read must never follow a planted symlink and must be capped — a
+// hostile model dir must not smuggle arbitrary file content (or an
+// unbounded buffer) into the doctor report.
+// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fresh_model_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rsi-m4res-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("model")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn model_config_json_symlink_is_refused_and_victim_intact() {
+        let dir = fresh_model_dir("cfg-link");
+        let model = dir.join("model");
+
+        // Plant: config.json -> victim JSON. Pre-fix: the read follows the
+        // link, parses the victim, and the doctor report leaks its
+        // model_type. Post-fix: refused, report degrades to "no config".
+        let victim = dir.join("victim.json");
+        std::fs::write(&victim, br#"{"model_type": "LEAKED"}"#).unwrap();
+        std::os::unix::fs::symlink(&victim, model.join("config.json")).unwrap();
+
+        let sec = inspect_model_path(model.to_str().unwrap());
+        assert_eq!(
+            sec.model_type, "",
+            "planted symlink must not be read through"
+        );
+        assert!(!sec.has_config_json);
+        assert_eq!(
+            std::fs::read(&victim).unwrap(),
+            br#"{"model_type": "LEAKED"}"#,
+            "victim byte-intact"
+        );
+        assert!(
+            std::fs::symlink_metadata(model.join("config.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the plant stays untouched"
+        );
+
+        // Cap: a REGULAR config.json that is valid JSON but oversize must
+        // be refused, not buffered + parsed (pre-fix it leaked
+        // LEAKED-CAP). 9 MiB > the 8 MiB MAX_BOARD_READ-class cap.
+        std::fs::remove_file(model.join("config.json")).unwrap();
+        let pad = "x".repeat(9 * 1024 * 1024);
+        std::fs::write(
+            model.join("config.json"),
+            format!(r#"{{"model_type": "LEAKED-CAP", "pad": "{pad}"}}"#).as_bytes(),
+        )
+        .unwrap();
+        let sec = inspect_model_path(model.to_str().unwrap());
+        assert_eq!(sec.model_type, "", "oversize config must be refused");
+
+        // Sanity: a small regular config.json reads exactly as before.
+        std::fs::remove_file(model.join("config.json")).unwrap();
+        std::fs::write(model.join("config.json"), br#"{"model_type": "qwen3"}"#).unwrap();
+        let sec = inspect_model_path(model.to_str().unwrap());
+        assert_eq!(sec.model_type, "qwen3");
+        assert!(sec.has_config_json);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
