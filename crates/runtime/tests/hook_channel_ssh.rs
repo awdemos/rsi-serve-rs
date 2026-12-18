@@ -138,7 +138,15 @@ fn transport(backend: Arc<RecordingBackend>) -> SshTransport {
 
 #[test]
 fn ssh_base_argv_matches_upstream_shape_with_strict_hostkey() {
-    let cfg = SshTransportConfig::default();
+    // Upstream-faithful EXCEPT the ControlPath: M3 moved it off the
+    // predictable world-writable `/tmp` path into the per-controller
+    // 0700 dir with a random nonce suffix. Nonce pinned here so the
+    // whole vector stays byte-exact.
+    let cfg = SshTransportConfig {
+        control_dir: PathBuf::from("/run/user/1000/orsi-ssh-ctl-test"),
+        ctl_nonce: "0123abcd4567ef01".to_owned(),
+        ..Default::default()
+    };
     let argv = ssh_base_argv(&cfg, "decode-host-1");
     assert_eq!(
         argv,
@@ -153,7 +161,7 @@ fn ssh_base_argv_matches_upstream_shape_with_strict_hostkey() {
             "-o",
             "ControlMaster=auto",
             "-o",
-            "ControlPath=/tmp/orsi-peer-decode-host-1-2345.sock",
+            "ControlPath=/run/user/1000/orsi-ssh-ctl-test/orsi-peer-decode-host-1-2345-0123abcd4567ef01.sock",
             "-o",
             "ControlPersist=600",
             "root@decode-host-1",
@@ -183,11 +191,16 @@ fn ssh_base_argv_respects_configured_port_and_control_dir() {
     let cfg = SshTransportConfig {
         port: 2222,
         control_dir: PathBuf::from("/run/orsi/ctl"),
+        ctl_nonce: "a1b2c3d4e5f60718".to_owned(),
         ..Default::default()
     };
     let argv = ssh_base_argv(&cfg, "p1");
     assert!(argv.contains(&"2222".to_owned()));
-    assert!(argv.contains(&"ControlPath=/run/orsi/ctl/orsi-peer-p1-2222.sock".to_owned()));
+    assert!(
+        argv.contains(
+            &"ControlPath=/run/orsi/ctl/orsi-peer-p1-2222-a1b2c3d4e5f60718.sock".to_owned()
+        )
+    );
 }
 
 #[test]
@@ -196,7 +209,18 @@ fn default_config_pins_upstream_timeouts_and_port() {
     assert_eq!(cfg.port, 2345);
     assert_eq!(cfg.stage_timeout, Duration::from_secs(90)); // workspace.py:137
     assert_eq!(cfg.fetch_timeout, Duration::from_secs(10)); // hotswap.py:137
-    assert_eq!(cfg.control_dir, PathBuf::from("/tmp")); // workspace.py:82
+    // M3: control_dir is NO LONGER upstream's world-writable /tmp
+    // (workspace.py:82 parity deliberately broken — a predictable
+    // ControlPath there is plantable); it is a per-controller private
+    // dir carrying the random nonce.
+    assert_ne!(cfg.control_dir, PathBuf::from("/tmp"));
+    assert!(cfg.control_dir.to_string_lossy().contains(&cfg.ctl_nonce));
+    // The nonce is 8 random bytes, hex — unpredictable per controller.
+    assert_eq!(cfg.ctl_nonce.len(), 16);
+    assert!(cfg.ctl_nonce.chars().all(|c| c.is_ascii_hexdigit()));
+    let other = SshTransportConfig::default();
+    assert_ne!(cfg.control_dir, other.control_dir, "per-controller");
+    assert_ne!(cfg.ctl_nonce, other.ctl_nonce, "per-controller");
 }
 
 // ---------------------------------------------------------------------------
@@ -528,4 +552,125 @@ fn ssh_transport_live_exercise_is_env_gated() {
         "status was never written; stdout must be empty"
     );
     assert!(!local.exists(), "rm -f leg must remove the staged cmd file");
+}
+
+// ---------------------------------------------------------------------------
+// 7. M3 — ControlPath planting: the default path must NOT be the fully
+// predictable world-writable /tmp path (a local actor planting a rogue
+// socket there is trusted by ControlMaster=auto WITHOUT host-key
+// verification → decode-peer impersonation).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn default_control_dir_is_never_the_plantable_tmp_root() {
+    // M3 hostile regression: the pre-fix default was `control_dir: /tmp`
+    // → `ControlPath=/tmp/orsi-peer-{host}-{port}.sock`, predictable from
+    // config and inside a world-writable dir (sticky bit keeps the planted
+    // file from being unlinked). The default must move to a private,
+    // per-controller dir — never the /tmp root itself.
+    let cfg = SshTransportConfig::default();
+    assert_ne!(
+        cfg.control_dir,
+        PathBuf::from("/tmp"),
+        "default control_dir must not be the world-writable /tmp root"
+    );
+}
+
+#[test]
+fn rogue_socket_at_the_old_predictable_path_is_never_multiplexed() {
+    // Integration form (hermetic, no ssh spawned): plant the rogue master
+    // at the OLD predictable path, then assert the transport's argv never
+    // names it — the client can only ever multiplex onto its own per-
+    // controller path, so a planted socket at the old path is never
+    // trusted (fails closed: either a fresh verified master or an error).
+    let host = "decode-host-1";
+    let rogue = PathBuf::from(format!("/tmp/orsi-peer-{host}-2345.sock"));
+    std::fs::write(&rogue, b"rogue master").expect("plant rogue socket");
+
+    let cfg = SshTransportConfig::default();
+    let argv = ssh_base_argv(&cfg, host);
+    let ctl = argv
+        .iter()
+        .find(|a| a.starts_with("ControlPath="))
+        .expect("ControlPath arg")
+        .to_owned();
+    assert_ne!(
+        ctl,
+        format!("ControlPath={}", rogue.to_string_lossy()),
+        "transport must never target the predictable /tmp path"
+    );
+    let rogue_s = rogue.to_string_lossy().into_owned();
+    assert!(
+        !argv.iter().any(|a| a.contains(&rogue_s)),
+        "rogue path must not appear anywhere in the argv"
+    );
+    // The control path must live UNDER the (private, per-controller)
+    // control_dir — not directly in a world-writable root.
+    let ctl_path = PathBuf::from(ctl.trim_start_matches("ControlPath="));
+    assert_eq!(ctl_path.parent(), Some(cfg.control_dir.as_path()));
+    // On every real deployment host (XDG_RUNTIME_DIR or HOME set) the dir
+    // is private; the no-env last resort is a random 0700 SUBDIR of the
+    // temp dir — never the /tmp root itself (asserted above).
+    assert_ne!(ctl_path.parent(), Some(Path::new("/tmp")));
+
+    std::fs::remove_file(&rogue).ok();
+}
+
+#[test]
+fn ensure_control_dir_creates_0700_and_refuses_plantable_dirs() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new("ctl-dir");
+
+    // Missing → created 0700 in ONE step (DirBuilder mode: no 0755
+    // window in which a local actor could slip inside).
+    let target = dir.path().join("ssh-ctl");
+    let cfg = SshTransportConfig {
+        control_dir: target.clone(),
+        ..Default::default()
+    };
+    cfg.ensure_control_dir().expect("created 0700");
+    let md = std::fs::metadata(&target).expect("metadata");
+    assert!(md.is_dir());
+    assert_eq!(md.permissions().mode() & 0o777, 0o700);
+    // Idempotent (concurrent legs, restarts).
+    cfg.ensure_control_dir().expect("idempotent");
+
+    // World-writable dir → typed refusal, fixed sanitized vocabulary
+    // (the path is never echoed — a plantable control dir must never
+    // pass, whatever its name).
+    let ww = dir.path().join("ww");
+    std::fs::create_dir(&ww).expect("mk ww");
+    std::fs::set_permissions(&ww, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let cfg_ww = SshTransportConfig {
+        control_dir: ww.clone(),
+        ..Default::default()
+    };
+    let err = cfg_ww
+        .ensure_control_dir()
+        .expect_err("world-writable refused");
+    assert_eq!(err.message, "hook peer control dir refused");
+    assert!(!err.message.contains("ww"));
+
+    // A FILE at the control path → typed refusal too (a planted regular
+    // file is not a control socket host).
+    let f = dir.path().join("afile");
+    std::fs::write(&f, b"x").expect("mk file");
+    let cfg_f = SshTransportConfig {
+        control_dir: f,
+        ..Default::default()
+    };
+    assert_eq!(
+        cfg_f
+            .ensure_control_dir()
+            .expect_err("file refused")
+            .message,
+        "hook peer control dir refused"
+    );
+
+    // The DEFAULT config materializes its per-controller dir 0700.
+    let dcfg = SshTransportConfig::default();
+    dcfg.ensure_control_dir().expect("default control dir");
+    let md = std::fs::metadata(&dcfg.control_dir).expect("default md");
+    assert_eq!(md.permissions().mode() & 0o777, 0o700);
+    std::fs::remove_dir(&dcfg.control_dir).ok(); // clean the test side effect
 }

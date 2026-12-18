@@ -1002,11 +1002,18 @@ pub fn validate_ssh_host(host: &str) -> Result<(), HookError> {
 /// unverified peer leg is a MITM surface, and no disable flag exists here.
 /// Consequence (documented): peers must already be in the operator's
 /// known_hosts; the live-exercise test is pod-gated for exactly that.
+/// DEVIATION (M4 secfix M3): the ControlPath root is NOT upstream's
+/// world-writable `/tmp` (workspace.py:82) — it lives in the per-
+/// controller 0700 [`SshTransportConfig::control_dir`] and the socket
+/// name carries the random [`SshTransportConfig::ctl_nonce`], so a local
+/// actor cannot plant a rogue ControlMaster at a predictable path (a
+/// planted master is trusted WITHOUT host-key verification).
 #[must_use]
 pub fn ssh_base_argv(cfg: &SshTransportConfig, host: &str) -> Vec<String> {
-    let ctl = cfg
-        .control_dir
-        .join(format!("orsi-peer-{host}-{}.sock", cfg.port));
+    let ctl = cfg.control_dir.join(format!(
+        "orsi-peer-{host}-{}-{}.sock",
+        cfg.port, cfg.ctl_nonce
+    ));
     vec![
         "ssh".to_owned(),
         "-p".to_owned(),
@@ -1047,25 +1054,119 @@ pub fn peer_fetch_remove_cmd(status_path: &Path, cmd_path: &Path) -> String {
 
 /// Transport configuration for [`SshTransport`]. Defaults pin the upstream
 /// constants: port 2345 (run.py:633), stage budget 90s (workspace.py:137),
-/// fetch budget 10s (hotswap.py:137), ControlPath root /tmp
-/// (workspace.py:82).
+/// fetch budget 10s (hotswap.py:137). DEVIATION (M4 secfix M3): the
+/// ControlPath root is NOT upstream's world-writable `/tmp`
+/// (workspace.py:82) — see [`default_control_dir`] and
+/// [`SshTransportConfig::ensure_control_dir`].
 #[derive(Debug, Clone)]
 pub struct SshTransportConfig {
     pub port: u16,
     pub stage_timeout: Duration,
     pub fetch_timeout: Duration,
+    /// ControlPath root. The default is a per-controller 0700 dir (never
+    /// the world-writable `/tmp` root); an override is validated by
+    /// [`ensure_control_dir`] (world-writable dirs are refused).
     pub control_dir: PathBuf,
+    /// Per-controller random path nonce (M4 secfix M3): rides the default
+    /// control-dir name AND every ControlPath socket name, so the path is
+    /// unpredictable even to a local actor who reads the config. Minted
+    /// by `Default`; pin it in tests for byte-exact argv assertions.
+    pub ctl_nonce: String,
 }
 
 impl Default for SshTransportConfig {
     fn default() -> Self {
+        let ctl_nonce = mint_ctl_nonce();
         Self {
             port: 2345,
             stage_timeout: Duration::from_secs(90),
             fetch_timeout: Duration::from_secs(10),
-            control_dir: PathBuf::from("/tmp"),
+            control_dir: default_control_dir(&ctl_nonce),
+            ctl_nonce,
         }
     }
+}
+
+impl SshTransportConfig {
+    /// Materialize the control dir before the first ssh leg (M4 secfix
+    /// M3): created 0700 in one step (DirBuilder mode — no 0755 window)
+    /// when missing; an EXISTING path must be a directory that is NOT
+    /// world-writable, else a typed refusal (fixed vocabulary — the path
+    /// is never echoed). A plantable control path lets a local actor
+    /// impersonate the decode peer: `ControlMaster=auto` trusts an
+    /// existing master WITHOUT host-key verification.
+    pub fn ensure_control_dir(&self) -> Result<(), HookError> {
+        let refused = || HookError::new("hook peer control dir refused");
+        let dir = &self.control_dir;
+        if let Err(e) = fs::metadata(dir) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                return Err(refused());
+            }
+            // Missing → create 0700. A concurrent leg may have just
+            // created it: the failure is ignored and the validation
+            // below re-checks whatever is there now.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let _ = fs::DirBuilder::new().mode(0o700).create(dir);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = fs::create_dir_all(dir);
+            }
+        }
+        let md = fs::metadata(dir).map_err(|_| refused())?;
+        if !md.is_dir() {
+            return Err(refused());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if md.permissions().mode() & 0o002 != 0 {
+                return Err(refused());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// M3: the default ControlPath root must NEVER be the world-writable
+/// `/tmp` root — the old default (`/tmp/orsi-peer-{host}-{port}.sock`,
+/// workspace.py:82 parity) was fully predictable from config and a local
+/// unprivileged actor could pre-create a rogue ControlMaster socket
+/// there (sticky bit prevents unlinking), which `ControlMaster=auto`
+/// trusts WITHOUT host-key verification → decode-peer impersonation.
+/// Preference order: `XDG_RUNTIME_DIR` (spec'd 0700, user-owned), then
+/// `~/.cache`, then — last resort — a random per-controller SUBDIR of
+/// the temp dir (the unpredictable name defeats planting even there;
+/// the world-writable /tmp root itself is never used). Materialized
+/// 0700 by [`SshTransportConfig::ensure_control_dir`] before first use.
+fn default_control_dir(nonce: &str) -> PathBuf {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join(format!("orsi-ssh-ctl-{nonce}"))
+}
+
+/// Per-controller path nonce (M3): 8 random bytes, hex. A path-
+/// unpredictability device, NOT a secret — the 0700 dir mode is the
+/// actual fence, so a weak fallback only costs unpredictability. Never
+/// panics (`Default` must stay infallible).
+fn mint_ctl_nonce() -> String {
+    let mut buf = [0u8; 8];
+    let urandom_ok = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf).map(|_| ()))
+        .is_ok();
+    if urandom_ok {
+        return buf.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{:016x}", nanos ^ (std::process::id() as u64))
 }
 
 /// The two subprocess legs behind [`SshTransport`] (workspace.py deferred-
@@ -1149,12 +1250,18 @@ fn wait_with_timeout(
 }
 
 /// Drain a pipe on a helper thread so a chatty remote can never deadlock
-/// the wait (stderr is capped, then DISCARDED — never echoed).
+/// the wait. The drain is FIXED-BUFFER (8 KiB at a time) and DISCARDED —
+/// never echoed, never accumulated: a hostile peer streaming stderr grows
+/// the controller's memory by the buffer size, never by the stream size
+/// (M2 secfix; the old `read_to_end` buffered the whole stream until EOF
+/// and the old comment's "capped" claim was false — the only bound was
+/// the leg's deadline). The deadline kill closes the pipe and the loop
+/// ends at EOF/error.
 fn drain_discard<R: Read + Send + 'static>(pipe: Option<R>) {
     std::thread::spawn(move || {
         if let Some(mut p) = pipe {
-            let mut sink = Vec::new();
-            let _ = p.read_to_end(&mut sink);
+            let mut buf = [0u8; 8192];
+            while p.read(&mut buf).is_ok_and(|n| n > 0) {}
         }
     });
 }
@@ -1169,6 +1276,9 @@ impl SshLegBackend for RealSshBackend {
         timeout: Duration,
     ) -> Result<(), HookError> {
         validate_ssh_host(host)?;
+        // M3: the control dir must exist 0700 (and never be
+        // world-writable) BEFORE any master can be established.
+        self.cfg.ensure_control_dir()?;
         // Local tar (argv vector — the hostile basename is ONE argv word,
         // never shell text). workspace.py:122-126.
         let mut tar = Command::new("tar");
@@ -1231,6 +1341,9 @@ impl SshLegBackend for RealSshBackend {
         timeout: Duration,
     ) -> Result<Vec<u8>, HookError> {
         validate_ssh_host(host)?;
+        // M3: the control dir must exist 0700 (and never be
+        // world-writable) BEFORE any master can be established.
+        self.cfg.ensure_control_dir()?;
         let mut child = Command::new("ssh");
         child.args(ssh_base_argv(&self.cfg, host));
         child.arg(remote_cmd);
@@ -1596,4 +1709,75 @@ fn merge_pd_reply(
         ok: ok_p && ok_d,
         info: merged,
     })
+}
+
+// ---------------------------------------------------------------------------
+// M4 group-C secfix tests (inline: they pin PRIVATE wire internals)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// VmHWM: peak resident-set high-water mark (kB) since process start.
+    /// A high-water mark never comes back down — exactly what a "the drain
+    /// must not buffer" assertion needs to observe.
+    fn vm_hwm_kb() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").expect("proc status");
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("VmHWM:"))
+            .and_then(|v| v.trim().trim_end_matches(" kB").trim().parse().ok())
+            .expect("VmHWM line")
+    }
+
+    #[test]
+    fn drain_discard_buffers_nothing_under_a_stderr_firehose() {
+        // M2 hostile regression: a hostile/compromised decode host streams
+        // a continuous stderr firehose (>64 MiB) while the leg is alive.
+        // The drain must consume through a FIXED buffer and discard — the
+        // controller's memory grows by the buffer size, never by the stream
+        // size (the old `read_to_end` buffered the whole stream until EOF;
+        // the only bound was the 90s/10s deadline). Hermetic: in-process
+        // unix socketpair (kernel-buffered, write side backpressures like
+        // a real pipe) — no ssh, no process spawn.
+        const STREAM: usize = 64 * 1024 * 1024;
+        let dir = std::env::temp_dir().join(format!(
+            "orsi-drain-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let spath = dir.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&spath).expect("bind socketpair");
+        let mut w = std::os::unix::net::UnixStream::connect(&spath).expect("connect");
+        let (r, _peer) = listener.accept().expect("accept");
+
+        let writer = std::thread::spawn(move || {
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut written = 0usize;
+            while written < STREAM {
+                w.write_all(&chunk).expect("writer must not fail");
+                written += chunk.len();
+            }
+            // Thread exit drops `w` → the drain observes EOF exactly like a
+            // killed ssh closing its stderr pipe.
+        });
+        let before = vm_hwm_kb();
+        drain_discard(Some(r));
+        writer.join().expect("firehose writer completed");
+        // Give the drain thread a moment to observe EOF and exit. VmHWM
+        // already recorded whatever the drain buffered while alive.
+        std::thread::sleep(Duration::from_millis(250));
+        let delta_kb = vm_hwm_kb().saturating_sub(before);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            delta_kb < 16 * 1024,
+            "stderr drain buffered {delta_kb} KiB of a 65536 KiB firehose — \
+             the drain must be fixed-buffer (8 KiB), never accumulate"
+        );
+    }
 }
