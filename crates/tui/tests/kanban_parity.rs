@@ -159,6 +159,42 @@ fn hostile_board_renders_inert() {
 }
 
 #[test]
+fn hostile_bidi_and_format_chars_do_not_reorder_frames() {
+    // M4-delta L7: board fields poisoned with bidi isolates / RLE /
+    // ZW-type / BOM — none may survive into the frame (within-line
+    // display spoofing: a rejected trial's tokens could render as
+    // accepted). Line structure stays stable too.
+    let mut v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture_path()).unwrap()).unwrap();
+    v["status"] = serde_json::json!("\u{202E}RUNNING");
+    v["model_name"] = serde_json::json!("Qwen\u{2066}27B\u{2069}\u{FEFF}");
+    v["rejected_recent"][0]["reject_reason"] =
+        serde_json::json!("\u{202D}reject\u{202E}ed \u{200B}token");
+    for i in 0..5 {
+        v["agents"][i]["state"] = serde_json::json!("gpu\u{200F}\u{200B}idle");
+        v["agents"][i]["agent_id"] = serde_json::json!("\u{202A}agent\u{2069}");
+    }
+    let board: rsi_board::SharedBoard = serde_json::from_value(v).unwrap();
+    let now = board.started_ts + 1680.0;
+    let frame = render_kanban_frame(&board, Lang::En, now);
+    for c in frame.chars() {
+        assert!(
+            !matches!(
+                c,
+                '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            ),
+            "bidi/format char U+{:04X} survived sanitization",
+            c as u32
+        );
+    }
+    // Line count matches the golden shape (the hostile-inertness test's
+    // 40 includes one extra stop-reason line that this board leaves
+    // empty): no structural drift from the poison.
+    assert_eq!(frame.lines().count(), 39, "frame line count changed");
+}
+
+#[test]
 fn hostile_model_fields_are_sanitized() {
     // Pure-model level: every sanitized field is control-free and the
     // truncate-then-sanitize folds hold.
