@@ -11,4 +11,7 @@ libc = { workspace = true }
 regex = { workspace = true }
 rsi-governance = { path = "../governance" }
 rustpython-parser = "0.4.0"
-serde_json = { workspace = true }
+# preserve_order: agent_session_bench payload/artifact key order is
+# byte-parity with upstream's insertion-ordered dicts (indexmap is already
+# in Cargo.lock via board/cli/evolution/llm — no lock change).
+serde_json = { workspace = true, features = ["preserve_order"] }

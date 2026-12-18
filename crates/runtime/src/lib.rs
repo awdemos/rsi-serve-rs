@@ -1,6 +1,7 @@
 //! runtime — see docs/PORT_MAP.md
 
 pub mod ablation;
+pub mod agent_session_bench;
 pub mod async_benchmark;
 pub mod compare;
 pub mod deliverable;
@@ -32,6 +33,15 @@ pub use ablation::{
     AblationError, AccuracySection, BaselineCalibration, BaselineError, BenchmarkSection,
     CalibrationSample, GateResult, GateVerdict, GoldenMode, VERIFY_TIMEOUT, VerifyLosslessOptions,
     VerifyLosslessOutput, assemble_baseline, evaluate_gate, run_verify_lossless,
+};
+pub use agent_session_bench::{
+    AgentSessionBenchError, AgentSessionSuite, ChatCompletionSeam, ChatSeamError,
+    DEFAULT_IMAGE_SPECS, GoldenGateVerdict, HttpChatCompletionSeam, ImageCacheServer, ImageSpec,
+    LoopbackImageServer, SessionOutcome, SessionPlanRow, SseState, StreamTurnResult, SuiteClock,
+    SuiteConfig, SuiteRunResult, SuiteTelemetry, TurnRow, TurnSpec, build_agent_tools_schema,
+    build_collapsed_tool_history, build_deterministic_rgb_png, build_session_turns,
+    combined_golden_text, ensure_image_cache_files, evaluate_golden_gate, finalize_stream,
+    percentile_linear,
 };
 pub use async_benchmark::{
     BenchClock, BenchItem, BenchOutput, BenchRow, BenchTelemetry, MonotonicClock, SpeedBenchmark,
