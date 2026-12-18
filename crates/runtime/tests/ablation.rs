@@ -74,6 +74,7 @@ fn opts(mode: &str, output_json: PathBuf, golden: Option<GoldenMode>) -> VerifyL
         output_json,
         golden,
         timeout: Duration::from_secs(1200),
+        capture_dir: None,
     }
 }
 
@@ -97,10 +98,12 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Live `rsi-verify-lossless-*` names in the system temp dir (sorted).
-fn capture_residue() -> Vec<String> {
-    let mut v: Vec<String> = fs::read_dir(std::env::temp_dir())
-        .expect("read temp dir")
+/// Live `rsi-verify-lossless-*` names in `dir` (sorted). Point residue
+/// assertions at the test's private capture dir, never the shared `/tmp`:
+/// other test binaries write their own in-flight captures there.
+fn capture_residue(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .expect("read capture dir")
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.starts_with("rsi-verify-lossless-"))
@@ -584,10 +587,13 @@ fn timeout_path_leaves_no_capture_residue() {
     let out = t.join("metrics.json");
     let mut o = opts("full", out, None);
     o.timeout = Duration::from_millis(300);
-    let before = capture_residue();
+    let caps = t.join("caps");
+    fs::create_dir_all(&caps).unwrap();
+    o.capture_dir = Some(caps.clone());
+    let before = capture_residue(&caps);
     let err = run_verify_lossless("http://stub-slow", &o, PY).unwrap_err();
     assert!(matches!(err, AblationError::Timeout { .. }), "got {err:?}");
-    let after = capture_residue();
+    let after = capture_residue(&caps);
     assert_eq!(
         before, after,
         "timeout path must clean up its stdout/stderr capture files"
@@ -605,12 +611,15 @@ fn retry_after_timeout_succeeds_and_leaves_no_residue() {
     let out = t.join("metrics.json");
     let mut o = opts("full", out, None);
     o.timeout = Duration::from_millis(300);
-    let before = capture_residue();
+    let caps = t.join("caps");
+    fs::create_dir_all(&caps).unwrap();
+    o.capture_dir = Some(caps.clone());
+    let before = capture_residue(&caps);
     let err = run_verify_lossless("http://stub-slow", &o, PY).unwrap_err();
     assert!(matches!(err, AblationError::Timeout { .. }), "got {err:?}");
     assert_eq!(
         before,
-        capture_residue(),
+        capture_residue(&caps),
         "timeout path leaked capture files"
     );
     // Retry with the identical options (only the budget and endpoint
@@ -618,7 +627,11 @@ fn retry_after_timeout_succeeds_and_leaves_no_residue() {
     o.timeout = Duration::from_secs(30);
     let r = run_verify_lossless("http://stub-ok", &o, PY).expect("retry succeeds");
     assert!(r.gate.passed);
-    assert_eq!(before, capture_residue(), "retry path leaked capture files");
+    assert_eq!(
+        before,
+        capture_residue(&caps),
+        "retry path leaked capture files"
+    );
 }
 
 #[test]
@@ -626,16 +639,20 @@ fn legacy_predictable_capture_name_is_never_opened() {
     let _serial = serial();
     let t = TempDir::new("legacy-name");
     let out = t.join("metrics.json");
-    let o = opts("full", out, None);
+    let mut o = opts("full", out, None);
     // Pre-fix names were `rsi-verify-lossless-{pid}-{nanos}` — fully
     // predictable. Plant a symlink at a legacy-shaped path targeting a
     // sentinel; the hardened seam must use unpredictable O_EXCL names and
-    // never open (let alone truncate through) the planted path.
-    let legacy = std::env::temp_dir().join(format!(
+    // never open (let alone truncate through) the planted path. The plant
+    // lives in the seam's capture dir — its actual namespace.
+    let caps = t.join("caps");
+    fs::create_dir_all(&caps).unwrap();
+    o.capture_dir = Some(caps.clone());
+    let legacy = caps.join(format!(
         "rsi-verify-lossless-{}-1.stdout",
         std::process::id()
     ));
-    let before = capture_residue();
+    let before = capture_residue(&caps);
     let sentinel = t.join("sentinel");
     fs::write(&sentinel, "intact").unwrap();
     let _ = fs::remove_file(&legacy);
@@ -650,7 +667,7 @@ fn legacy_predictable_capture_name_is_never_opened() {
         "capture creation followed a planted symlink"
     );
     let _ = fs::remove_file(&legacy);
-    assert_eq!(before, capture_residue(), "no capture residue allowed");
+    assert_eq!(before, capture_residue(&caps), "no capture residue allowed");
 }
 
 // ---------------------------------------------------------------------------

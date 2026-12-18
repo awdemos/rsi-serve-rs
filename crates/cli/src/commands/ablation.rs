@@ -692,6 +692,7 @@ impl Harness {
             output_json: out_mode_json.clone(),
             golden,
             timeout: VERIFY_TIMEOUT,
+            capture_dir: None,
         };
         let endpoint = format!("http://127.0.0.1:{port}");
         let gate = run_verify_lossless(&endpoint, &opts, "python3").map_err(|e| e.to_string())?;

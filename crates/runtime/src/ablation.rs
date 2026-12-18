@@ -77,6 +77,11 @@ pub struct VerifyLosslessOptions {
     pub golden: Option<GoldenMode>,
     /// Default [`VERIFY_TIMEOUT`]; tests parameterize (RD-3 §4 stub strategy).
     pub timeout: Duration,
+    /// Directory for the child's stdout/stderr capture tails; `None` =
+    /// system temp dir (production default). Tests point it at a private
+    /// dir so residue assertions cannot observe another test binary's
+    /// in-flight captures in the shared `/tmp`.
+    pub capture_dir: Option<PathBuf>,
 }
 
 impl Default for VerifyLosslessOptions {
@@ -91,6 +96,7 @@ impl Default for VerifyLosslessOptions {
             output_json: PathBuf::new(),
             golden: None,
             timeout: VERIFY_TIMEOUT,
+            capture_dir: None,
         }
     }
 }
@@ -253,7 +259,8 @@ pub fn run_verify_lossless(
     opts: &VerifyLosslessOptions,
     python_exe: &str,
 ) -> Result<GateResult, AblationError> {
-    let mut captures = CaptureFiles::create().map_err(|e| AblationError::Spawn {
+    let capture_base = opts.capture_dir.clone().unwrap_or_else(std::env::temp_dir);
+    let mut captures = CaptureFiles::create(&capture_base).map_err(|e| AblationError::Spawn {
         python_exe: String::new(),
         detail: format!("cannot create capture files: {e}"),
     })?;
@@ -335,9 +342,9 @@ struct CaptureFiles {
 }
 
 impl CaptureFiles {
-    fn create() -> std::io::Result<Self> {
+    fn create(base: &std::path::Path) -> std::io::Result<Self> {
         for _ in 0..8 {
-            let (stdout_path, stderr_path) = tail_files();
+            let (stdout_path, stderr_path) = tail_files(base);
             match (
                 open_capture_new(&stdout_path),
                 open_capture_new(&stderr_path),
@@ -446,7 +453,7 @@ fn wait_with_timeout(
 /// a hashed (pid, nanos, sequence) component beyond the old pid+nanos so it
 /// is not predictable by a local attacker (adversarial review MEDIUM-5);
 /// the `O_EXCL` retry in [`CaptureFiles::create`] is the collision backstop.
-fn tail_files() -> (PathBuf, PathBuf) {
+fn tail_files(dir: &std::path::Path) -> (PathBuf, PathBuf) {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -459,7 +466,7 @@ fn tail_files() -> (PathBuf, PathBuf) {
     let mut h = DefaultHasher::new();
     (std::process::id(), nanos, seq).hash(&mut h);
     let uniq = h.finish();
-    let base = std::env::temp_dir().join(format!("rsi-verify-lossless-{uniq:x}-{nanos}"));
+    let base = dir.join(format!("rsi-verify-lossless-{uniq:x}-{nanos}"));
     (base.with_extension("stdout"), base.with_extension("stderr"))
 }
 
@@ -676,8 +683,8 @@ mod tests {
 
     #[test]
     fn tail_file_names_differ_across_calls() {
-        let (a1, a2) = tail_files();
-        let (b1, b2) = tail_files();
+        let (a1, a2) = tail_files(&std::env::temp_dir());
+        let (b1, b2) = tail_files(&std::env::temp_dir());
         assert_ne!(a1, b1, "capture paths must be unique per call");
         assert_ne!(a2, b2);
         for p in [&a1, &a2, &b1, &b2] {
