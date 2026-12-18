@@ -31,6 +31,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::quality_retest::QualityInference;
+
 /// One engine response — mirrors the `_infer_one` return dict
 /// (evaluation.py:114-121, :156-163, :165-172).
 #[derive(Debug, Clone, PartialEq)]
@@ -580,6 +582,133 @@ impl InferenceSeam for HttpSeam {
             })?);
         }
         Ok(rows)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// QualityInference ⇄ HttpSeam adapter (M4 follow-up; PORT_MAP §6.6-8)
+// ---------------------------------------------------------------------------
+//
+// The quality retest needs a RAW-DICT seam because `InferenceSeam` pins
+// `ignore_eos=true` and drops `finish_reason` (quality_retest.rs module
+// deviations) — the quality protocol is the opposite on both: EOS must stop
+// generation (`ignore_eos: false`, quality_retest.py:129) so `length` stops
+// are detectable as truncation, and `score_response` consumes the raw
+// `/generate` dict (`meta_info.finish_reason`). This adapter bridges the
+// validated `HttpSeam` transport to that shape.
+
+/// Quality-protocol `/generate` body (quality_retest.py:124-132): the golden
+/// gate's `build_sglang_payload` pins `ignore_eos=true`; the quality protocol
+/// pins it `false` and drops logprobs. Distinct builder on purpose — the two
+/// protocols must never share a body.
+pub fn build_quality_sglang_payload(input_ids: &[i64], max_tokens: usize) -> Value {
+    json!({
+        "input_ids": input_ids,
+        "sampling_params": {
+            "temperature": 0.0,
+            "max_new_tokens": max_tokens,
+            "ignore_eos": false,
+        },
+        "return_logprob": false,
+    })
+}
+
+/// vLLM completions quality body. `ignore_eos` is sglang-native; vLLM honors
+/// EOS by default (equivalent to `ignore_eos: false`), so the field is not
+/// part of the OpenAI completions schema and is not sent.
+pub fn build_quality_vllm_payload(model: &str, input_ids: &[i64], max_tokens: usize) -> Value {
+    json!({
+        "model": model,
+        "prompt": input_ids,
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+    })
+}
+
+/// Normalize a vLLM completions response into the raw-dict shape
+/// [`crate::quality_retest::score_response`] consumes — the `finish_reason`
+/// extraction the PORT_MAP open item calls for (choices[0].finish_reason
+/// string → `{"type": ...}`, usage.completion_tokens → meta_info).
+fn normalize_quality_vllm_response(resp: &Value) -> Result<Value, SeamError> {
+    let choice = resp
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .ok_or_else(|| SeamError::new("completion response lacks choices"))?;
+    let text = choice
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    // finish_reason: string ("stop"/"length") → the dict shape; a dict
+    // passes through untouched; missing → empty (score_response degrades).
+    let finish = match choice.get("finish_reason") {
+        Some(Value::String(s)) => json!({ "type": s }),
+        Some(other) => other.clone(),
+        None => json!({}),
+    };
+    let mut meta = serde_json::Map::new();
+    meta.insert("finish_reason".to_string(), finish);
+    if let Some(tokens) = resp
+        .get("usage")
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_i64)
+    {
+        meta.insert("completion_tokens".to_string(), json!(tokens));
+    }
+    Ok(json!({ "text": text, "meta_info": Value::Object(meta) }))
+}
+
+/// [`QualityInference`] over the validated [`HttpSeam`] transport: the
+/// quality retest's production seam. sglang posts the native `/generate`
+/// body and passes the raw dict through byte-for-byte (upstream scores the
+/// response as-is, quality_retest.py:135); vLLM variants post the
+/// completions body and normalize `finish_reason` into the raw-dict shape.
+///
+/// Timeout parity note: upstream pins 300s for quality calls
+/// (quality_retest.py:133); [`HttpSeamConfig::timeout`] is caller-set — boot
+/// wiring should supply ≥300s for quality runs.
+pub struct QualityHttpSeam {
+    seam: HttpSeam,
+}
+
+impl QualityHttpSeam {
+    /// Validate through [`HttpSeam::from_config`] (loopback-only, token
+    /// fence, positive timeout) — every failure is a fixed sanitized string.
+    pub fn from_config(cfg: &HttpSeamConfig) -> Result<Self, SeamError> {
+        Ok(Self {
+            seam: HttpSeam::from_config(cfg)?,
+        })
+    }
+
+    /// Wrap an already-built seam (tests / boot reuse).
+    pub fn from_seam(seam: HttpSeam) -> Self {
+        Self { seam }
+    }
+}
+
+/// Hand-rolled `Debug` (redaction contract): the wrapped seam's base URL and
+/// bearer must never leak through derived output (HttpSeamConfig precedent).
+impl fmt::Debug for QualityHttpSeam {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QualityHttpSeam").finish_non_exhaustive()
+    }
+}
+
+impl QualityInference for QualityHttpSeam {
+    fn generate(&self, input_ids: &[i64], max_tokens: usize) -> Result<Value, SeamError> {
+        if self.seam.engine_kind == "sglang" {
+            let payload = build_quality_sglang_payload(input_ids, max_tokens);
+            let resp = self.seam.post(&payload, "/generate")?;
+            if !resp.is_object() {
+                return Err(SeamError::new("quality response is not a JSON object"));
+            }
+            Ok(resp)
+        } else {
+            let payload = build_quality_vllm_payload(&self.seam.model_id, input_ids, max_tokens);
+            let resp = self.seam.post(&payload, "/v1/completions")?;
+            normalize_quality_vllm_response(&resp)
+        }
     }
 }
 

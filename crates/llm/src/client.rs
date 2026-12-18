@@ -31,12 +31,16 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(150);
 /// Upstream bounded-retry escalation cap for `max_tokens` (:207).
 const MAX_TOKENS_CAP: u64 = 32768;
 /// Reminder appended to the user prompt on incomplete/placeholder responses
-/// (upstream :208, verbatim).
-const INCOMPLETE_REMINDER: &str = "\nPrevious response was incomplete or a placeholder. Return a complete concrete JSON decision using the supplied schema; if evidence is insufficient, use the schema's supported investigation or abstention action.";
+/// (upstream :208, verbatim). `pub(crate)`: shared with the auditor client
+/// (`auditor.rs`) so the reminder string cannot drift between the two
+/// request loops.
+pub(crate) const INCOMPLETE_REMINDER: &str = "\nPrevious response was incomplete or a placeholder. Return a complete concrete JSON decision using the supplied schema; if evidence is insufficient, use the schema's supported investigation or abstention action.";
 
 /// Environment variable names consulted by the resolution chain (upstream
 /// :74-94 and :114). Kept as data so gathering + testing stay in sync.
-const ENV_NAMES: [&str; 11] = [
+/// `pub(crate)`: the auditor client (`auditor.rs`) gathers the same set
+/// plus `REDRSI_AUDITOR_MODEL` from one list.
+pub(crate) const ENV_NAMES: [&str; 11] = [
     "REDRSI_LLM_API_BASE",
     "OPENAI_BASE_URL",
     "ORSI_LLM_API_BASE",

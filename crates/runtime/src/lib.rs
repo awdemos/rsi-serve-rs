@@ -10,6 +10,7 @@ pub mod golden;
 mod hardware;
 pub mod hook_channel;
 pub mod hotswap;
+pub mod investigator;
 pub mod launch_cfg;
 pub mod lifecycle;
 mod measurement;
@@ -20,8 +21,10 @@ pub mod quality_retest;
 pub mod retest;
 pub mod seam;
 pub mod spawner;
+pub mod stagnation_doctor;
 pub mod taxonomy;
 pub mod taxonomy_tables;
+pub mod workload_observation;
 pub mod workspace;
 
 pub use ablation::{
@@ -68,6 +71,14 @@ pub use hotswap::{
     TransactionMeasurements, TransactionResult, UnitTestReport, WarmupKind, WarmupSpec,
     apply_verify_and_commit_or_revert,
 };
+pub use investigator::{
+    ALLOWED_TOOLS, CliLauncher, CliRunFailure, CliRunOutput, EXTENSION_INCREMENT_SEC,
+    EXTENSION_INCREMENT_STEPS, ExternalCLIInvestigator, HARD_CAP_SEC, HARD_CAP_STEPS,
+    InvestigateRequest, InvestigationBudget, InvestigationToolbox, InvestigatorBackend,
+    InvestigatorError, MAX_ZERO_INFO_STREAK, MicroProbe, NativeReActInvestigator, RealCliLauncher,
+    RealSteadyClock, SOFT_BUDGET_SEC, SOFT_BUDGET_STEPS, SteadyClock, StepRunner, TaskNotesManager,
+    TokenUsage, ToolOutput, sanitize_untrusted_text, tool_arguments,
+};
 pub use launch_cfg::{LaunchCfg, LaunchDerivation, build_default_launch_cfg};
 pub use lifecycle::{
     ADMIN_KEY, DECODE_ENV_PREFIXES, DECODE_ONLY_KEYS, EngineLifecycle, FakeGpuQuery, GpuQuery,
@@ -94,12 +105,14 @@ pub use ownership::{
     reap_zombie_children, terminate_owned,
 };
 pub use profiling::{
-    DeviceHotspot, EngineRelResolver, FastProfileReport, HardwareHotspots, MAX_STACK_TRACE_BYTES,
-    MAX_TRACE_BYTES, NO_DEVICE_EVENTS_NOTE, PROFILE_WORKLOAD_SCOPE, PyFrame, PyHotpath,
-    StageHotspot, StageWaterfall, TRACE_VALID_CATEGORIES, WaterfallConfig, WaterfallMeasurement,
-    attribute_python_stacks, attribute_stage_hotspots, hardware_hotspots, hardware_profile_request,
-    load_trace_document, load_trace_events, measure_stage_waterfall, parse_py_frame,
-    profile_activities, stack_profile_request,
+    DeferredPulseRecovery, DeviceHotspot, EngineRelResolver, FastProfileReport, HardwareHotspots,
+    MAX_STACK_TRACE_BYTES, MAX_TRACE_BYTES, NO_DEVICE_EVENTS_NOTE, PROFILE_WORKLOAD_SCOPE,
+    PulseClock, PulseConfig, PulseEngine, PulseError, PulseOutcome, PulseRecovery, PyFrame,
+    PyHotpath, StageHotspot, StageWaterfall, SystemPulseClock, TRACE_VALID_CATEGORIES,
+    WaterfallConfig, WaterfallMeasurement, attribute_python_stacks, attribute_stage_hotspots,
+    hardware_hotspots, hardware_profile_request, load_trace_document, load_trace_events,
+    measure_stage_waterfall, parse_py_frame, profile_activities, run_profile_pulse,
+    stack_profile_request,
 };
 pub use quality_retest::{
     INSTRUCTION, PairedCycle, QualityConfig, QualityEngine, QualityEngineFactory, QualityError,
@@ -114,12 +127,23 @@ pub use retest::{
     run_replay, summarize,
 };
 pub use seam::{
-    HttpSeam, HttpSeamConfig, InferBatch, InferResult, InferenceSeam, SeamError,
-    build_sglang_payload, build_vllm_payload, last_n_tf, parse_sglang_response, parse_token_id,
-    parse_vllm_response,
+    HttpSeam, HttpSeamConfig, InferBatch, InferResult, InferenceSeam, QualityHttpSeam, SeamError,
+    build_quality_sglang_payload, build_quality_vllm_payload, build_sglang_payload,
+    build_vllm_payload, last_n_tf, parse_sglang_response, parse_token_id, parse_vllm_response,
 };
 pub use spawner::{
     FakeProcScript, FakeProcState, FakeSpawner, ProcessSpawner, RealSpawner, SpawnCall, SpawnError,
+};
+pub use stagnation_doctor::{
+    DOCTOR_PROMPT_CAP, DOCTOR_STEP, DiagnosisSeam, DoctorError, DoctorUsage,
+    HeuristicCoarseToFineAgent, StagnationDoctorInput, detect_systematic_baseline_drift,
+    run_stagnation_doctor, stagnation_doctor_schema,
+};
+pub use workload_observation::{
+    EngineLogSource, FsLogSource, LocalWallTime, LogTail, OBSERVATION_SCOPE, ObserveOptions,
+    STATUS_NO_MATCHING_LOG_SAMPLES, STATUS_SAMPLED_NATIVE_LOGS, TAIL_SCAN_BYTES, WorkerStats,
+    WorkloadObservation, epoch_from_wall_time, local_utc_offset_secs, observe_sglang_workers,
+    wall_clock_from_epoch,
 };
 pub use workspace::{
     CliFlagSchema, CliSchema, WorkspaceSpec, bootstrap_engine_from_installed_packages,

@@ -364,17 +364,71 @@ pub fn owner_alive(pid: u32, birth: &str) -> bool {
 // Loop
 // ---------------------------------------------------------------------------
 
+/// Time seam for [`run_observer`]'s duration deadline and cadence sleep
+/// (upstream `time.monotonic()` / `time.sleep`), following the
+/// [`crate::async_benchmark::BenchClock`] pattern so the loop cadence is
+/// testable deterministically under load. Production keeps real monotonic
+/// time and real sleeps — parity is unchanged.
+pub trait ObserverClock: Send + Sync {
+    /// Monotonic seconds. Only differences matter (upstream compares
+    /// `time.monotonic()` values against each other), so any anchor works.
+    fn now_secs(&self) -> f64;
+    /// Upstream `time.sleep(seconds)`.
+    fn sleep(&self, dur: Duration);
+}
+
+/// Real monotonic clock + real thread sleep — the production seam impl.
+pub struct RealObserverClock {
+    start: Instant,
+}
+
+impl RealObserverClock {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Default for RealObserverClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ObserverClock for RealObserverClock {
+    fn now_secs(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+    fn sleep(&self, dur: Duration) {
+        std::thread::sleep(dur);
+    }
+}
+
 /// Upstream `main()` loop: sample until the duration expires, gated on the
-/// owner pid's liveness; cadence `max(0.1, interval - elapsed)`. Returns the
-/// final aggregates. Time-based but hermetic (no external calls).
+/// owner pid's liveness; cadence `max(0.1, interval - elapsed)`. Time-based
+/// but hermetic (no external calls); real clock + real sleep (parity).
 pub fn run_observer(
     config: &ObserverConfig,
     source: &dyn SmiSource,
     run_dir: &Path,
 ) -> std::io::Result<ObserverStats> {
+    let clock = RealObserverClock::new();
+    run_observer_with_clock(config, source, run_dir, &clock)
+}
+
+/// [`run_observer`] with an injected [`ObserverClock`]; production passes
+/// the real clock, tests inject a virtual one to pin the cadence without
+/// depending on wall-clock progress (load-independence).
+pub fn run_observer_with_clock(
+    config: &ObserverConfig,
+    source: &dyn SmiSource,
+    run_dir: &Path,
+    clock: &dyn ObserverClock,
+) -> std::io::Result<ObserverStats> {
     std::fs::create_dir_all(run_dir)?;
     let mut stats = ObserverStats::default();
-    let end = Instant::now() + Duration::from_secs_f64(config.duration_sec.max(0.0));
+    let end = clock.now_secs() + config.duration_sec.max(0.0);
 
     let owner_birth = if config.owner_pid != 0 {
         match owner_birth(config.owner_pid) {
@@ -386,23 +440,23 @@ pub fn run_observer(
         None
     };
 
-    while Instant::now() < end {
+    while clock.now_secs() < end {
         if let Some(birth) = owner_birth.as_ref()
             && !owner_alive(config.owner_pid, birth)
         {
             break;
         }
-        let start = Instant::now();
+        let start = clock.now_secs();
         sample_once(
             &mut stats,
             source,
             run_dir,
             unix_ts(),
-            start.elapsed().as_secs_f64(),
+            clock.now_secs() - start,
         )?;
-        let elapsed = start.elapsed().as_secs_f64();
+        let elapsed = clock.now_secs() - start;
         let sleep = (config.interval_sec - elapsed).max(0.1);
-        std::thread::sleep(Duration::from_secs_f64(sleep));
+        clock.sleep(Duration::from_secs_f64(sleep));
     }
     Ok(stats)
 }
