@@ -5,8 +5,10 @@
 //! `stop` (SIGTERM + pidfile cleanup + stale-pid branch + accelerator
 //! lease-release verify) and `tui` (pure board reader over `runs/latest`,
 //! no IPC). M3 wires `evolve` (T6) and `web` (loopback observatory over
-//! `rsi-web`, T7 closeout). Every remaining subcommand is a stub that
-//! prints "<cmd>: not implemented in M0" to stderr and exits with code 2.
+//! `rsi-web`, T7 closeout). M4 (T16/T17) wires `ablation` (3-way controlled
+//! ablation over the M2 verify_lossless seam), `prepare-engine` and
+//! `add-agent` (upstream run.py ports). Only `replay` remains a stub — and
+//! it is *not* an upstream subcommand at all (see its doc comment).
 
 use std::io::{self, Write};
 use std::os::unix::io::AsRawFd;
@@ -19,28 +21,29 @@ use clap::Args;
 use rsi_board::{SharedBoard, read_board};
 use rsi_runtime::{KillSignal, accelerator_lock_path, os_kill};
 
+pub mod ablation;
+pub mod add_agent;
 pub mod demo;
 pub mod doctor;
 pub mod evolve;
 pub mod live;
+pub mod prepare_engine;
 pub mod start;
 pub mod web;
 
 const NOT_IMPLEMENTED_EXIT_CODE: u8 = 2;
 
 fn not_implemented(command: &str) -> ExitCode {
-    eprintln!("{command}: not implemented in M0");
+    eprintln!("{command}: not implemented");
     ExitCode::from(NOT_IMPLEMENTED_EXIT_CODE)
 }
 
-pub fn prepare_engine() -> ExitCode {
-    not_implemented("prepare-engine")
-}
-
-pub fn add_agent() -> ExitCode {
-    not_implemented("add-agent")
-}
-
+/// Stub — deliberately NOT an upstream subcommand: upstream's
+/// `_COMMAND_DISPATCH` (redrsi_serve/run.py:609-620) lists start,
+/// add-agent, tui, gui, web, prepare-engine, demo, evolve, stop and doctor,
+/// and no `replay`. The M4 plan (T17) keeps the name as an explicit stub
+/// until a journal/replay surface is specified upstream; wiring it to
+/// anything invented here would break CLI parity.
 pub fn replay() -> ExitCode {
     not_implemented("replay")
 }
@@ -63,8 +66,13 @@ pub(crate) mod sys {
         /// `flock(2)` — whole-file advisory lock (upstream fcntl.flock).
         pub fn flock(fd: i32, operation: i32) -> i32;
         /// `kill(2)` — signal delivery; signal 0 is the liveness probe
-        /// (upstream `_pid_is_alive`).
+        /// (upstream `_pid_is_alive`). Negative pid = process group
+        /// (ablation killpg parity, run_3way_ablation.py:232).
         pub fn kill(pid: i32, sig: i32) -> i32;
+        /// `dup(2)` — share the engine log fd between the child's stdout
+        /// and stderr (upstream `stderr=subprocess.STDOUT` parity,
+        /// run_3way_ablation.py:194-195).
+        pub fn dup(oldfd: i32) -> i32;
         /// `read(2)` — single-byte key reads (upstream `sys.stdin.read(1)`).
         pub fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
         /// `poll(2)` — stdin readiness with timeout (upstream
