@@ -34,12 +34,16 @@
 //!
 //! # Documented deviations
 //!
-//! 1. **`search_codebase` matching is literal** (upstream compiles a regex
-//!    and falls back to `re.escape` on `re.error`, :256-258). The runtime
-//!    crate has no `regex` dependency and the lockfile is frozen for this
-//!    task; a manifest ruling for the workspace `regex` dep (root
-//!    `Cargo.toml:14`, already locked via rsi-llm) would close the gap.
-//!    Literal patterns — the common agent case — are unaffected.
+//! 1. **`search_codebase` matching** (RESOLVED 2026-12-18 — regex manifest
+//!    ruling): upstream is regex, not literal — `re.compile(pattern)` once
+//!    with a `re.escape` fallback on `re.error` (:254-257), matched per
+//!    line via `rx.search(ln)` (:270): unanchored, case-sensitive, no
+//!    flags. The port now mirrors that exactly with the workspace `regex`
+//!    crate (root `Cargo.toml:14`, already locked via rsi-llm — one
+//!    manifest line, zero lockfile churn). Residual engine gap: patterns
+//!    Python `re` accepts but Rust `regex` rejects (look-around,
+//!    back-references) take the literal fallback instead of regex-matching;
+//!    pinned by `search_codebase_regex_semantics_parity`.
 //! 2. **Exceptions become typed errors.** Upstream raises `ValueError`
 //!    (path traversal, :206), `FileNotFoundError`/`OSError` (diagnostic
 //!    reads), `json.JSONDecodeError` (malformed CLI decision) and lets
@@ -52,8 +56,13 @@
 //!    (`crates/team/src/sanitize.rs`). That module is `pub(crate)` to
 //!    rsi-team — which depends on rsi-runtime, so the helpers are
 //!    unreachable from here — and [`sanitize_untrusted_text`] mirrors its
-//!    rules locally; team-side sinks must keep re-sanitizing
-//!    (defense-in-depth precedent).
+//!    two primitive rules locally (exhaustive rule-for-rule comparison in
+//!    the comment above it; team visibility deliberately NOT widened).
+//!    The team's `sanitize_prompt_text` wrapper layer (whitespace-run
+//!    collapse + `trim_end` + cap) is intentionally NOT mirrored: upstream
+//!    notes sinks apply Python `.strip()` (:85 etc.), so the sinks compose
+//!    fold + `py_strip` + cap for parity. Team-side sinks must keep
+//!    re-sanitizing (defense-in-depth precedent).
 //! 4. **Capped reads.** Every file input goes through
 //!    `workspace::read_capped`/`read_text_capped` (M2-B T1 `111e059`
 //!    pattern, 8 MiB artifact cap); upstream read these unbounded.
@@ -66,8 +75,16 @@
 //!    order.
 //! 6. Missing/partial `task_notes.json` normalizes to empty lists instead
 //!    of upstream's `KeyError` crash (:86/:96).
-//! 7. Notes string sinks are length-capped (512 chars) — upstream was
-//!    unbounded; flagged for the T20/T22 untrusted-input sweep.
+//! 7. Notes string sinks are length-capped (512 chars). Ruling 2026-12-18
+//!    (line-cited upstream baseline): investigator.py caps ONLY the journal
+//!    fields — hypothesis `[:300]` / result `[:400]` (:118-119) — and the
+//!    clue COUNT (12, :102); fact/falsified/clue STRINGS are unbounded
+//!    (:84-94) and the adopted fact is built from raw strings (:123). The
+//!    512 cap is therefore additive hardening, KEPT for the T20/T22
+//!    untrusted-input sweep: notes re-enter every round's prompt (same
+//!    threat model as the team's prompt-field caps). Strict-parity flip =
+//!    drop the `cap_chars` calls at the three sinks; journal 300/400 is
+//!    parity and stays either way.
 //!
 //! Hermetic tests: scripted runners/probes/clocks/launchers + temp-dir
 //! engine trees only. No network, no GPU, no subprocess.
@@ -78,6 +95,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use regex::Regex;
 use rsi_governance::sha256_hex;
 use rustpython_parser::Mode;
 use serde_json::{Map, Value, json};
@@ -105,7 +123,10 @@ const HYPOTHESIS_CHAR_CAP: usize = 300;
 const RESULT_CHAR_CAP: usize = 400;
 /// Search per-file ceiling (:263) — 2 MiB.
 const SEARCH_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
-/// Notes-sink string cap (deviation 7).
+/// Notes-sink string cap (deviation 7 — ruling 2026-12-18: upstream caps
+/// only the journal 300/400 (:118-119) and clue count 12 (:102); these
+/// string sinks are unbounded upstream, :84-94 — 512 is deliberate
+/// hardening pending the T20/T22 sweep).
 const NOTES_FIELD_CAP: usize = 512;
 /// External CLI context-dump ceiling (:552).
 const CLI_CONTEXT_CHAR_CAP: usize = 8000;
@@ -547,6 +568,25 @@ fn strip_ansi_sequences(text: &str) -> String {
 /// space — the team `fold_controls_to_space` rule — so prompt-fed notes,
 /// trace entries and decisions can never smuggle terminal/structure
 /// payloads. Applied at the sink (defense in depth).
+///
+/// # Exhaustive rule-for-rule comparison vs `crates/team/src/sanitize.rs`
+/// (2026-12-18 parity review; team module is `pub(crate)` and rsi-team
+/// depends on THIS crate, so the mirror is the only option — team
+/// visibility is deliberately NOT widened):
+///
+/// | Team rule | Team behavior | Mirror | Verdict |
+/// |---|---|---|---|
+/// | `strip_ansi_sequences` ESC+`]` (OSC, :58-72) | drop through BEL/ESC inclusive | identical state machine, `Some(']')` arm | EQUIV |
+/// | `strip_ansi_sequences` ESC+`[` (CSI, :75-81) | drop through final byte 0x40..=0x7e inclusive | `'@'..='~'` = same band, `Some('[')` arm | EQUIV |
+/// | `strip_ansi_sequences` ESC+other/EOF (:82-84) | drop both / drop ESC | `Some(_) \| None => {}` arm | EQUIV |
+/// | stray BEL (:85) | dropped | dropped | EQUIV |
+/// | all other chars | verbatim, line structure kept | verbatim | EQUIV |
+/// | `fold_controls_to_space` (:97-108) | C0/0x7F/C1 → one space, 1:1, no collapse/trim | `char::is_control()` == Unicode `Cc` == exactly that set; 1:1, no collapse/trim | EQUIV |
+/// | `sanitize_prompt_text` wrapper (:114-157) | + whitespace-run collapse, `trim_end`, cap, 2×cap scan bound | NOT mirrored | INTENTIONAL — upstream notes sinks apply Python `.strip()` (investigator.py :85 etc.), so sinks compose fold + `py_strip` + `cap_chars` for parity; the collapse/trim_end layer would diverge from upstream. Cap family is applied at the sinks instead. |
+///
+/// Differential vectors pinning every row above:
+/// `sanitize_mirror_matches_team_ruleset_table` in tests/investigator.rs
+/// (transcribed from the team module's own unit tests, :176-274).
 pub fn sanitize_untrusted_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in strip_ansi_sequences(text).chars() {
@@ -1085,9 +1125,21 @@ impl InvestigationToolbox {
         // :252 — result cap.
         let limit = int_or(args.get("max_results"), 25).clamp(1, 100) as usize;
 
-        // :255 — engine_dir is rglob-bound. Deviation 1: literal matching
-        // (upstream compiled `pattern` as a regex, falling back to
-        // `re.escape`; pending the regex manifest ruling).
+        // :254-257 — regex compile with `re.escape` literal fallback
+        // (regex manifest ruling 2026-12-18: upstream semantics are regex,
+        // not literal — `re.compile(pattern)` once, then `rx.search(ln)`
+        // per line at :270: unanchored, case-sensitive, no flags.
+        // `regex::escape` stands in for `re.escape`). Residual engine gap
+        // (deviation 1): patterns Python `re` accepts but Rust `regex`
+        // rejects (look-around, back-references) fall back to literal.
+        let rx = match Regex::new(&pattern) {
+            Ok(rx) => rx,
+            Err(_) => Regex::new(&regex::escape(&pattern))
+                // An escaped literal always compiles — upstream's fallback
+                // cannot fail either (CPython never raises `re.error` on
+                // `re.escape` output).
+                .expect("escaped literal pattern always compiles"),
+        };
         let base =
             std::fs::canonicalize(&self.engine_dir).unwrap_or_else(|_| self.engine_dir.clone());
         let glob_segs: Vec<String> = std::iter::once("**".to_string())
@@ -1117,7 +1169,8 @@ impl InvestigationToolbox {
             // errors="ignore" (:266): invalid UTF-8 bytes dropped.
             let text = decode_utf8_ignore(&bytes);
             for (idx, line) in py_splitlines(&text).iter().enumerate() {
-                if !line.contains(&pattern) {
+                // :270 — `rx.search(ln)`: unanchored, case-sensitive.
+                if !rx.is_match(line) {
                     continue;
                 }
                 // :271-276 — stripped, 200-char-capped excerpt.

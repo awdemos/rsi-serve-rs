@@ -8,6 +8,7 @@ edition = "2024"
 anyhow = { workspace = true }
 flate2 = { workspace = true }
 libc = { workspace = true }
+regex = { workspace = true }
 rsi-governance = { path = "../governance" }
 rustpython-parser = "0.4.0"
 serde_json = { workspace = true }
