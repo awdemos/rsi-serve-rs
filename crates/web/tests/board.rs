@@ -21,9 +21,10 @@ use std::io::{Read, Write};
 use std::net::{TcpListener as StdListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use rsi_web::{WebConfig, serve};
+use rsi_web::{WebConfig, serve_with_listener};
 
 const TOKEN: &str = "deadbeefcafebabe0123456789abcdef";
 
@@ -31,18 +32,33 @@ const TOKEN: &str = "deadbeefcafebabe0123456789abcdef";
 // Server harness (same shape as tests/server.rs)
 // ---------------------------------------------------------------------------
 
+// Startup: bind the listener HERE and HOLD it — the server thread serves
+// on it via `serve_with_listener` (test-only seam; production `serve`
+// unchanged). The old harness probe-bound an OS-assigned port, dropped it,
+// and let `serve` re-bind it: a parallel test (this binary's libtest
+// threads or a sibling test binary) could steal the port inside that
+// window, the axum bind then failed silently, and the wait loop could
+// confirm a *different* test's server (wrong board config → e.g. 200
+// where 503 expected) or a vanishing squatter (connect refused mid-test) —
+// the rsi-web load flake. Holding the listener removes the window
+// structurally (no re-bind, nothing to steal); a genuine startup failure
+// is surfaced through the channel and panics loudly with its real cause
+// instead of burning a 5 s timeout. Precedent: daemon_e2e 23f6a7f
+// (wait-for-condition), workload_observation 1d97c8e (unique resources).
+
 struct TestServer {
     port: u16,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     handle: Option<std::thread::JoinHandle<()>>,
+    /// Surfaces the server thread's own failure cause if serve() ends or
+    /// the thread dies (diagnostics on a refused connect; see `connect`).
+    fail_rx: Option<std::sync::mpsc::Receiver<String>>,
 }
 
 impl TestServer {
     fn start(config: WebConfig) -> Self {
-        let probe = StdListener::bind("127.0.0.1:0").expect("probe bind");
-        let port = probe.local_addr().expect("probe addr").port();
-        drop(probe);
-
+        let listener = StdListener::bind("127.0.0.1:0").expect("loopback bind");
+        let port = listener.local_addr().expect("local addr").port();
         let config = WebConfig {
             port,
             token: config.token,
@@ -51,35 +67,93 @@ impl TestServer {
             remote_clusters: config.remote_clusters,
         };
         let (shutdown, rx) = tokio::sync::oneshot::channel();
+        let (fail_tx, fail_rx) = mpsc::channel();
         let handle = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_io()
                 .enable_time()
                 .build()
                 .expect("runtime");
-            let _ = rt.block_on(serve(config, async move {
+            // Surface the error instead of swallowing it: a broken startup
+            // panics with the real cause, not a silent timeout.
+            if let Err(e) = rt.block_on(serve_with_listener(listener, config, async move {
                 let _ = rx.await;
-            }));
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match TcpStream::connect(("127.0.0.1", port)) {
-                Ok(_) => break,
-                Err(_) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10))
-                }
-                Err(_) => panic!("server never came up on port {port}"),
+            })) {
+                let _ = fail_tx.send(e.to_string());
             }
+        });
+        // Wait until the server accepts and answers, bounded. The budget
+        // is deliberately generous and monotonic: the kernel completes TCP
+        // handshakes into the listener backlog before the server THREAD is
+        // scheduled, so under heavy oversubscription a starved runtime can
+        // eat seconds before its first poll — a bare-connect probe would
+        // otherwise burn a fixed small budget on scheduling latency (the
+        // residual load-flake class). Short per-attempt read timeouts keep
+        // polling instead of consuming the budget in one read.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match fail_rx.try_recv() {
+                Ok(msg) => panic!("server failed to start on port {port}: {msg}"),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("server thread exited on port {port} before serving");
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+            if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .ok();
+                let req = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+                let alive = stream.write_all(req.as_bytes()).is_ok()
+                    && read_response(&mut stream).status == 200;
+                if alive {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                panic!("server never came up on port {port}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
         Self {
             port,
             shutdown: Some(shutdown),
             handle: Some(handle),
+            fail_rx: Some(fail_rx),
+        }
+    }
+
+    /// Connect to the server, failing loudly with the server thread's own
+    /// cause if it died mid-test (bind-and-hold makes port theft
+    /// structurally impossible, so a refused connect means OUR serve()
+    /// loop ended — surface that instead of a bare ECONNREFUSED).
+    fn connect(&self) -> TcpStream {
+        match TcpStream::connect(("127.0.0.1", self.port)) {
+            Ok(s) => s,
+            Err(e) => {
+                let cause = self
+                    .fail_rx
+                    .as_ref()
+                    .map(|rx| match rx.try_recv() {
+                        Ok(m) => format!("serve() ended with: {m}"),
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            "server thread died without reporting (panic?)".to_string()
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {
+                            "server thread alive but listener gone".to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| "no fail channel".to_string());
+                panic!(
+                    "connect to 127.0.0.1:{} failed: {e}; diagnostics: {cause}",
+                    self.port
+                )
+            }
         }
     }
 
     fn request(&self, method: &str, path: &str, headers: &[(&str, &str)]) -> RawResponse {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect");
+        let mut stream = self.connect();
         stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
         let mut req = format!("{method} {path} HTTP/1.1\r\n");
         for (k, v) in headers {
