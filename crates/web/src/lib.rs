@@ -1,1 +1,67 @@
-//! web — see docs/PORT_MAP.md
+//! web — loopback-only observatory server for the Rust port of RedRSI-Serve.
+//!
+//! Parity reference (READ-ONLY): `redrsi_serve/web_dashboard.py` (upstream
+//! binds `127.0.0.1:8899` by default and serves the vendored observatory
+//! HTML plus `/api/status` / `/api/state`). This crate is the M3 T1
+//! skeleton: loopback-only bind, bearer-token auth, Origin/Host allowlist,
+//! a no-auth health endpoint, and fail-closed config. The board JSON API is
+//! T2; the vendored template + sandboxed rendering is T3.
+//!
+//! Hardening (M3 pass-2 checklist — bind/auth/origin items):
+//! - **Loopback-only bind**: [`bind_listener`] refuses every non-loopback
+//!   address with a typed [`WebError::NonLoopbackBind`]; [`serve`] hardcodes
+//!   `127.0.0.1` and validates config before touching a socket.
+//! - **Auth**: `Authorization: Bearer <token>` with constant-time compare
+//!   ([`constant_time_eq`]); missing/invalid → 401 with a fixed body that
+//!   never explains itself, echoes the token, or leaks config.
+//! - **Origin/Host gate**: only loopback Host/Origin values pass; anything
+//!   else (DNS-rebinding style `Host: evil.example`) → 403.
+//! - **Response hygiene**: every response carries `X-Content-Type-Options:
+//!   nosniff` + a minimal CSP + `Cache-Control: no-store`; request bodies
+//!   declaring more than [`MAX_REQUEST_BODY`] are cut off with 413 before
+//!   buffering; error bodies are fixed strings (no paths, no panics, no
+//!   stack traces).
+
+mod config;
+mod server;
+
+pub use config::{ConfigError, WebConfig};
+pub use server::{MAX_REQUEST_BODY, bind_listener, constant_time_eq, serve};
+
+/// Typed failures of the web server. `Display` never includes the bearer
+/// token, the board path, or any OS-provided text that could carry them.
+#[derive(Debug)]
+pub enum WebError {
+    /// Config validation failed before any socket was opened.
+    Config(ConfigError),
+    /// A non-loopback bind address was requested; refused, never bound.
+    NonLoopbackBind(String),
+    /// Socket/serve I/O failure.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for WebError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WebError::Config(e) => write!(f, "web config: {e}"),
+            WebError::NonLoopbackBind(addr) => {
+                write!(f, "refusing non-loopback bind {addr:?}")
+            }
+            WebError::Io(e) => write!(f, "web io: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for WebError {}
+
+impl From<ConfigError> for WebError {
+    fn from(e: ConfigError) -> Self {
+        WebError::Config(e)
+    }
+}
+
+impl From<std::io::Error> for WebError {
+    fn from(e: std::io::Error) -> Self {
+        WebError::Io(e)
+    }
+}
