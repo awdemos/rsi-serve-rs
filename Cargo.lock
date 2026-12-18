@@ -1276,6 +1276,7 @@ dependencies = [
  "rsi-runtime",
  "rsi-scheduler",
  "rsi-team",
+ "rsi-web",
  "serde",
  "serde_json",
  "tokio",
