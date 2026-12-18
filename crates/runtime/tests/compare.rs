@@ -402,7 +402,7 @@ fn latin_square_rotates_the_arm_order() {
 }
 
 #[test]
-fn run_dir_identity_is_rN_arm() {
+fn run_dir_identity_is_r_n_arm() {
     // compare.py:159 — f"r{replicate}-{arm}".
     assert_eq!(run_dir_name(0, "serial"), "r0-serial");
     assert_eq!(run_dir_name(2, "direct"), "r2-direct");
