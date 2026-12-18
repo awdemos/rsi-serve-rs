@@ -237,3 +237,58 @@ fn contended_live_start_gets_exact_lease_rejection() {
     let mut buf = [0u8; 16];
     let _ = fs::File::open(&a_log).and_then(|mut f| f.read(&mut buf));
 }
+
+/// M1 (bootwire adv-review): a malformed `REDSRSI_ANCHOR_DIR` must refuse
+/// BEFORE any run-dir/daemon.pid/engine work — pre-fix the anchor resolved
+/// AFTER the engine was live, so a typo orphaned an engine holding the GPU
+/// (lease released on controller exit, retry double-boots). Hermetic on any
+/// host: fake serving-engine modules planted via PYTHONPATH (the probe's
+/// `python -c "import <pkg>"` inherits it) make preflight deterministic;
+/// the anchor gate then refuses before a single boot artifact exists.
+#[test]
+fn malformed_anchor_override_refuses_before_any_boot_artifact() {
+    let tmp = TempDir::new("anchor-gate");
+    let plant = tmp.path().join("plant");
+    fs::create_dir_all(&plant).unwrap();
+    for pkg in ["torch", "sglang", "vllm", "vllm_ascend"] {
+        fs::write(plant.join(format!("{pkg}.py")), b"").unwrap();
+    }
+    let model = tmp.path().join("model");
+    fs::create_dir_all(&model).unwrap();
+    let cwd = tmp.path().join("cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let out = rsi_serve()
+        .args(["start", "--model", model.to_str().unwrap()])
+        .current_dir(&cwd)
+        .env("TMPDIR", tmp.lock_dir())
+        .env("PYTHONPATH", &plant)
+        .env("OPENAI_API_KEY", "e2e-test-key")
+        .env("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("OPENAI_MODEL", "e2e-test-model")
+        .env("REDSRSI_ANCHOR_DIR", "relative/anchors")
+        .output()
+        .expect("spawn rsi-serve");
+
+    assert_ne!(out.status.code(), Some(0), "must fail closed: {:?}", out);
+    let err = stderr_of(&out);
+    // The refusal names the key + the shape rule (M3: no value echo).
+    assert!(
+        err.contains("REDSRSI_ANCHOR_DIR"),
+        "anchor refusal missing: {err}"
+    );
+    assert!(err.contains("absolute"), "shape rule missing: {err}");
+    assert!(
+        !err.contains("relative/anchors"),
+        "refusal must not echo the env value: {err}"
+    );
+    // M1: NO boot artifacts — the gate precedes run-dir/pidfile/engine work.
+    assert!(
+        !cwd.join("runs").exists(),
+        "runs root must not exist after a pre-boot refusal: {err}"
+    );
+    assert!(
+        !err.contains("engine failed to start"),
+        "boot must never reach the engine stage: {err}"
+    );
+}
