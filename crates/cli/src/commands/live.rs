@@ -20,8 +20,10 @@
 //! 3. the engine probe ([`detect_engines`]) must report readiness — otherwise
 //!    the doctor's exact diagnostic (doctor.py:479),
 //! 4. the LLM API config must resolve (sanitized [`LlmError`]),
-//! 5. a golden `--reference-pack` must exist — fresh server-side tokenization
-//!    is deferred (`golden.rs`), so the gate can only lock from a pack,
+//! 5. a golden `--reference-pack`, OR — M4 T8 — server-side golden
+//!    tokenization of the model's prompts (fresh self-calibrating lock,
+//!    evaluation.py:367); absent both, the boot fails closed at the gate
+//!    lock with a typed diagnostic,
 //! 6. every boot stage after that (workspace, engine start, hook ping, gate
 //!    lock, baseline probe) exits nonzero with a diagnostic on failure.
 //!
@@ -42,12 +44,16 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rsi_board::LiveBoard;
 use rsi_llm::{LlmConfig, ReqwestClient};
 use rsi_runtime::SpeedSample;
 use rsi_runtime::golden::{
     GoldenState, PackAnchorStrength, PackContext, WorkloadContract, repo_anchor_dir,
+};
+use rsi_runtime::golden_tokenize::{
+    DEFAULT_TOKENIZE_TIMEOUT, ServerTokenizeConfig, ServerTokenizeWorkload,
+    tokenize_golden_texts_via_server,
 };
 use rsi_runtime::hook_channel::{HookChannel, HookCmd, real_hook_channel_for_lifecycle};
 use rsi_runtime::hotswap::{
@@ -100,7 +106,9 @@ pub struct LivePlan {
     pub model_path: PathBuf,
     pub llm: LlmConfig,
     pub port: u16,
-    pub reference_pack: PathBuf,
+    /// M4 T8: optional — `None` routes boot to the fresh self-calibrating
+    /// lock (server-side golden tokenization in [`execute_live`]).
+    pub reference_pack: Option<PathBuf>,
     pub python_bin: String,
     /// The boot process's working directory — the repo root the out-of-band
     /// golden anchor lives under (`repo_anchor_dir` → `<repo_root>/.redrsi/
@@ -142,13 +150,17 @@ pub fn preflight(args: &StartArgs) -> std::result::Result<LivePlan, String> {
 /// deviation: the engine probe runs BEFORE the LLM config check (upstream
 /// builds the LLM client first, run.py:56) so a 0-GPU/0-engine host gets
 /// the most specific infrastructure diagnostic instead of an LLM one.
+///
+/// M4 T8: `reference_pack` is OPTIONAL — absent means the boot takes the
+/// fresh self-calibrating lock path (server-side golden tokenization in
+/// [`execute_live`], evaluation.py:367); a present path is still validated.
 pub fn preflight_core(
     model: Option<&Path>,
     engines: &EngineInfo,
     kind_override: Option<&str>,
     llm: std::result::Result<LlmConfig, String>,
     reference_pack: Option<&Path>,
-) -> std::result::Result<(String, PathBuf, LlmConfig, PathBuf), String> {
+) -> std::result::Result<(String, PathBuf, LlmConfig, Option<PathBuf>), String> {
     // (2) --model presence + existence (run.py:57-59 exact string).
     let model = model.ok_or("live engine start requires --model <path>")?;
     if !model.is_dir() {
@@ -167,15 +179,20 @@ pub fn preflight_core(
     }
     // (4) LLM API config (sanitized LlmError text).
     let llm = llm.map_err(|e| format!("LLM API not configured: {e}"))?;
-    // (5) golden reference pack — the gate can only lock from a pack until
-    // server-side tokenization lands (golden.rs deferred note).
-    let pack = reference_pack.ok_or(
-        "live engine start requires --reference-pack <path> (golden reference; server-side tokenization is deferred — see crates/runtime/src/golden.rs)",
-    )?;
-    if !pack.is_file() {
+    // (5) golden reference pack — optional since M4 T8: when absent the
+    // boot server-tokenizes the golden prompts and self-calibrates a fresh
+    // pack (fail-closed there if tokenization is unavailable).
+    if let Some(pack) = reference_pack
+        && !pack.is_file()
+    {
         return Err(format!("Reference pack does not exist: {}", pack.display()));
     }
-    Ok((kind, model.to_path_buf(), llm, pack.to_path_buf()))
+    Ok((
+        kind,
+        model.to_path_buf(),
+        llm,
+        reference_pack.map(Path::to_path_buf),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -845,6 +862,39 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
         },
     };
     let mut golden = GoldenState::default();
+    // M4 T8 (upstream evaluation.py:367): without a frozen pack, the fresh
+    // self-calibrating lock needs the golden inputs tokenized FIRST —
+    // server-side (AutoTokenizer subprocess over the model path, engine
+    // text-prompt fallback). The gate then runs its two passes + TF
+    // self-calibration and SAVES the pack under run_dir (anchored exactly
+    // like the load path). Fail closed when tokenization is unavailable:
+    // this port has no synthetic-input fallback (golden_tokenize module doc).
+    if plan.reference_pack.is_none() {
+        let tok = tokenize_golden_texts_via_server(
+            &ServerTokenizeConfig {
+                model_path: &plan.model_path,
+                python_bin: &plan.python_bin,
+                timeout: DEFAULT_TOKENIZE_TIMEOUT,
+                workload: ServerTokenizeWorkload::default(),
+            },
+            seam_static,
+        )
+        .map_err(|e| {
+            anyhow!(
+                "golden tokenization failed (no --reference-pack): {e:#} — pass \
+                 --reference-pack <path> or repair the serving tokenizer"
+            )
+        })?;
+        println!(
+            "[rsi-serve] Server-tokenized {} golden prompts from {} — fresh self-calibrating lock (reference pack saved under {})",
+            tok.inputs.len(),
+            plan.model_path.display(),
+            run_dir.display()
+        );
+        golden.inputs = tok.inputs;
+        golden.speed_inputs = tok.speed_inputs;
+        golden.probe_inputs = tok.probe_inputs;
+    }
     // M3 integration thread 1: the repo root is threaded to boot, so the
     // gate delegates to the out-of-band-anchored lock (`repo_anchor_dir`
     // → `<repo_root>/.redrsi/anchors`, outside any run dir). Fail closed
@@ -854,7 +904,7 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
         &ctx,
         &mut golden,
         seam_static,
-        Some(&plan.reference_pack),
+        plan.reference_pack.as_deref(),
         &run_dir,
         Some(&anchor_dir),
     )
@@ -1189,10 +1239,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("LLM API not configured"), "{err}");
-        // (5) reference pack
-        let err =
-            preflight_core(Some(Path::new("/")), &engines(true), None, llm_ok(), None).unwrap_err();
-        assert!(err.contains("--reference-pack"), "{err}");
+        // (5) reference pack — M4 T8: OPTIONAL. Absent = fresh
+        // self-calibrating lock via server-side tokenization at boot
+        // (execute_live); preflight no longer gates on it. A present
+        // path must still be a file.
+        let (kind, model, _llm, pack) =
+            preflight_core(Some(Path::new("/")), &engines(true), None, llm_ok(), None)
+                .expect("absent pack is no longer a preflight failure");
+        assert_eq!(kind, "sglang");
+        assert_eq!(model, Path::new("/"));
+        assert_eq!(pack, None);
+        let err = preflight_core(
+            Some(Path::new("/")),
+            &engines(true),
+            None,
+            llm_ok(),
+            Some(Path::new("/nonexistent-rsi-pack-xyz")),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("Reference pack does not exist:"), "{err}");
         // bad kind
         let err = preflight_core(
             Some(Path::new("/")),
