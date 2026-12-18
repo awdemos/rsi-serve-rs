@@ -8,6 +8,7 @@ pub mod device_observer;
 pub mod direct_goal;
 mod envfile;
 pub mod golden;
+pub mod golden_tokenize;
 mod hardware;
 pub mod hook_channel;
 pub mod hotswap;
@@ -64,6 +65,10 @@ pub use golden::{
     GateOutcome, GoldenError, GoldenInput, GoldenState, PackContext, TfDivergence,
     WorkloadContract, calibrate_tolerances, compute_tf_divergence, load_reference_pack,
     lock_verified_golden_reference, pack_payload_digest, run_golden_accuracy, save_reference_pack,
+};
+pub use golden_tokenize::{
+    DEFAULT_TOKENIZE_TIMEOUT, ServerTokenizeConfig, ServerTokenizeWorkload, TokenizeError,
+    TokenizedGolden, golden_natural_texts, tokenize_golden_texts_via_server,
 };
 pub use hardware::{
     AcceleratorInfo, EngineInfo, accelerator_lock_path, detect_accelerators, detect_engines,
