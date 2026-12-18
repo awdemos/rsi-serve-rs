@@ -497,6 +497,8 @@ fn pd_channel(
     decode_port: u16,
     transport: Arc<LoopbackPeerTransport>,
 ) -> PdHookChannel {
+    // L4 secfix: `PdHookChannel::new` now fences `decode_host` at
+    // construction (typed refusal); DECODE_HOST is loopback — valid.
     PdHookChannel::new(PdHookChannelConfig {
         run_dir: run_dir.to_path_buf(),
         prefill_port,
@@ -505,6 +507,51 @@ fn pd_channel(
         generation: GENERATION.to_owned(),
         transport,
     })
+    .expect("valid decode host builds the channel")
+}
+
+#[test]
+fn pd_construction_refuses_hostile_decode_hosts_on_every_leg() {
+    // L4 hostile regression: the decode host rides three legs (stage, the
+    // HTTP trigger — `Host:` header included — and `cat; rm -f`); the SSH
+    // legs always validated, the HTTP leg did not. ONE fence at
+    // construction: a hostile `decode_host` never builds a channel, and
+    // the refusal is the fixed sanitized vocabulary (input never echoed).
+    let dir = TempDir::new("pd-l4");
+    for hostile in [
+        "a\r\nX: 1",
+        "-oProxyCommand=x",
+        "foo bar",
+        "a/b",
+        "",
+        "root@evil",
+        "../etc",
+        &"x".repeat(254),
+    ] {
+        let err = PdHookChannel::new(PdHookChannelConfig {
+            run_dir: dir.path().to_path_buf(),
+            prefill_port: 1,
+            decode_host: hostile.to_owned(),
+            decode_port: 1,
+            generation: GENERATION.to_owned(),
+            transport: Arc::new(LoopbackPeerTransport::new()),
+        })
+        .expect_err(hostile);
+        assert_eq!(err.message, "hook peer host rejected");
+        if !hostile.is_empty() {
+            assert!(!err.message.contains(hostile), "message leaks input");
+        }
+    }
+    // The loopback control-plane form still builds (no over-rejection).
+    PdHookChannel::new(PdHookChannelConfig {
+        run_dir: dir.path().to_path_buf(),
+        prefill_port: 1,
+        decode_host: DECODE_HOST.to_owned(),
+        decode_port: 1,
+        generation: GENERATION.to_owned(),
+        transport: Arc::new(LoopbackPeerTransport::new()),
+    })
+    .expect("loopback decode host builds");
 }
 
 // ---------------------------------------------------------------------------
