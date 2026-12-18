@@ -254,8 +254,9 @@ impl RealHookChannel {
 
 /// Python `bool(x)` truthiness for a JSON value (used for the HTTP reply —
 /// hotswap.py:119 `bool(resp) and (all(resp) if isinstance(resp, list)
-/// else True)` — and for `info.get("ok", False)` at :121).
-fn py_truthy(v: &Value) -> bool {
+/// else True)` — for `info.get("ok", False)` at :121, and crate-wide for
+/// the probe-orchestration folds, lifecycle.py:184/214/216-217).
+pub(crate) fn py_truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Bool(b) => *b,
