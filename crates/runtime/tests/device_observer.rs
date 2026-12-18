@@ -12,6 +12,9 @@
 //! - Owner-pid liveness via `/proc/<pid>/stat` (zombie / pid-reuse -> stop).
 //! - Hostile run-dir: symlinked `hardware_samples.jsonl` /
 //!   `hardware_utilization.json` are refused (T1 write_no_follow class).
+//! - Loop cadence (`max(0.1, interval - elapsed)` + duration deadline) is
+//!   pinned through the injected [`ObserverClock`] seam — deterministic
+//!   under CPU/IO load; the real clock path is smoke-tested separately.
 //!
 //! Hermetic: the nvidia-smi seam is injected (mock smi-style records); the
 //! real `RealNvidiaSmi` subprocess impl is never exercised in tests.
@@ -21,7 +24,9 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
+use rsi_runtime::device_observer::{ObserverClock, run_observer_with_clock};
 use rsi_runtime::{
     DeviceSample, ObserverConfig, ObserverStats, RealNvidiaSmi, SmiSource, owner_alive,
     owner_birth, parse_smi_csv, run_observer, sample_once,
@@ -303,6 +308,42 @@ fn owner_birth_and_alive_for_self_process() {
 // run_observer loop
 // ---------------------------------------------------------------------------
 
+/// Virtual clock (same pattern as `ScriptedClock` in tests/async_benchmark):
+/// `sleep` advances virtual time instantly and records the requested
+/// duration, so cadence assertions are deterministic under CPU/IO load
+/// instead of racing the wall clock (the M4 flake class: a loaded box
+/// stretched one real iteration past the 0.25s deadline -> 1 sample).
+struct ScriptedClock {
+    state: std::sync::Mutex<(f64, Vec<f64>)>, // (virtual now, sleeps)
+}
+
+impl ScriptedClock {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((0.0, Vec::new())),
+        }
+    }
+    fn sleeps(&self) -> Vec<f64> {
+        self.state.lock().unwrap().1.clone()
+    }
+}
+
+impl ObserverClock for ScriptedClock {
+    fn now_secs(&self) -> f64 {
+        self.state.lock().unwrap().0
+    }
+    fn sleep(&self, dur: Duration) {
+        let mut state = self.state.lock().unwrap();
+        let secs = dur.as_secs_f64();
+        state.1.push(secs);
+        state.0 += secs;
+    }
+}
+
+fn assert_close(a: f64, b: f64, what: &str) {
+    assert!((a - b).abs() < 1e-9, "{what}: {a} != {b}");
+}
+
 #[test]
 fn run_observer_samples_until_duration_and_returns_stats() {
     let dir = tempfile_dir("loop");
@@ -312,15 +353,47 @@ fn run_observer_samples_until_duration_and_returns_stats() {
         owner_pid: 0,
     };
     let source = FakeSmi::new(vec![]);
-    let stats = run_observer(&cfg, &source, &dir).unwrap();
-    assert!(
-        stats.samples >= 2,
-        "expected multiple samples, got {}",
+    let clock = ScriptedClock::new();
+    let stats = run_observer_with_clock(&cfg, &source, &dir, &clock).unwrap();
+    // Cadence pinned exactly (upstream `max(0.1, interval - elapsed)`):
+    // sample at 0.0, sleep 0.1 -> 0.1; sample, sleep -> 0.2; sample, sleep
+    // -> 0.3 >= 0.25 deadline -> stop. 3 samples, 3 clamped sleeps.
+    assert_eq!(
+        stats.samples, 3,
+        "expected 3 samples, got {}",
         stats.samples
     );
     assert_eq!(source.calls.load(Ordering::SeqCst), stats.samples as usize);
+    let sleeps = clock.sleeps();
+    assert_eq!(sleeps.len(), 3);
+    for (i, s) in sleeps.iter().enumerate() {
+        assert_close(*s, 0.1, &format!("sleep #{i} clamped to 0.1s floor"));
+    }
     assert!(dir.join("hardware_samples.jsonl").is_file());
     assert!(dir.join("hardware_utilization.json").is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn run_observer_real_clock_path_still_samples() {
+    // Production entry point (real monotonic clock + real sleep) smoke test:
+    // the loop always takes at least one sample before its deadline check
+    // can expire the budget. Exact cadence is pinned by the ScriptedClock
+    // test above, so this stays load-tolerant.
+    let dir = tempfile_dir("loop-real");
+    let cfg = ObserverConfig {
+        duration_sec: 0.25,
+        interval_sec: 0.05,
+        owner_pid: 0,
+    };
+    let source = FakeSmi::new(vec![]);
+    let stats = run_observer(&cfg, &source, &dir).unwrap();
+    assert!(
+        stats.samples >= 1,
+        "expected >=1 sample, got {}",
+        stats.samples
+    );
+    assert_eq!(source.calls.load(Ordering::SeqCst), stats.samples as usize);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -340,14 +413,20 @@ fn run_observer_owner_pid_gates_the_loop() {
     assert!(!dir.join("hardware_samples.jsonl").exists());
 
     // Live owner (self) with a huge duration would loop forever; instead pin
-    // birth mismatch by running with the self pid and a short duration.
+    // birth mismatch by running with the self pid and a short duration on
+    // the virtual clock: samples at 0.0 and 0.1, deadline 0.15 -> stop.
     let cfg = ObserverConfig {
         duration_sec: 0.15,
         interval_sec: 0.05,
         owner_pid: std::process::id(),
     };
-    let stats = run_observer(&cfg, &source, &dir).unwrap();
-    assert!(stats.samples >= 1);
+    let clock = ScriptedClock::new();
+    let stats = run_observer_with_clock(&cfg, &source, &dir, &clock).unwrap();
+    assert_eq!(
+        stats.samples, 2,
+        "expected 2 samples, got {}",
+        stats.samples
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
