@@ -35,8 +35,10 @@
 //!   while the quality protocol requires `temperature=0.0,
 //!   ignore_eos=False, return_logprob=False` (:120-134) and truncation
 //!   detection depends on `meta_info.finish_reason`. A raw-dict quality
-//!   seam preserves both; wiring an `HttpSeam`-style quality adapter is the
-//!   flagged integration point (seam.rs is outside T6 scope).
+//!   seam preserves both; the flagged integration point landed in M4 —
+//!   [`crate::seam::QualityHttpSeam`] bridges the validated `HttpSeam`
+//!   transport to this raw-dict shape (loopback-tested in
+//!   `tests/quality_seam.rs`).
 //! - Error rows: upstream `f"{type(exc).__name__}: {exc}"`; across the seam
 //!   the exception type is unknowable, so rows carry `"SeamError: {message}"`
 //!   (sanitized transport vocabulary, same as seam.rs).
@@ -805,18 +807,19 @@ pub fn run_quality_retest(
             "Repetitions, concurrency and token limit must be positive",
         ));
     }
-    // :231-234 — single-use quality identity.
+    // :231-234 — single-use quality identity. No-follow publish for
+    // validator.pid (M3 adv-review residue; operator-chosen, often shared
+    // output dir) — bytes identical to the old write.
     std::fs::create_dir_all(output_dir).map_err(|e| QualityError::runtime(e.to_string()))?;
     if output_dir.join("protocol.json").exists() {
         return Err(QualityError::runtime(
             "Quality identity already used; preserve prior evidence",
         ));
     }
-    std::fs::write(
-        output_dir.join("validator.pid"),
-        format!("{}\n", std::process::id()),
-    )
-    .map_err(|e| QualityError::runtime(e.to_string()))?;
+    let pid_path = output_dir.join("validator.pid");
+    let pid_text = format!("{}\n", std::process::id());
+    write_no_follow(&pid_path, pid_text.as_bytes())
+        .map_err(|e| QualityError::runtime(e.to_string()))?;
 
     let result = run_inner(
         source,
