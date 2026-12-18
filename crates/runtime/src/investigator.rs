@@ -85,13 +85,25 @@
 //!    threat model as the team's prompt-field caps). Strict-parity flip =
 //!    drop the `cap_chars` calls at the three sinks; journal 300/400 is
 //!    parity and stays either way.
+//! 8. **Subprocess/walker fences (M4-delta M2/M3, 2026-12-18).** Upstream
+//!    `subprocess.run(timeout=...)` (investigator.py:562-568) bounds the
+//!    CLI wall clock via communicate's selector but kills only the direct
+//!    child; upstream's `rglob` walker (:258) never descends symlinked
+//!    dirs. `RealCliLauncher` now spawns in its own process group and
+//!    tears it down SIGTERM → bounded poll → SIGKILL (repo stop-leg
+//!    precedent), with hard-bounded stdout/stderr drains;
+//!    `collect_glob_matches` refuses symlinked dirs (rglob parity) plus a
+//!    depth cap (hardening). Line-cited details at the fix sites; pinned
+//!    by `search_codebase_symlink_cycle_terminates_without_crash` and the
+//!    `real_cli_launcher_*` fence tests.
 //!
 //! Hermetic tests: scripted runners/probes/clocks/launchers + temp-dir
 //! engine trees only. No network, no GPU, no subprocess.
 
 use std::collections::{BTreeMap, HashSet};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -123,6 +135,12 @@ const HYPOTHESIS_CHAR_CAP: usize = 300;
 const RESULT_CHAR_CAP: usize = 400;
 /// Search per-file ceiling (:263) — 2 MiB.
 const SEARCH_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Walker depth cap — HARDENED vs upstream (M4-delta M3): upstream's
+/// `rglob` recursion is unbounded. Symlinked dirs are refused for parity
+/// (rglob never descends them); the cap is belt-and-braces against a
+/// pathological non-symlink tree reaching Rust's stack-abort class. No
+/// real engine tree approaches 64 directory levels.
+const SEARCH_MAX_DEPTH: usize = 64;
 /// Notes-sink string cap (deviation 7 — ruling 2026-12-18: upstream caps
 /// only the journal 300/400 (:118-119) and clue count 12 (:102); these
 /// string sinks are unbounded upstream, :84-94 — 512 is deliberate
@@ -742,7 +760,75 @@ fn executable_at(path: &Path) -> bool {
 
 /// Real subprocess launcher: no shell, inherited environment (upstream
 /// parity), captured stdout, timeout kill-and-reap.
+///
+/// M4-delta M3 fence (hardened vs upstream): upstream's
+/// `subprocess.run(..., timeout=timeout_s)` (investigator.py:562-568,
+/// `TimeoutExpired` folded at :588-597) bounds the wall clock — its
+/// `communicate` selector fires at the deadline even when a daemonized
+/// descendant holds the pipes — but it kills only the DIRECT child
+/// (`process.kill()`). The pre-fix port was weaker on both legs: the
+/// stderr drainer was joined unconditionally and the post-exit stdout
+/// drain was unbounded, so an fd-holding grandchild blocked `run()`
+/// past the deadline. This implementation spawns the child in its own
+/// process group, tears the group down SIGTERM → bounded poll → SIGKILL
+/// (repo stop-leg precedent: `lifecycle.rs` `stop_weight_cache_daemon`,
+/// upstream lifecycle.py:376-397; `spawner.rs` `process_group(0)` +
+/// killpg), and bounds every drain with a hard deadline.
 pub struct RealCliLauncher;
+
+/// SIGTERM → poll grace → SIGKILL budgets for the group teardown,
+/// mirroring the stop-leg shape on a CLI scale (the CLI's own timeout is
+/// `min(hard_sec, max(15, soft_sec*2))`, investigator.py:559-560).
+const CLI_KILL_GRACE: Duration = Duration::from_millis(1000);
+const CLI_KILL_POLL: Duration = Duration::from_millis(100);
+/// Post-exit stdout drain ceiling: a descendant still holding the write
+/// end is abandoned after this (output truncates, never blocks).
+const CLI_DRAIN_GRACE: Duration = Duration::from_millis(300);
+/// Memory ceiling for the captured-and-discarded stderr sink. Upstream
+/// buffers stderr fully (`capture_output=True`); the port caps — stderr
+/// is not part of the decision contract (stdout-only JSON). HARDENED.
+const CLI_STDERR_SINK_CAP: usize = 1 << 20;
+
+/// Read `reader` to end on a helper thread, waiting at most `grace`.
+/// Returns `None` when the helper outlives the grace — a descendant still
+/// holds the write end (M4-delta M3): the thread is detached and ends
+/// when the holder does; the caller proceeds with truncated output
+/// rather than blocking past the fence.
+fn drain_bounded<R>(mut reader: R, grace: Duration) -> Option<Vec<u8>>
+where
+    R: std::io::Read + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = reader.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    rx.recv_timeout(grace).ok()
+}
+
+/// Deadline teardown for a timed-out CLI child: SIGTERM the child's
+/// process group, poll the direct child up to [`CLI_KILL_GRACE`], then
+/// SIGKILL the group (descendants that ignored SIGTERM — fd holders —
+/// die here) and reap. Mirrors the stop-leg semantics of
+/// `lifecycle.rs::stop_weight_cache_daemon`.
+fn kill_group_deadline(child: &mut Child) {
+    let pid = child.id() as libc::pid_t;
+    // SAFETY: `libc::killpg` is a thin syscall wrapper (spawner.rs
+    // precedent); the kernel validates the pgid and ESRCH/EPERM surface
+    // as errors, which are ignored — the fence outcome is TimedOut
+    // either way.
+    let _ = unsafe { libc::killpg(pid, libc::SIGTERM) };
+    let grace = std::time::Instant::now() + CLI_KILL_GRACE;
+    while std::time::Instant::now() < grace {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => std::thread::sleep(CLI_KILL_POLL),
+        }
+    }
+    let _ = unsafe { libc::killpg(pid, libc::SIGKILL) };
+    let _ = child.wait();
+}
 
 impl CliLauncher for RealCliLauncher {
     fn is_available(&self, binary: &str) -> bool {
@@ -767,34 +853,52 @@ impl CliLauncher for RealCliLauncher {
         let (program, args) = argv
             .split_first()
             .ok_or_else(|| CliRunFailure::Io("empty argv".to_owned()))?;
-        let mut child = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args)
             .current_dir(cwd)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             // Drained concurrently so a chatty child cannot deadlock.
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| CliRunFailure::Io(e.to_string()))?;
-        let stderr_handle = child.stderr.take().map(|mut p| {
+            .stderr(Stdio::piped());
+        // M4-delta M3: the child leads a fresh process group (pgid = pid),
+        // so the deadline teardown below reaches forked descendants that
+        // inherited the stdio pipes. Same primitive as spawner.rs.
+        cmd.process_group(0);
+        let mut child = cmd.spawn().map_err(|e| CliRunFailure::Io(e.to_string()))?;
+        // stderr is captured-and-discarded (the decision contract is
+        // stdout-only). The drainer is detached and its sink capped: a
+        // daemonized holder must neither outlive the fence nor grow the
+        // controller's memory.
+        if let Some(mut p) = child.stderr.take() {
             std::thread::spawn(move || {
                 use std::io::Read;
-                let mut sink = Vec::new();
-                let _ = p.read_to_end(&mut sink);
-            })
-        });
+                let mut sink: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match p.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sink.len() < CLI_STDERR_SINK_CAP {
+                                let room = CLI_STDERR_SINK_CAP - sink.len();
+                                sink.extend_from_slice(&chunk[..n.min(room)]);
+                            }
+                        }
+                    }
+                }
+            });
+        }
         let deadline = std::time::Instant::now() + timeout;
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    let mut buf = Vec::new();
-                    if let Some(mut p) = child.stdout.take() {
-                        use std::io::Read;
-                        let _ = p.read_to_end(&mut buf);
-                    }
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
-                    }
+                    // Bounded stdout drain: the child is reaped, but a
+                    // descendant may still hold the write end; past
+                    // CLI_DRAIN_GRACE the (detached) drainer is abandoned
+                    // and the partial output stands (M4-delta M3).
+                    let buf = match child.stdout.take() {
+                        Some(p) => drain_bounded(p, CLI_DRAIN_GRACE).unwrap_or_default(),
+                        None => Vec::new(),
+                    };
                     return Ok(CliRunOutput {
                         code: status.code().unwrap_or(-1),
                         stdout: String::from_utf8_lossy(&buf).into_owned(),
@@ -802,11 +906,7 @@ impl CliLauncher for RealCliLauncher {
                 }
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        if let Some(h) = stderr_handle {
-                            let _ = h.join();
-                        }
+                        kill_group_deadline(&mut child);
                         return Err(CliRunFailure::TimedOut);
                     }
                     std::thread::sleep(Duration::from_millis(50));
@@ -1146,7 +1246,7 @@ impl InvestigationToolbox {
             .chain(glob.split('/').map(str::to_owned))
             .collect();
         let mut candidates: Vec<(bool, String, PathBuf)> = Vec::new();
-        collect_glob_matches(&base, &base, &glob_segs, &mut candidates);
+        collect_glob_matches(&base, &base, &glob_segs, &mut candidates, 0);
         // :258-259 — production source before tests/examples/benchmarks.
         candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
 
@@ -1393,12 +1493,27 @@ fn syntax_error_line(source: &str, err: &rustpython_parser::ParseError) -> usize
 /// (`**` = any number of segments; rglob semantics — a `**/` head is
 /// prepended by the caller). Skips `.git`/`__pycache__` trees (upstream
 /// filtered them per-match, :262).
+///
+/// Symlinked directories are NOT descended (M4-delta M3): upstream's
+/// walker is `Path.rglob` (investigator.py:258), which never follows
+/// symlinks-to-dirs in recursive mode (CPython 3.12 `_RecursiveWildcardSelector`
+/// walks with `follow_symlinks=False`; verified on 3.14 — an `a -> b`,
+/// `b -> a` cycle yields nothing, and a `selflink -> .` link terminates),
+/// so refusing them here is parity, not hardening. Symlinked FILES still
+/// match — upstream's `p.is_file()` (:261) follows the link — and the
+/// per-match containment in `tool_search_codebase` (:264) keeps anything
+/// resolving outside base out of the results. [`SEARCH_MAX_DEPTH`] is the
+/// belt-and-braces HARDENED cap (upstream recursion is unbounded).
 fn collect_glob_matches(
     root: &Path,
     dir: &Path,
     glob_segs: &[String],
     out: &mut Vec<(bool, String, PathBuf)>,
+    depth: usize,
 ) {
+    if depth >= SEARCH_MAX_DEPTH {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1410,25 +1525,45 @@ fn collect_glob_matches(
         if name == ".git" || name == "__pycache__" {
             continue;
         }
-        if path.is_dir() {
-            collect_glob_matches(root, &path, glob_segs, out);
-        } else if path.is_file() {
-            let Ok(rel) = path.strip_prefix(root) else {
-                continue;
-            };
-            let segs: Vec<String> = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect();
-            if !glob_match(glob_segs, &segs) {
-                continue;
+        // `DirEntry::file_type` is lstat-based: no symlink following.
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            // Never descend (rglob parity); a symlinked file still matches.
+            if path.is_file() {
+                push_glob_match(root, &path, glob_segs, out);
             }
-            let is_test = segs
-                .iter()
-                .any(|s| matches!(s.as_str(), "test" | "tests" | "examples" | "benchmarks"));
-            out.push((is_test, path.display().to_string(), path));
+            continue;
+        }
+        if ft.is_dir() {
+            collect_glob_matches(root, &path, glob_segs, out, depth + 1);
+        } else if ft.is_file() {
+            push_glob_match(root, &path, glob_segs, out);
         }
     }
+}
+
+fn push_glob_match(
+    root: &Path,
+    path: &Path,
+    glob_segs: &[String],
+    out: &mut Vec<(bool, String, PathBuf)>,
+) {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return;
+    };
+    let segs: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if !glob_match(glob_segs, &segs) {
+        return;
+    }
+    let is_test = segs
+        .iter()
+        .any(|s| matches!(s.as_str(), "test" | "tests" | "examples" | "benchmarks"));
+    out.push((is_test, path.display().to_string(), path.to_path_buf()));
 }
 
 fn glob_match(pat: &[String], segs: &[String]) -> bool {
