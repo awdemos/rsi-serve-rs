@@ -8,12 +8,18 @@
 //! `.superpowers/sdd/2026-12-14-m1-inner-loop/task-3-report.md`.
 
 pub mod adapter;
+pub mod native_preflight;
 pub mod precheck;
 pub mod scheduler;
 
 pub use adapter::{
     ApplyError, ApplyOutcome, EngineAdapter, EvalError, EvalOutcome, FakeWorktreeEngineAdapter,
     MockEngineAdapter, MockEvalScript,
+};
+pub use native_preflight::{
+    HardwareGateError, NativeLaunchPreflight, NativePreflightError, PreflightBoard,
+    PreflightDeviceView, PreflightEngine, SnapshotCloner, ValidatorRunner, cli_flags,
+    validate_document_gates,
 };
 pub use precheck::{CostClass, PrecheckDecision, protected_env_reject, run_cpu_precheck};
 pub use scheduler::{CentralScheduler, SchedulerConfig};
