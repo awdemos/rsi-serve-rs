@@ -88,11 +88,12 @@ pub use lifecycle::{
     ADMIN_KEY, DECODE_ENV_PREFIXES, DECODE_ONLY_KEYS, EngineLifecycle, FakeGpuQuery, GpuQuery,
     HealthProbe, LifecycleError, LifecycleSpec, NvidiaSmiQuery, PEER_ENV_PREFIXES,
     PREFILL_ONLY_KEYS, SHM_SWEEP_PREFIXES, ScriptedHealthProbe, SourceFrame, SupervisionTiming,
-    TcpHealthProbe, WeightCacheSig, boot_timeout_s, compute_weight_cache_sig, dict_to_cli_flags,
-    error_line_match, extract_traceback_frames, frame_window, merge_paths, no_proxy_value,
-    pd_boot_timeout_s, pd_decode_argv, pd_decode_spawner_script, pd_env_subset, pd_prefill_argv,
-    pd_router_argv, pd_split_cfgs, remote_cleanup_script, summarize_log, terminal_startup_failure,
-    token_hex, verify_hook_ping_identity, verify_vllm_workers, weight_cache_sock_prefix,
+    TcpHealthProbe, WeightCacheSig, boot_hook_channel_for_lifecycle, boot_timeout_s,
+    compute_weight_cache_sig, dict_to_cli_flags, error_line_match, extract_traceback_frames,
+    frame_window, merge_paths, no_proxy_value, pd_boot_timeout_s, pd_decode_argv,
+    pd_decode_spawner_script, pd_env_subset, pd_prefill_argv, pd_router_argv, pd_split_cfgs,
+    remote_cleanup_script, summarize_log, terminal_startup_failure, token_hex,
+    verify_hook_ping_identity, verify_vllm_workers, weight_cache_sock_prefix,
 };
 pub use measurement::{
     IncompleteMeasurement, LabeledIncompleteMeasurement, SpeedSample, require_complete_measurement,
