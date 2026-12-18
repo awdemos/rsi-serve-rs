@@ -366,6 +366,62 @@ fn notes_round_outcome_caps_hypothesis_300_result_400() {
 }
 
 #[test]
+fn notes_sink_512_cap_hardening_and_dedup_edge() {
+    // Ruling 2026-12-18 (deviation 7 review), line-cited upstream baseline:
+    // investigator.py caps ONLY the journal fields (hypothesis [:300] /
+    // result [:400], :118-119) and the clue COUNT (12, :102); fact /
+    // falsified / clue STRINGS are unbounded (:84-94) and the adopted fact
+    // is built from raw strings (:123). The port's 512 NOTES_FIELD_CAP is
+    // deliberate hardening on the prompt-fed sinks (notes re-enter every
+    // round's prompt — same threat model as the team's prompt-field caps),
+    // kept pending the T20/T22 untrusted-input sweep.
+    let t = TempDir::new("notes-512");
+    let mut notes = notes_in(t.path());
+    let long = "a".repeat(600);
+    notes.add_fact(&long, 0).unwrap();
+    assert_eq!(
+        notes.to_dict()["confirmed_facts"][0]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count(),
+        512
+    );
+    // Documented dedup edge: facts differing only past the cap collide and
+    // the second is dropped as a duplicate (upstream, uncapped, keeps both).
+    notes.add_fact(&format!("{long} tail A"), 0).unwrap();
+    notes.add_fact(&format!("{long} tail B"), 0).unwrap();
+    assert_eq!(
+        notes.to_dict()["confirmed_facts"].as_array().unwrap().len(),
+        1
+    );
+    // Falsified hypothesis + reason capped at the sink.
+    notes
+        .add_falsified(&"h".repeat(600), &"r".repeat(600), 1)
+        .unwrap();
+    let e = &notes.to_dict()["falsified_hypotheses"][0];
+    assert_eq!(e["hypothesis"].as_str().unwrap().chars().count(), 512);
+    assert_eq!(e["reason"].as_str().unwrap().chars().count(), 512);
+    // Open clues capped per string (entry-count 12 covered above).
+    notes.update_open_clues(&["c".repeat(600)]).unwrap();
+    assert_eq!(
+        notes.to_dict()["open_clues"][0]
+            .as_str()
+            .unwrap()
+            .chars()
+            .count(),
+        512
+    );
+    // Journal keeps the UPSTREAM 300/400 caps — parity, not 512.
+    notes
+        .record_round_outcome(2, "OTHER", &"h".repeat(600), &"r".repeat(900), None)
+        .unwrap();
+    let j = &notes.to_dict()["round_journal"][0];
+    assert_eq!(j["hypothesis"].as_str().unwrap().chars().count(), 300);
+    assert_eq!(j["result"].as_str().unwrap().chars().count(), 400);
+}
+
+#[test]
 fn notes_render_markdown_sections_exact() {
     let t = TempDir::new("notes-md");
     let mut notes = notes_in(t.path());
@@ -449,9 +505,81 @@ fn sanitize_untrusted_text_strips_escapes_and_folds_controls() {
     );
     // Non-ASCII verbatim (ensure_ascii=False world).
     assert_eq!(
-        sanitize_untrusted_text("hot\u{8217}spot 热点"),
-        "hot\u{8217}spot 热点"
+        sanitize_untrusted_text("hot\u{2019}spot 热点"),
+        "hot\u{2019}spot 热点"
     );
+}
+
+#[test]
+fn sanitize_mirror_matches_team_ruleset_table() {
+    // Differential table against crates/team/src/sanitize.rs — pub(crate),
+    // so compared rule-for-rule (team visibility is NOT widened); vectors
+    // transcribed from the team module's own unit tests (:176-274).
+    // Expected = fold(strip(input)) — the mirror's two primitives, which
+    // are rule-identical to team `strip_ansi_sequences` +
+    // `fold_controls_to_space` (is_control() == Unicode Cc == the team
+    // 0x00-0x1F/0x7F/0x80-0x9F predicate). Team's `sanitize_prompt_text`
+    // WRAPPER (whitespace-run collapse + trim_end + cap) is deliberately
+    // NOT mirrored: upstream notes sinks apply Python .strip() (:85 etc.),
+    // so the sink composes fold + py_strip + cap for parity; the collapse
+    // layer would diverge from upstream. See the exhaustive comparison
+    // block above `sanitize_untrusted_text` in investigator.rs.
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "plain text",
+            "plain text",
+            "verbatim passthrough (team :229)",
+        ),
+        (
+            "a\nb\u{1b}[31mc\u{1b}]8;;http://x\u{7}d\n",
+            "a bcd ",
+            "CSI+OSC stripped (team :226-228) + 1:1 \n fold (team :238); NO run-collapse — wrapper divergence (team :205-207)",
+        ),
+        (
+            "tail\u{1b}[3",
+            "tail",
+            "unterminated CSI dropped (team :231)",
+        ),
+        ("tail\u{1b}", "tail", "lone ESC dropped (team :232)"),
+        (
+            "x\u{7}y\u{0}z",
+            "xy z",
+            "stray BEL dropped, C0 folded (team :85/:101)",
+        ),
+        (
+            "\u{7f}\u{80}\u{9f}",
+            "   ",
+            "DEL + C1 fold one-to-one — is_control() covers exactly team's predicate (team :101)",
+        ),
+        (
+            "hot\u{a0}spot",
+            "hot\u{a0}spot",
+            "U+00A0 is not Cc — preserved (outside team's 0x80..=0x9f band)",
+        ),
+        (
+            "  lead  trail  ",
+            "  lead  trail  ",
+            "mirror does no trim/collapse; the sink applies py_strip (upstream .strip() parity, :85)",
+        ),
+        (
+            "a\r\tb\u{1b}c",
+            "a  b",
+            "ESC + unknown char drops BOTH (team :82-83), then fold; team's fold-only vector (:238) keeps the 'c' because it never strips first",
+        ),
+        (
+            "\u{1b}]8;;http://evil\u{7}click",
+            "click",
+            "OSC dropped through BEL (team :210-212)",
+        ),
+        (
+            "hot\u{2019}spot 热点",
+            "hot\u{2019}spot 热点",
+            "non-ASCII verbatim (team ensure_ascii=False world)",
+        ),
+    ];
+    for (input, expected, rule) in cases {
+        assert_eq!(sanitize_untrusted_text(input), *expected, "rule: {rule}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -719,6 +847,65 @@ fn search_codebase_skips_large_files_and_match_text_capped() {
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0]["file"], json!("long.py"));
     assert_eq!(matches[0]["text"].as_str().unwrap().chars().count(), 200);
+}
+
+#[test]
+fn search_codebase_regex_semantics_parity() {
+    // Regex manifest ruling (2026-12-18): upstream search_codebase is NOT
+    // literal — investigator.py:254-257 compiles `pattern` as a regex with
+    // a `re.escape` fallback on `re.error`, matched per line via
+    // `rx.search(ln)` (:270): unanchored, case-sensitive, no flags. The
+    // port mirrors that with the workspace `regex` crate.
+    let t = TempDir::new("search-rx");
+    let dir = t.path().join("eng");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("eng.py"),
+        "def fwd(x):\n    return x * 2  # HOTPATH\ncolour = 'red'\ncolor = 'blue'\nHOT[P bracket\nliteral (?=HOT)HOT lookahead text\n",
+    )
+    .unwrap();
+    let tb = open_toolbox(&dir, json!({}), None, BTreeMap::new());
+    let search = |pattern: &str| {
+        tb.execute_tool("search_codebase", &json!({"pattern": pattern}))
+            .unwrap()
+    };
+    let lines = |out: &serde_json::Value| -> Vec<u64> {
+        out["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["line"].as_u64().unwrap())
+            .collect()
+    };
+
+    // Dot metacharacter: `H.TPATH` must match HOTPATH (line 2). This is the
+    // discriminating case — a literal matcher returns 0 here.
+    let out = search("H.TPATH");
+    assert_eq!(out.value["ok"], json!(true));
+    assert_eq!(lines(&out.value), vec![2]);
+
+    // Quantifier + alternation class: `colou?r` hits colour|color (3, 4);
+    // `\w+` anchor class: `def \w+\(` hits line 1.
+    assert_eq!(lines(&search("colou?r").value), vec![3, 4]);
+    assert_eq!(lines(&search(r"def \w+\(").value), vec![1]);
+
+    // Unanchored search (:270 `rx.search`, not match) + case-sensitive
+    // (upstream compiles with no flags).
+    assert_eq!(lines(&search("OTPA").value), vec![2]);
+    assert_eq!(search("hotpath").value["match_count"], json!(0));
+
+    // re.error → re.escape literal fallback (:256-257): an invalid regex
+    // degrades to a literal substring match, never an error result.
+    assert_eq!(lines(&search("HOT[P").value), vec![5]);
+    assert_eq!(search("*bad").value["match_count"], json!(0));
+    assert_eq!(search("*bad").value["ok"], json!(true));
+
+    // Residual engine gap (documented in deviation 1): Python `re` accepts
+    // look-around, Rust `regex` rejects it → literal fallback. Upstream
+    // would regex-match every HOT-containing line (2, 6); the port matches
+    // only the literal text (6). Pinned as the ruling boundary.
+    let out = search("(?=HOT)HOT");
+    assert_eq!(lines(&out.value), vec![6]);
 }
 
 #[test]
