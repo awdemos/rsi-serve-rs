@@ -21,8 +21,10 @@
 //!   1P1D prefill/decode fan-out (hotswap.py:123-172) behind the
 //!   [`HookPeerTransport`] seam — the SSH legs (tar-over-ssh nonce staging
 //!   + remote status `cat; rm -f`) are [`LoopbackPeerTransport`] (hermetically
-//!     tested) or [`SshTransport`] (typed not-available until the M3+
-//!     live-engine wiring, the `workspace.rs` deferred-seam precedent);
+//!     tested) or [`SshTransport`] (M4 T5: the real ControlMaster legs —
+//!     argv-vector construction, strict host-key verification, sanitized
+//!     errors; hermetic tests run the [`SshLegBackend`] seam, the live legs
+//!     are env-gated pod tests);
 //!     [`VllmControlChannel`] ports the `_vllm_control` endpoint + `results`
 //!     fold (lifecycle.py:164-167, hotswap.py:86-105) — one HTTP POST per
 //!     command, the engine fans out across TP/DP workers via `collective_rpc`
@@ -46,6 +48,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -929,28 +932,412 @@ impl HookPeerTransport for LoopbackPeerTransport {
     }
 }
 
-/// SSH [`HookPeerTransport`] stub: the ControlMaster ssh legs
-/// (workspace.py:81-113) are not hermetically portable, so both ops return
-/// a typed not-available error until the M3+ live-engine wiring lands —
-/// the `workspace.rs` `DeferredPeerWorkspaceSync` /
-/// `DeferredHookShimInstaller` precedent. Arg construction, per-peer
-/// identity, nonce semantics, and partial-failure rules are fully covered
-/// now by the [`LoopbackPeerTransport`] tests.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SshTransport;
+// ---------------------------------------------------------------------------
+// M4 group C (T5) — real SSH transport for the peer legs (§6.6-2)
+// ---------------------------------------------------------------------------
+
+/// Status-file ceiling for the remote `cat` readback (module cap precedent:
+/// hook replies are tiny JSON; a hostile peer must not grow controller
+/// memory). The read stops one byte past the cap — overflow is detected
+/// without ever buffering more than the cap.
+const MAX_PEER_STATUS_BYTES: usize = 1024 * 1024;
+
+/// The proxy env keys `_run_peer_ssh` strips (workspace.py:99-102): a
+/// hostile/accidental proxy env must never redirect peer SSH traffic.
+const PROXY_ENV_KEYS: [&str; 6] = [
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+];
+
+/// `os.environ` minus the proxy keys (workspace.py:99-102 parity).
+#[must_use]
+pub fn ssh_clean_env() -> Vec<(String, String)> {
+    std::env::vars()
+        .filter(|(k, _)| !PROXY_ENV_KEYS.contains(&k.as_str()))
+        .collect()
+}
+
+/// Peer hostname fence (injection-safe construction): the host is spliced
+/// into exactly two argv words — the `root@{host}` destination and the
+/// ControlPath template — and into NO shell string (argv-VECTOR
+/// construction; there is no local shell interpolation anywhere). The
+/// allowlist rejects ssh option injection (leading `-`), destination
+/// spoofing (`user@`), ControlPath traversal (`/`, `..`), whitespace, and
+/// every shell/CR-LF metacharacter by exclusion. Errors are fixed strings:
+/// the hostile input is never echoed (sanitized vocabulary).
+pub fn validate_ssh_host(host: &str) -> Result<(), HookError> {
+    let invalid = || HookError::new("hook peer host rejected");
+    if host.is_empty() || host.len() > 253 {
+        return Err(invalid());
+    }
+    if host.starts_with(['-', '@', '.']) || host.ends_with(['-', '.']) || host.contains("..") {
+        return Err(invalid());
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// The ssh argv for one peer (workspace.py:81-93 parity, hardened):
+/// `BatchMode=yes` (non-interactive, upstream-faithful), ControlMaster
+/// auto + per-peer ControlPath + ControlPersist 600, `root@{host}`,
+/// `-p` port. DEVIATION (security, M4 brief): upstream pairs
+/// `StrictHostKeyChecking=no` with `UserKnownHostsFile=/dev/null`, i.e.
+/// host-key verification DISABLED; this port pins
+/// `StrictHostKeyChecking=yes` and never redirects known_hosts — an
+/// unverified peer leg is a MITM surface, and no disable flag exists here.
+/// Consequence (documented): peers must already be in the operator's
+/// known_hosts; the live-exercise test is pod-gated for exactly that.
+#[must_use]
+pub fn ssh_base_argv(cfg: &SshTransportConfig, host: &str) -> Vec<String> {
+    let ctl = cfg
+        .control_dir
+        .join(format!("orsi-peer-{host}-{}.sock", cfg.port));
+    vec![
+        "ssh".to_owned(),
+        "-p".to_owned(),
+        cfg.port.to_string(),
+        "-o".to_owned(),
+        "BatchMode=yes".to_owned(),
+        "-o".to_owned(),
+        "StrictHostKeyChecking=yes".to_owned(),
+        "-o".to_owned(),
+        "ControlMaster=auto".to_owned(),
+        "-o".to_owned(),
+        format!("ControlPath={}", ctl.to_string_lossy()),
+        "-o".to_owned(),
+        "ControlPersist=600".to_owned(),
+        format!("root@{host}"),
+    ]
+}
+
+/// Remote staging command (workspace.py:127 parity): unpack the piped tar
+/// under the shared run dir. Paths are shlex-quoted — the remote shell
+/// sees literal words even for hostile (plantable) run dirs.
+#[must_use]
+pub fn peer_stage_remote_cmd(remote_dir: &str) -> String {
+    let q = crate::deliverable::shlex_quote(remote_dir);
+    format!("mkdir -p {q} && tar -xf - -C {q}")
+}
+
+/// Remote status readback + cleanup (hotswap.py:134-137 parity): one
+/// command, `cat <status> 2>/dev/null; rm -f <cmd> <status>`. A missing
+/// status file is EMPTY stdout with exit 0 (`rm -f` wins the compound
+/// status), never an error. Both paths shlex-quoted.
+#[must_use]
+pub fn peer_fetch_remove_cmd(status_path: &Path, cmd_path: &Path) -> String {
+    let status = crate::deliverable::shlex_quote(&status_path.to_string_lossy());
+    let cmd = crate::deliverable::shlex_quote(&cmd_path.to_string_lossy());
+    format!("cat {status} 2>/dev/null; rm -f {cmd} {status}")
+}
+
+/// Transport configuration for [`SshTransport`]. Defaults pin the upstream
+/// constants: port 2345 (run.py:633), stage budget 90s (workspace.py:137),
+/// fetch budget 10s (hotswap.py:137), ControlPath root /tmp
+/// (workspace.py:82).
+#[derive(Debug, Clone)]
+pub struct SshTransportConfig {
+    pub port: u16,
+    pub stage_timeout: Duration,
+    pub fetch_timeout: Duration,
+    pub control_dir: PathBuf,
+}
+
+impl Default for SshTransportConfig {
+    fn default() -> Self {
+        Self {
+            port: 2345,
+            stage_timeout: Duration::from_secs(90),
+            fetch_timeout: Duration::from_secs(10),
+            control_dir: PathBuf::from("/tmp"),
+        }
+    }
+}
+
+/// The two subprocess legs behind [`SshTransport`] (workspace.py deferred-
+/// seam precedent, one level down): keeping the spawn boundary injectable
+/// lets every argv/env/timeout/error rule be tested hermetically — **no
+/// test in the workspace ever spawns `ssh`**; the live legs are exercised
+/// only by the env-gated pod test (`RSI_SSH_LIVE=1`).
+pub trait SshLegBackend: Send + Sync {
+    /// `tar -cf - <file>` (cwd `local_dir`) piped into
+    /// `ssh … "mkdir -p <qdir> && tar -xf - -C <qdir>"` — the tar-over-
+    /// ControlMaster staging of workspace.py:115-140. `timeout` is the
+    /// ssh budget (90s upstream); the tar leg gets its own 10s bound.
+    fn stage_tar(
+        &self,
+        host: &str,
+        remote_dir: &str,
+        local_dir: &Path,
+        file_name: &str,
+        timeout: Duration,
+    ) -> Result<(), HookError>;
+
+    /// One remote command with stdout captured (workspace.py:98-110
+    /// parity): proxy-free env, `timeout` budget. Non-zero ssh exit and
+    /// timeouts are typed errors; raw stderr NEVER rides out (sanitize).
+    fn run_remote(
+        &self,
+        host: &str,
+        remote_cmd: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, HookError>;
+}
+
+/// The real backend: argv-VECTOR subprocess (no shell anywhere), proxy-env
+/// strip, strict host-key verification via [`ssh_base_argv`].
+pub struct RealSshBackend {
+    cfg: SshTransportConfig,
+}
+
+impl RealSshBackend {
+    #[must_use]
+    pub fn new(cfg: SshTransportConfig) -> Self {
+        Self { cfg }
+    }
+
+    /// The ssh Command skeleton (argv vector, proxy-free env) — stdio is
+    /// the caller's, because the staging leg must wire the tar pipe as
+    /// stdin BEFORE the spawn.
+    fn ssh_command(&self, host: &str, remote_cmd: &str) -> Command {
+        let mut cmd = Command::new("ssh");
+        cmd.args(ssh_base_argv(&self.cfg, host));
+        cmd.arg(remote_cmd);
+        cmd.env_clear();
+        cmd.envs(ssh_clean_env());
+        cmd
+    }
+}
+
+/// Poll-wait with a hard deadline (no tokio in this crate — the wc-daemon
+/// readiness poll precedent); kills and returns `None` on expiry.
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+) -> Option<std::process::ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {}
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Drain a pipe on a helper thread so a chatty remote can never deadlock
+/// the wait (stderr is capped, then DISCARDED — never echoed).
+fn drain_discard<R: Read + Send + 'static>(pipe: Option<R>) {
+    std::thread::spawn(move || {
+        if let Some(mut p) = pipe {
+            let mut sink = Vec::new();
+            let _ = p.read_to_end(&mut sink);
+        }
+    });
+}
+
+impl SshLegBackend for RealSshBackend {
+    fn stage_tar(
+        &self,
+        host: &str,
+        remote_dir: &str,
+        local_dir: &Path,
+        file_name: &str,
+        timeout: Duration,
+    ) -> Result<(), HookError> {
+        validate_ssh_host(host)?;
+        // Local tar (argv vector — the hostile basename is ONE argv word,
+        // never shell text). workspace.py:122-126.
+        let mut tar = Command::new("tar");
+        tar.arg("-cf").arg("-").arg(file_name);
+        tar.current_dir(local_dir);
+        tar.stdout(Stdio::piped());
+        tar.stderr(Stdio::null());
+        let mut tar = tar
+            .spawn()
+            .map_err(|_| HookError::new("hook peer staging failed"))?;
+
+        // The tar pipe feeds the remote untar; the parent closes its copy
+        // (workspace.py:128-136 stdin wiring + `tar_proc.stdout.close()`).
+        // Stdio MUST be wired before the spawn, so the ssh Command is
+        // built here rather than spawned by a helper.
+        let tar_pipe = tar.stdout.take().ok_or_else(|| {
+            let _ = tar.kill();
+            HookError::new("hook peer staging failed")
+        })?;
+        let mut ssh_cmd = self.ssh_command(host, &peer_stage_remote_cmd(remote_dir));
+        ssh_cmd.stdin(Stdio::from(tar_pipe));
+        ssh_cmd.stdout(Stdio::null());
+        ssh_cmd.stderr(Stdio::piped());
+        let mut ssh = ssh_cmd.spawn().map_err(|_| {
+            let _ = tar.kill();
+            HookError::new("hook peer staging failed")
+        })?;
+        let err_thread = std::thread::spawn({
+            let pipe = ssh.stderr.take();
+            move || drain_discard(pipe)
+        });
+
+        // ssh budget (90s upstream, workspace.py:137); stderr is drained
+        // on a helper thread and DISCARDED (never echoed).
+        let deadline = std::time::Instant::now() + timeout;
+        let status = wait_with_timeout(&mut ssh, deadline).ok_or_else(|| {
+            let _ = tar.kill();
+            HookError::new("hook peer staging timed out")
+        })?;
+        let _ = err_thread.join();
+        // tar's own bound (workspace.py:138 `tar_proc.wait(timeout=10.0)`);
+        // the pipe closed when ssh exited, so tar is normally done.
+        let tar_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        if wait_with_timeout(&mut tar, tar_deadline).is_none() {
+            let _ = tar.kill();
+        }
+        if !status.success() {
+            // Fixed sanitized vocabulary — upstream raises RuntimeError with
+            // the decoded stderr (workspace.py:140); raw peer text never
+            // rides out here (module deviations).
+            return Err(HookError::new("hook peer staging failed"));
+        }
+        Ok(())
+    }
+
+    fn run_remote(
+        &self,
+        host: &str,
+        remote_cmd: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, HookError> {
+        validate_ssh_host(host)?;
+        let mut child = Command::new("ssh");
+        child.args(ssh_base_argv(&self.cfg, host));
+        child.arg(remote_cmd);
+        child.env_clear();
+        child.envs(ssh_clean_env());
+        child.stdout(Stdio::piped());
+        child.stderr(Stdio::piped());
+        child.stdin(Stdio::null());
+        let mut child = child
+            .spawn()
+            .map_err(|_| HookError::new("hook peer transport failed"))?;
+        let err_thread = std::thread::spawn({
+            let pipe = child.stderr.take();
+            move || drain_discard(pipe)
+        });
+        let deadline = std::time::Instant::now() + timeout;
+        let status = wait_with_timeout(&mut child, deadline)
+            .ok_or_else(|| HookError::new("hook peer transport timed out"))?;
+        let mut raw = Vec::new();
+        if let Some(mut out) = child.stdout.take() {
+            // Capped read (one byte past the cap — overflow detectable
+            // without buffering more than the cap).
+            let _ = (&mut out)
+                .take((MAX_PEER_STATUS_BYTES + 1) as u64)
+                .read_to_end(&mut raw);
+        }
+        let _ = err_thread.join();
+        if raw.len() > MAX_PEER_STATUS_BYTES {
+            return Err(HookError::new("hook peer status too large"));
+        }
+        if !status.success() {
+            // Fixed vocabulary; ssh's stderr (environment details, key
+            // fingerprints, host names) is drained and discarded.
+            return Err(HookError::new("hook peer transport failed"));
+        }
+        Ok(raw)
+    }
+}
+
+/// Real SSH [`HookPeerTransport`] (M4 T5): the ControlMaster legs of
+/// workspace.py:81-140 / hotswap.py:134-137 behind the
+/// [`SshLegBackend`] spawn seam. Argv-VECTOR construction throughout (no
+/// shell interpolation — hostile hostnames/paths are fenced by
+/// [`validate_ssh_host`] + [`crate::deliverable::shlex_quote`]); every
+/// failure is a fixed sanitized string (never the peer text, never raw
+/// OS/ssh stderr).
+pub struct SshTransport {
+    cfg: SshTransportConfig,
+    backend: Arc<dyn SshLegBackend>,
+}
+
+impl SshTransport {
+    /// Production constructor: the real subprocess backend.
+    #[must_use]
+    pub fn new(cfg: SshTransportConfig) -> Self {
+        let backend = Arc::new(RealSshBackend::new(cfg.clone()));
+        Self { cfg, backend }
+    }
+
+    /// Test seam: inject a recording/failing backend (hermetic suites never
+    /// spawn ssh).
+    #[must_use]
+    pub fn with_backend(cfg: SshTransportConfig, backend: Arc<dyn SshLegBackend>) -> Self {
+        Self { cfg, backend }
+    }
+}
 
 impl HookPeerTransport for SshTransport {
-    fn stage_file(&self, _peer: &str, _local: &Path) -> Result<(), HookError> {
-        Err(HookError::new("hook peer transport not available"))
+    fn stage_file(&self, peer: &str, local: &Path) -> Result<(), HookError> {
+        // Validation FIRST: a hostile peer never reaches the backend (and
+        // never spawns anything).
+        validate_ssh_host(peer)?;
+        let meta = fs::metadata(local).map_err(|_| HookError::new("hook peer staging failed"))?;
+        if !meta.is_file() {
+            return Err(HookError::new("hook peer staging failed"));
+        }
+        let dir = local
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| HookError::new("hook peer staging failed"))?;
+        let name = local
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| HookError::new("hook peer staging failed"))?;
+        // Upstream stages under the SAME basename so the decode engine sees
+        // the identical run_dir path (the run dir is prepared on every
+        // node — workspace.py:162; the identical-absolute-path invariant is
+        // the 1P1D contract, hotswap.py:124).
+        // Sanitization boundary: whatever text the backend surfaces (a
+        // hostile or compromised leg could carry environment details), the
+        // caller only ever sees this module's fixed vocabulary.
+        self.backend
+            .stage_tar(
+                peer,
+                &dir.to_string_lossy(),
+                dir,
+                name,
+                self.cfg.stage_timeout,
+            )
+            .map_err(|_| HookError::new("hook peer staging failed"))
     }
 
     fn fetch_remove(
         &self,
-        _peer: &str,
-        _status_path: &Path,
-        _cmd_path: &Path,
+        peer: &str,
+        status_path: &Path,
+        cmd_path: &Path,
     ) -> Result<Vec<u8>, HookError> {
-        Err(HookError::new("hook peer transport not available"))
+        validate_ssh_host(peer)?;
+        let remote_cmd = peer_fetch_remove_cmd(status_path, cmd_path);
+        self.backend
+            .run_remote(peer, &remote_cmd, self.cfg.fetch_timeout)
+            .map_err(|_| HookError::new("hook peer transport failed"))
     }
 }
 

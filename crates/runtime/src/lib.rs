@@ -63,8 +63,12 @@ pub use hardware::{
     disk_free_gb,
 };
 pub use hook_channel::{
-    HookChannel, HookCmd, HookError, HookReply, RealHookChannel, RealHookChannelConfig,
-    ScriptedHookChannel, real_hook_channel_for_lifecycle,
+    HookChannel, HookCmd, HookError, HookPeerTransport, HookReply, LoopbackPeerTransport,
+    PdHookChannel, PdHookChannelConfig, RealHookChannel, RealHookChannelConfig, RealSshBackend,
+    ScriptedHookChannel, SshLegBackend, SshTransport, SshTransportConfig, VllmControlChannel,
+    VllmControlChannelConfig, peer_fetch_remove_cmd, peer_stage_remote_cmd,
+    real_hook_channel_for_lifecycle, real_vllm_control_channel_for_lifecycle, ssh_base_argv,
+    ssh_clean_env, validate_ssh_host, vllm_control_timeout,
 };
 pub use hotswap::{
     DEFAULT_MIN_GAIN_PCT, GoldenGate, GoldenGateMeasurements, HotSwapState,
