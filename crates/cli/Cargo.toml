@@ -8,6 +8,7 @@ edition = "2024"
 anyhow = { workspace = true }
 clap = { workspace = true }
 rsi-board = { path = "../board" }
+rsi-evolution = { path = "../evolution" }
 rsi-governance = { path = "../governance" }
 rsi-llm = { path = "../llm" }
 rsi-runtime = { path = "../runtime" }

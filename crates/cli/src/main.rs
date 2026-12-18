@@ -7,7 +7,9 @@ use clap::{Parser, Subcommand};
 mod commands;
 mod doctor_report;
 
-use commands::{StopArgs, TuiArgs, demo::DemoArgs, doctor::DoctorArgs, start::StartArgs};
+use commands::{
+    StopArgs, TuiArgs, demo::DemoArgs, doctor::DoctorArgs, evolve::EvolveArgs, start::StartArgs,
+};
 
 #[derive(Parser)]
 #[command(
@@ -35,7 +37,7 @@ enum Command {
     /// Stop the running controller
     Stop(StopArgs),
     /// Run outer-loop distillation on a finished run
-    Evolve,
+    Evolve(EvolveArgs),
     /// Snapshot and prepare the serving engine
     PrepareEngine,
     /// Add an agent to the team roster
@@ -53,7 +55,7 @@ fn main() -> ExitCode {
         Command::Web => commands::web(),
         Command::Start(args) => commands::start::run(args),
         Command::Stop(args) => commands::stop(args),
-        Command::Evolve => commands::evolve(),
+        Command::Evolve(args) => commands::evolve::run(args),
         Command::PrepareEngine => commands::prepare_engine(),
         Command::AddAgent => commands::add_agent(),
         Command::Replay => commands::replay(),

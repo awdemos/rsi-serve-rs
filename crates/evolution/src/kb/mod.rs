@@ -110,7 +110,7 @@
 //! on well-formed fields.
 
 mod containment;
-mod pyfmt;
+pub(crate) mod pyfmt;
 mod sanitize;
 mod sha256;
 
