@@ -60,8 +60,8 @@ use crate::launch_cfg::LaunchCfg;
 use crate::ownership::{KillSignal, os_kill, owned_processes, terminate_owned};
 use crate::spawner::{ProcHandle, ProcessSpawner, SpawnError};
 use crate::workspace::{
-    CliSchema, MAX_ARTIFACT_READ, MAX_LOG_READ, launch_module_args, read_tail_capped,
-    read_text_capped, write_no_follow,
+    CliSchema, MAX_ARTIFACT_READ, MAX_LOG_READ, SITECUSTOMIZE_SHIM, launch_module_args,
+    read_tail_capped, read_text_capped, write_no_follow,
 };
 
 /// Upstream `_ADMIN_KEY` (runtime/hardware.py:39) — fixed public literal,
@@ -80,7 +80,11 @@ pub const FATAL_STARTUP_MARKERS: &[&str] = &[
 pub const SHM_SWEEP_PREFIXES: &[&str] = &["torch_", "psm_", "engram", "vllm", "nccl", "hccl"];
 
 /// vLLM worker identity verification (lifecycle.py:225-245) — pure so the
-/// boot loop only wires the transport.
+/// boot loop only wires the transport. `peer_hosts` is the count of REMOTE
+/// peer hosts; upstream derives `n_nodes = 1 + len(peer_hosts)` (:231) and
+/// checks the worker count by membership in the expected-count set (:240) —
+/// M3 prereq carryover (T9(M2) LOW-2) fixed the port's off-by-one that fed
+/// `len(peer_hosts)` where upstream used `n_nodes`.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_vllm_workers(
     workers: &[Value],
@@ -88,16 +92,17 @@ pub fn verify_vllm_workers(
     pp: i64,
     dp_total: i64,
     dp_local: i64,
-    peer_nodes: usize,
+    peer_hosts: usize,
     gpu_count: usize,
     run_dir: &str,
     generation: &str,
 ) -> Result<(), String> {
-    let expected: BTreeSet<i64> = if peer_nodes > 0 {
-        let eff_dp = if dp_total >= peer_nodes as i64 {
+    let expected: BTreeSet<i64> = if peer_hosts > 0 {
+        let n_nodes = 1 + peer_hosts as i64;
+        let eff_dp = if dp_total >= n_nodes {
             dp_total
         } else {
-            (gpu_count as i64 / (tp * pp).max(1)).max(1) * peer_nodes as i64
+            (gpu_count as i64 / (tp * pp).max(1)).max(1) * n_nodes
         };
         let mut s = BTreeSet::new();
         s.insert(tp * pp * eff_dp);
@@ -134,6 +139,67 @@ pub fn verify_vllm_workers(
         ));
     }
     Ok(())
+}
+
+/// Stale hook-site sweep (M3 prereq carryover, T8-low) — upstream removes
+/// stale hook shims when the hot-runtime kill-switch is on
+/// (workspace.py:384-389: unlink all five stale names, `missing_ok`) and,
+/// on vLLM, removes a leftover `sitecustomize.py` whose content is exactly
+/// the SGLang shim (:411-417: an unrelated/stale sitecustomize would
+/// shadow the deployment's own native-control hooks). The port additionally
+/// runs the sweep at stop/cleanup ([`EngineLifecycle::stop_server`]);
+/// upstream only sweeps at bootstrap, but the sweep is idempotent so the
+/// extra call is safe.
+///
+/// Hygiene (M2-B T1 helpers reused, nothing duplicated): candidates are the
+/// fixed stale-name set joined directly onto `hook_dir` (no traversal
+/// possible — contained by construction); `symlink_metadata` refuses
+/// symlinks and directories (never unlinked, never read through); the vLLM
+/// content comparison reads capped (`read_text_capped` +
+/// `MAX_ARTIFACT_READ`) — an oversized plant degrades to "leave it alone"
+/// (fail-closed). Foreign files are never touched. Returns the number of
+/// files removed.
+pub fn sweep_stale_hook_site(
+    hook_dir: &Path,
+    engine_kind: &str,
+    disable_hot_runtime: bool,
+) -> usize {
+    const STALE_NAMES: [&str; 5] = [
+        "sitecustomize.py",
+        "sglang_hot_hook.py",
+        "orsi_operator_probe.py",
+        "orsi_vllm_entrypoint.py",
+        "orsi_vllm_worker.py",
+    ];
+    if disable_hot_runtime {
+        return STALE_NAMES
+            .iter()
+            .filter(|name| remove_stale_hook_file(&hook_dir.join(name)))
+            .count();
+    }
+    if engine_kind == "vllm" {
+        // A sitecustomize whose content is exactly the SGLang shim is a
+        // stale shadow of the vLLM deployment's own hooks
+        // (workspace.py:413-417).
+        let sc = hook_dir.join("sitecustomize.py");
+        if read_text_capped(&sc, MAX_ARTIFACT_READ).is_ok_and(|t| t == SITECUSTOMIZE_SHIM)
+            && remove_stale_hook_file(&sc)
+        {
+            return 1;
+        }
+    }
+    0
+}
+
+/// Unlink one stale hook file: regular files only — symlinks and
+/// directories are refused (never unlinked, never followed), missing files
+/// are a no-op (`unlink(missing_ok=True)` parity). Returns `true` only
+/// when a regular file was removed.
+fn remove_stale_hook_file(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => std::fs::remove_file(path).is_ok(),
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2127,6 +2193,14 @@ impl EngineLifecycle {
                 }
             }
         }
+        // M3 prereq carryover (T8-low): sweep stale hook-site shims at
+        // stop/cleanup (workspace.py:384-389, :411-417 semantics; the sweep
+        // is idempotent and best-effort — cleanup never fails the stop).
+        sweep_stale_hook_site(
+            &self.spec.hook_dir,
+            &self.spec.engine_kind,
+            self.spec.disable_hot_runtime,
+        );
         if self.timing.settle > Duration::ZERO {
             std::thread::sleep(self.timing.settle);
         }

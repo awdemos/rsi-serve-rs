@@ -8,7 +8,7 @@ mod live;
 mod store;
 mod types;
 
-pub use crate::live::LiveBoard;
+pub use crate::live::{JOURNAL_LOSSLESS_STAMP_VERSION, LiveBoard, LosslessStamp};
 pub use crate::store::{ensure_latest_link, read_board, write_atomic};
 pub use crate::types::{
     AgentEntry, FleetEvent, GpuLock, Hotspot, LedgerEntry, ReadyRequest, RejectedEntry, Roofline,

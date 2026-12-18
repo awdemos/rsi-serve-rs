@@ -27,6 +27,11 @@
 //! - `accepted_ledger` is capped at the last 500 entries (HARDENED,
 //!   pass2-cross-crate LOW-3): cumulative counters stay exact; full history
 //!   remains in `journal.jsonl`.
+//! - Journal lines may carry an additive `lossless_verified` stamp
+//!   ([`LosslessStamp`], M3 prereq carryover): the golden board schema has
+//!   no such field and is NOT changed — the stamp is journal-line-only,
+//!   versioned, and fail-closed (never claims a gate result the live path
+//!   did not observe; T4 report §1.4 note).
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -80,6 +85,91 @@ fn clean_hypothesis_text(text: &str, max_chars: usize) -> String {
         s.push('`');
     }
     s
+}
+
+/// Version tag for the additive journal lossless stamp (bump when the
+/// stamped key set changes so consumers can filter).
+pub const JOURNAL_LOSSLESS_STAMP_VERSION: u32 = 1;
+
+/// The `lossless_verified` fact a live-run journal sink stamps per line
+/// (M3 prereq carryover, T4 report §1.4: the golden board schema carries no
+/// such field — upstream uses the string only as a gate reason,
+/// evaluation.py:515 — so the stamp is journal-line-only, additive and
+/// versioned; `SharedBoard`/`LedgerEntry` are NOT touched).
+///
+/// Built by the live path from the golden-gate result:
+/// `LosslessStamp::gate_passed(GoldenGateMeasurements::pack_sha())` when the
+/// gate passed, [`LosslessStamp::not_verified`] otherwise (gate failed,
+/// unanchored pack, or the gate not wired — fail-closed: a journal line
+/// never claims verification the controller did not observe).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LosslessStamp {
+    /// The gate passed (byte-exact lossless parity against the anchored
+    /// reference pack).
+    pub verified: bool,
+    /// Anchored reference-pack sha256 (`GoldenGate::pack_sha`) when the gate
+    /// is anchored; `None` when unanchored or unverified.
+    pub pack_sha: Option<String>,
+}
+
+impl LosslessStamp {
+    /// Gate passed, anchored to `pack_sha`.
+    #[must_use]
+    pub fn gate_passed(pack_sha: &str) -> Self {
+        Self {
+            verified: true,
+            pack_sha: Some(pack_sha.to_owned()),
+        }
+    }
+
+    /// From a raw gate result (`GoldenGate::check` verdict + optional pack
+    /// digest): a failing gate never carries a digest claim.
+    #[must_use]
+    pub fn from_gate_result(passed: bool, pack_sha: Option<&str>) -> Self {
+        if passed {
+            Self {
+                verified: true,
+                pack_sha: pack_sha.map(str::to_owned),
+            }
+        } else {
+            Self::not_verified()
+        }
+    }
+
+    /// Fail-closed default: no gate result observed — claim nothing.
+    #[must_use]
+    pub fn not_verified() -> Self {
+        Self {
+            verified: false,
+            pack_sha: None,
+        }
+    }
+
+    /// Add the versioned stamp keys to an object journal line:
+    /// `lossless_verified`, `lossless_pack_sha`, `lossless_stamp_v`. The
+    /// input is not modified. Non-object lines cannot carry a stamp and are
+    /// returned unchanged (the line itself still appends — fail-open for the
+    /// line, fail-closed for the claim).
+    #[must_use]
+    pub fn apply(&self, line: &Value) -> Value {
+        let Some(obj) = line.as_object() else {
+            return line.clone();
+        };
+        let mut stamped = obj.clone();
+        stamped.insert("lossless_verified".to_owned(), Value::Bool(self.verified));
+        stamped.insert(
+            "lossless_pack_sha".to_owned(),
+            match &self.pack_sha {
+                Some(sha) => Value::String(sha.clone()),
+                None => Value::Null,
+            },
+        );
+        stamped.insert(
+            "lossless_stamp_v".to_owned(),
+            json!(JOURNAL_LOSSLESS_STAMP_VERSION),
+        );
+        Value::Object(stamped)
+    }
 }
 
 struct Inner {
@@ -582,6 +672,17 @@ impl LiveBoard {
         Ok(())
     }
 
+    /// Append a journal line stamped with the golden-gate lossless result
+    /// (M3 prereq carryover, T4 report §1.4 note): the live-run sinks call
+    /// this with [`LosslessStamp`] built from the gate verdict +
+    /// `GoldenGateMeasurements::pack_sha()`. The stamp is journal-line-only
+    /// and additive — the golden board schema carries no
+    /// `lossless_verified` field and is NOT changed. Same symlink refusal /
+    /// serialization as [`append_journal_line`].
+    pub fn append_stamped_journal_line(&self, line: &Value, stamp: &LosslessStamp) -> Result<()> {
+        self.append_journal_line(&stamp.apply(line))
+    }
+
     fn persist(&self, inner: &mut Inner) -> Result<()> {
         Self::refresh_derived(&mut inner.board);
         write_atomic(&inner.board, &self.path)
@@ -955,5 +1056,78 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 5);
         assert_eq!(lines[4]["round"], 4);
+    }
+
+    /// M3 prereq carryover (T4 report §1.4 note): the journal/verdict sinks
+    /// stamp `lossless_verified` from the golden-gate result. A scripted
+    /// gate PASS (`GoldenGateMeasurements::pack_sha` + gate verdict) stamps
+    /// the anchored pack digest; the golden board schema is NOT touched —
+    /// the stamp lives on the journal line only (additive, versioned).
+    #[test]
+    fn journal_line_carries_lossless_stamp_from_gate_pass() {
+        let (path, board) = temp_pair("stamp-pass");
+        let board = LiveBoard::new(path, board);
+        let line = json!({
+            "ts": 1700000000.0,
+            "round": 3,
+            "outcome": "accepted",
+            "verdict": {"accepted": true, "after_tok_s": 1100.0}
+        });
+        // Scripted gate pass: the anchored pack digest from the gate.
+        let stamp = LosslessStamp::gate_passed(
+            "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56",
+        );
+        board.append_stamped_journal_line(&line, &stamp).unwrap();
+        let text = std::fs::read_to_string(board.run_dir().join("journal.jsonl")).unwrap();
+        let stamped: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(stamped["lossless_verified"], true);
+        assert_eq!(
+            stamped["lossless_pack_sha"],
+            "ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56"
+        );
+        assert_eq!(stamped["lossless_stamp_v"], JOURNAL_LOSSLESS_STAMP_VERSION);
+        // Original line keys survive untouched.
+        assert_eq!(stamped["round"], 3);
+        assert_eq!(stamped["verdict"]["accepted"], true);
+        // The persisted board never carries the field (golden schema intact):
+        // fold a real attempt, then read the board back from disk.
+        board
+            .record_attempt(&req("scope"), &rec(1, true, Some(1100.0)))
+            .unwrap();
+        let on_disk = std::fs::read_to_string(board.path()).unwrap();
+        assert!(on_disk.contains("accepted_count"));
+        assert!(!on_disk.contains("lossless_verified"));
+    }
+
+    /// Fail-closed: without a gate result (gate failed, unanchored pack, or
+    /// the live path not yet wired), the stamp claims nothing — never
+    /// `verified: true` on hearsay. Non-object lines pass through unstamped.
+    #[test]
+    fn journal_stamp_fail_closed_without_gate_result() {
+        let (path, board) = temp_pair("stamp-fail");
+        let board = LiveBoard::new(path, board);
+        let stamp = LosslessStamp::not_verified();
+        board
+            .append_stamped_journal_line(&json!({"round": 1, "outcome": "rejected"}), &stamp)
+            .unwrap();
+        let text = std::fs::read_to_string(board.run_dir().join("journal.jsonl")).unwrap();
+        let stamped: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(stamped["lossless_verified"], false);
+        assert!(stamped["lossless_pack_sha"].is_null());
+        assert_eq!(stamped["lossless_stamp_v"], JOURNAL_LOSSLESS_STAMP_VERSION);
+        // A gate_failure stamp (explicit fail, no digest) is the same shape.
+        let failed = LosslessStamp::from_gate_result(false, None);
+        assert_eq!(failed, stamp);
+        // Non-object lines cannot carry a stamp: passed through unchanged.
+        assert_eq!(
+            stamp.apply(&json!("scalar")),
+            json!("scalar"),
+            "non-object line passes through unstamped"
+        );
+        // An unstamped append (plain append_journal_line) carries no claim.
+        board.append_journal_line(&json!({"round": 2})).unwrap();
+        let text = std::fs::read_to_string(board.run_dir().join("journal.jsonl")).unwrap();
+        let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+        assert!(last.get("lossless_verified").is_none());
     }
 }
