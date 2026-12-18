@@ -459,24 +459,53 @@ fn base64_like_sha256(data: &[u8]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 4. /api/status — the template's verbatim fetch URL — is T2's board API
+// 4. /api/status — the template's verbatim fetch URL. M4 group A: it serves
+//    the collector snapshot (the typed board projected into the shape the
+//    pinned template renders: summary/clusters/poll_count/
+//    report_benchmarks), NOT the typed /api/board payload (M3 adv-review
+//    M-1: the template read fields the typed board never carried).
 // ---------------------------------------------------------------------------
 
 #[test]
-fn api_status_alias_serves_identical_board_bytes() {
-    let dir = tempdir("alias");
+fn api_status_serves_the_template_snapshot() {
+    let dir = tempdir("snapshot");
     let path = dir.join("shared_board.json");
     fs::write(&path, br#"{"status":"running","baseline_tok_s":10.0}"#).expect("write");
     let srv = server_with_board(path.clone());
 
+    // /api/board keeps the typed payload untouched (T2 value-identity).
     let board = get_json(&srv, "/api/board");
-    let status = get_json(&srv, "/api/status");
     assert_eq!(board.status, 200, "board={}", board.body_str());
+    let bv: serde_json::Value = serde_json::from_slice(&board.body).expect("typed board JSON");
+    assert_eq!(bv["status"], serde_json::Value::String("running".into()));
+    assert_eq!(bv["baseline_tok_s"], serde_json::json!(10.0));
+
+    // /api/status is the snapshot the template's `renderAll(data)` expects.
+    let status = get_json(&srv, "/api/status");
     assert_eq!(status.status, 200, "status={}", status.body_str());
+    let sv: serde_json::Value = serde_json::from_slice(&status.body).expect("snapshot JSON");
+    for key in [
+        "server_ts",
+        "last_poll_ts",
+        "poll_count",
+        "summary",
+        "clusters",
+        "report_benchmarks",
+    ] {
+        assert!(sv.get(key).is_some(), "snapshot missing {key}");
+    }
+    assert_eq!(sv["poll_count"], serde_json::json!(1));
+    assert_eq!(sv["summary"]["total_clusters"], serde_json::json!(1));
+    assert_eq!(sv["report_benchmarks"].as_array().unwrap().len(), 12);
+    let cluster = &sv["clusters"][0];
     assert_eq!(
-        status.body, board.body,
-        "/api/status must be the same typed board payload as /api/board"
+        cluster["status"],
+        serde_json::Value::String("running".into())
     );
+    assert_eq!(cluster["baseline_tok_s"], serde_json::json!(10.0));
+    assert_eq!(cluster["trajectory"][0]["label"], "Baseline (1.00x)");
+    assert!(cluster.get("speedup_mult").is_some());
+    assert!(cluster.get("hw").is_some());
     assert_eq!(
         status.header("content-type"),
         Some("application/json; charset=utf-8")
@@ -486,11 +515,17 @@ fn api_status_alias_serves_identical_board_bytes() {
     let res = srv.request("POST", "/api/status", &refs(&auth_vec()));
     assert_eq!(res.status, 405);
     assert_eq!(res.header("allow"), Some("GET"));
-    // Unauthenticated fetch: 401 before anything else (the template's
-    // verbatim fetch carries no bearer — documented consequence of T1
-    // auth + verbatim binding; see report).
+    // Unauthenticated fetch: 401 — now carrying the Basic challenge so the
+    // pinned template's credential-less browser fetch can complete via the
+    // browser credential dialog (M4 group A auth ruling; same bearer token,
+    // no unauthenticated bootstrap, no token in URLs/logs).
     let res = srv.get("/api/status", &[("Host", "127.0.0.1")]);
     assert_eq!(res.status, 401);
+    assert_eq!(
+        res.header("www-authenticate"),
+        Some(r#"Basic realm="rsi-serve""#)
+    );
+    assert_eq!(res.body_str(), r#"{"error":"unauthorized"}"#);
     fs::remove_dir_all(&dir).ok();
 }
 
@@ -588,22 +623,23 @@ fn hostile_board_is_inert_in_page_and_json() {
     assert_eq!(api.status, 200, "body={}", api.body_str());
     let body = api.body_str();
     let v: serde_json::Value = serde_json::from_slice(&api.body).expect("must be JSON");
-    // Exact value round-trip: the API does not mangle or sanitize hostile
-    // text (escaping is the boundary; typed schema is the structure).
+    // Exact value round-trip through the M4 collector projection: the API
+    // does not mangle or sanitize hostile text (escaping is the boundary;
+    // the normalized cluster shape is the structure).
     assert_eq!(
-        v["model_name"],
+        v["clusters"][0]["model"],
         serde_json::Value::String(breakout.to_owned())
     );
     assert_eq!(
-        v["stop_reason"],
+        v["clusters"][0]["stop_reason"],
         serde_json::Value::String(hostile.to_owned())
     );
     assert_eq!(
-        v["topology_summary"],
+        v["clusters"][0]["card"],
         serde_json::Value::String(handler.to_owned())
     );
     assert_eq!(
-        v["accelerator_profile"]["vendor"],
+        v["clusters"][0]["hw"]["vendor"],
         serde_json::Value::String(hostile.to_owned())
     );
     // Compact serde output has no raw whitespace outside strings: ANY raw

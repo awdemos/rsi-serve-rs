@@ -1313,6 +1313,7 @@ dependencies = [
  "axum",
  "libc",
  "rsi-board",
+ "serde",
  "serde_json",
  "tokio",
 ]
