@@ -16,9 +16,6 @@
 //!   zero server-side substitution — upstream's `__DEFAULT_LANG__`
 //!   replacement (web_dashboard.py:516-518) deliberately does not exist;
 //!   the language toggle is client-side (observatory.html:157-158).
-//! - **No `--local-runs-root` / `--clusters-json`**: the port's API is a
-//!   single typed board (`WebConfig.board_path`, T2); the upstream
-//!   multi-cluster SSH inventory has no port surface (T2 deviation 1).
 //! - **Bearer token (port addition, upstream has none)**: `rsi-web` T1
 //!   gates every route except `/healthz` behind `Authorization: Bearer
 //!   <token>`. The token resolves from `REDRSI_WEB_TOKEN` — process env
@@ -28,6 +25,16 @@
 //!   `--token` flag: argv is world-readable via `/proc`, and an echoed
 //!   token in a log/ps line is a leak. The startup line reports the token
 //!   SOURCE only, never the value.
+//!
+//! M4 bootwire (observatory collector config hand-off): `--runs-root` +
+//! `--clusters-json` landed as ADDITIVE passthroughs into the collector
+//! seams (`ObservatoryCollector::with_runs_root` / `with_remote_clusters`,
+//! 94253f6) via `WebConfig`. The earlier "no multi-run/multi-cluster
+//! surface" deviation is SUPERSEDED — with neither flag the collector is
+//! built exactly as before (byte-unchanged default); the remote probing
+//! leg itself remains the T5 seam (validated entries ride inert). Token
+//! rules are unchanged: neither flag carries a token, neither is logged,
+//! and every 401 body is untouched.
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -36,7 +43,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use rsi_web::{WebConfig, bind_listener, serve};
+use rsi_web::{RemoteClusterMeta, WebConfig, bind_listener, parse_remote_clusters, serve};
+use serde_json::Value;
 
 use super::{
     board_parent, pid_is_alive, pid_is_our_controller, resolve_board_file, write_no_follow,
@@ -78,6 +86,36 @@ pub struct WebArgs {
     /// Run directory containing shared_board.json (default: runs/latest)
     #[arg(long, default_value = "")]
     pub run_dir: String,
+
+    /// M4 bootwire: sibling runs root for the observatory collector —
+    /// every run dir under it with a shared_board.json joins the snapshot
+    /// (the configured board stays cluster #1). Must be an existing
+    /// directory; default off (configured board only — byte-unchanged).
+    #[arg(long, value_name = "PATH", default_value = "")]
+    pub runs_root: String,
+
+    /// M4 bootwire: JSON cluster-inventory passthrough (upstream
+    /// `--clusters-json`): a JSON ARRAY of {id, ip, card, engine, model,
+    /// key, run_dir} entries, validated fail-closed. Inert until the T5
+    /// remote prober lands — the validated inventory rides to the
+    /// collector. Default off.
+    #[arg(long, value_name = "PATH", default_value = "")]
+    pub clusters_json: String,
+}
+
+/// Parse + validate a `--clusters-json` document (pure core, testable):
+/// the top level MUST be a JSON array (upstream `load_remote_clusters`
+/// validation, collector.rs:581-584) — anything else is a typed refusal,
+/// never a silent empty inventory. Entries ride through
+/// [`rsi_web::parse_remote_clusters`] (non-empty `id` required per entry).
+/// Error messages are fixed strings: the document content is never echoed.
+pub fn parse_clusters_json(text: &str) -> std::result::Result<Vec<RemoteClusterMeta>, String> {
+    let value: Value =
+        serde_json::from_str(text).map_err(|_| "clusters-json is not valid JSON — refusing")?;
+    if !value.is_array() {
+        return Err("clusters-json must be a JSON array — refusing".to_string());
+    }
+    Ok(parse_remote_clusters(&value))
 }
 
 pub fn run(args: WebArgs) -> ExitCode {
@@ -164,6 +202,31 @@ async fn execute(args: &WebArgs) -> Result<()> {
         bail!("run directory {} does not exist", run_dir.display());
     }
 
+    // 1b. M4 bootwire collector passthroughs (additive — default off,
+    //     byte-unchanged). Both are pure config: validated BEFORE the
+    //     token/socket/pidfile legs so a malformed passthrough never
+    //     leaves a half-started server. Neither flag carries a token and
+    //     neither value is logged.
+    let runs_root = if args.runs_root.is_empty() {
+        None
+    } else {
+        let p = Path::new(&args.runs_root);
+        if !p.is_dir() {
+            bail!(
+                "runs root {} does not exist (or is not a directory)",
+                p.display()
+            );
+        }
+        Some(p.to_path_buf())
+    };
+    let remote_clusters = if args.clusters_json.is_empty() {
+        Vec::new()
+    } else {
+        let text = std::fs::read_to_string(Path::new(&args.clusters_json))
+            .with_context(|| format!("failed to read {}", args.clusters_json))?;
+        parse_clusters_json(&text).map_err(anyhow::Error::msg)?
+    };
+
     // 2. Token fail-closed (no token => typed refusal, never a serve).
     let repo_root = std::env::current_dir().context("failed to resolve cwd")?;
     let file_map = rsi_runtime::load_redrsi_env(&repo_root);
@@ -172,8 +235,13 @@ async fn execute(args: &WebArgs) -> Result<()> {
 
     // 3. Config validation (typed: InvalidPort / EmptyToken /
     //    EmptyBoardPath — fixed messages, no token echo; re-checked
-    //    inside serve as well).
-    let config = WebConfig::new(args.port, token, board_fp)?;
+    //    inside serve as well). The bootwire passthroughs ride via the
+    //    additive builders (default-off shapes validate identically).
+    let mut config = WebConfig::new(args.port, token, board_fp)?;
+    if let Some(root) = runs_root {
+        config = config.with_runs_root(root);
+    }
+    config = config.with_remote_clusters(remote_clusters);
 
     // 4. One observatory per run dir: a LIVE web.pid that passes the same
     //    identity proof `stop` uses is refused; a stale/foreign one is
@@ -272,6 +340,38 @@ fn check_stale_web_pid(pid_fp: &Path) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------------
+    // M4 bootwire — clusters-json passthrough validation (pure core)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn clusters_json_parses_arrays_and_refuses_everything_else() {
+        // Valid array → validated entries ride (id required per entry).
+        let metas = parse_clusters_json(
+            r#"[{"id":"c1","ip":"10.0.0.1","card":"8xH800","engine":"sglang","model":"m","key":"~/.ssh/id","run_dir":"/r1"},{"ip":"no-id"}]"#,
+        )
+        .expect("valid array");
+        assert_eq!(
+            metas.len(),
+            1,
+            "entries without an id are skipped fail-closed"
+        );
+        assert_eq!(metas[0].id, "c1");
+        assert_eq!(metas[0].run_dir, "/r1");
+        // Empty array is valid (inert inventory).
+        assert!(parse_clusters_json("[]").expect("empty array").is_empty());
+        // Non-array top level → typed refusal (never a silent empty).
+        let e = parse_clusters_json(r#"{"id":"c1"}"#).unwrap_err();
+        assert!(e.contains("JSON array"), "{e}");
+        // Malformed JSON → typed refusal; content NEVER echoed.
+        let e = parse_clusters_json("not json at all SECRET").unwrap_err();
+        assert!(e.contains("not valid JSON"), "{e}");
+        assert!(!e.contains("SECRET"), "refusal must not echo content: {e}");
+        // Truncated document → same fixed refusal.
+        let e = parse_clusters_json("[{\"id\":").unwrap_err();
+        assert!(e.contains("not valid JSON"), "{e}");
+    }
 
     #[test]
     fn token_resolution_process_env_wins_then_config_file() {

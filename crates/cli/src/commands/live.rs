@@ -32,6 +32,7 @@
 //! re-implementation: the gate is the single source of truth.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fs;
 use std::io::Read as _;
 use std::net::TcpStream;
@@ -46,10 +47,8 @@ use anyhow::{Context, Result, bail};
 use rsi_board::LiveBoard;
 use rsi_llm::{LlmConfig, ReqwestClient};
 use rsi_runtime::SpeedSample;
-use rsi_runtime::golden::{
-    GoldenState, PackAnchorStrength, PackContext, WorkloadContract, repo_anchor_dir,
-};
-use rsi_runtime::hook_channel::{HookChannel, HookCmd, real_hook_channel_for_lifecycle};
+use rsi_runtime::golden::{GoldenState, PackAnchorStrength, PackContext, WorkloadContract};
+use rsi_runtime::hook_channel::{HookChannel, HookCmd};
 use rsi_runtime::hotswap::{
     DEFAULT_MIN_GAIN_PCT, GoldenGate, GoldenGateMeasurements, HotSwapState, SeamError,
     TransactionMeasurements, UnitTestReport, WarmupSpec, apply_verify_and_commit_or_revert,
@@ -60,6 +59,7 @@ use rsi_runtime::{
     WorkspaceSpec, detect_accelerators, detect_engines, prepare_workspace, run_requests,
     speed_sample_from_rows,
 };
+use rsi_runtime::{PulseEngine as _, boot_hook_channel_for_lifecycle};
 use rsi_runtime::{RealSpawner, workspace::DeferredHookShimInstaller};
 use rsi_scheduler::{
     ApplyError, ApplyOutcome, CentralScheduler, EngineAdapter, EvalError, EvalOutcome,
@@ -71,6 +71,7 @@ use rsi_team::{
 };
 use serde_json::Value;
 
+use super::bootwire::{GroupCBoot, boot_peer_transport, group_c_boot, resolve_boot_anchor};
 use super::link_latest_run;
 use super::start::{StartArgs, print_trial, py_f64, resolve_run_dirs};
 use super::write_no_follow;
@@ -103,8 +104,12 @@ pub struct LivePlan {
     pub reference_pack: PathBuf,
     pub python_bin: String,
     /// The boot process's working directory — the repo root the out-of-band
-    /// golden anchor lives under (`repo_anchor_dir` → `<repo_root>/.redrsi/
-    /// anchors`, same trust tier as `.redrsi.env`, M3 integration thread 1).
+    /// golden anchor lives under. M4 bootwire: resolved through
+    /// [`super::bootwire::resolve_boot_anchor`] (the `REDSRSI_ANCHOR_DIR`
+    /// policy override wins when set; unset → the implicit
+    /// `<repo_root>/.redrsi/anchors` layout, loudly labelled
+    /// `BootCwdImplicit` — never silently trusted), same trust tier as
+    /// `.redrsi.env`, M3 integration thread 1.
     pub repo_root: PathBuf,
 }
 
@@ -195,6 +200,28 @@ pub fn preflight_core(
 /// and was sound only because the production hook is the stateless
 /// `os_kill`. Soundness is now enforced by the type system, not by a claim.
 pub struct SendLifecycle(EngineLifecycle);
+
+impl SendLifecycle {
+    /// Own an engine for the shared lifecycle slot (M4 bootwire: the
+    /// group-C composition arms from the SAME lifecycle instance).
+    #[must_use]
+    pub fn new(engine: EngineLifecycle) -> Self {
+        Self(engine)
+    }
+
+    /// Borrow the wrapped lifecycle (M4 bootwire: the pulse restart leg
+    /// composes the boot's OWN lifecycle — one lifecycle per controller).
+    #[must_use]
+    pub fn engine(&self) -> &EngineLifecycle {
+        &self.0
+    }
+
+    /// Mutably borrow the wrapped lifecycle (restart leg:
+    /// `start_or_restart_server` takes `&mut self`).
+    pub fn engine_mut(&mut self) -> &mut EngineLifecycle {
+        &mut self.0
+    }
+}
 
 // Compile-time soundness assertion (M4 T18): if a future field makes
 // `EngineLifecycle` !Send again, this fails to compile instead of silently
@@ -402,6 +429,24 @@ fn contained_path(root: &Path, rel: &str) -> Option<PathBuf> {
     Some(canon)
 }
 
+/// M4 residuals item 4b (handed off from the residuals sweep): no-follow
+/// read of an engine-tree file — the engine-source leg of the M3-closure
+/// read primitive ([`super::read_text_no_follow`], 83e9be9: symlink
+/// refusal + O_NOFOLLOW|O_NONBLOCK open + fstat on the opened fd + cap
+/// with growth guard + UTF-8). [`contained_path`] canonicalizes, which
+/// fences escapes but leaves two holes at read time: an in-tree symlink
+/// (canonicalizes INSIDE the tree — a path-only check accepts — yet makes
+/// the eval/apply preview read another file's bytes under the edit's
+/// name) and a canonicalize→open swap window. This wrapper pins the
+/// engine-source cap (8 MiB — source files are small; MAX_CONFIG_JSON_READ
+/// class) and the site's fixed refusal mapping (callers never echo the
+/// supplied path or content — their own error strings are fixed).
+fn read_engine_source_no_follow(path: &Path) -> std::io::Result<String> {
+    const MAX_ENGINE_SOURCE_READ: u64 = 8 * 1024 * 1024;
+    super::read_text_no_follow(path, MAX_ENGINE_SOURCE_READ)
+        .map_err(|e| std::io::Error::new(e.kind(), "engine source refused"))
+}
+
 /// The parity-flag wiring (deliverable 4): map a [`TransactionResult`] —
 /// produced by the golden-gate-wired [`apply_verify_and_commit_or_revert`]
 /// — onto the scheduler's [`EvalOutcome`]. The two parity fields are copied
@@ -511,7 +556,9 @@ impl LiveEngineAdapter {
             let path = contained_path(&self.engine_dir, &edit.file_path).ok_or_else(|| {
                 EvalError::Engine(format!("target file does not exist in engine: {rel}"))
             })?;
-            let content = fs::read_to_string(&path).map_err(|_| {
+            // M4 residuals 4b: no-follow read (a plant is a read primitive
+            // even under contained_path's canonicalize — see the helper).
+            let content = read_engine_source_no_follow(&path).map_err(|_| {
                 EvalError::Engine(format!("target file does not exist in engine: {rel}"))
             })?;
             let count = content.matches(&edit.search_code).count();
@@ -597,7 +644,9 @@ impl EngineAdapter for LiveEngineAdapter {
             let rel = edit.file_path.trim_start_matches('/').to_string();
             let path = contained_path(&self.engine_dir, &edit.file_path)
                 .ok_or_else(|| ApplyError::FileNotFound { path: rel.clone() })?;
-            let content = fs::read_to_string(&path)
+            // M4 residuals 4b: no-follow read (same plant primitive as the
+            // eval-preview leg above).
+            let content = read_engine_source_no_follow(&path)
                 .map_err(|_| ApplyError::FileNotFound { path: rel.clone() })?;
             let count = content.matches(&edit.search_code).count();
             if count == 0 {
@@ -702,6 +751,13 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
     // (fail-closed preflight — before ANY run-dir work)
     let plan = preflight(args).map_err(anyhow::Error::msg)?;
 
+    // M4 bootwire: the 1P1D peer-file transport gate is config-resolved
+    // BEFORE any engine boot — a malformed REDRSI_PEER_TRANSPORT is a
+    // typed refusal here, never a half-configured boot. The default
+    // (unset) is the inert loopback transport: single-node behavior is
+    // unchanged (nothing fans out on this path).
+    let peer_transport = boot_peer_transport().map_err(anyhow::Error::msg)?;
+
     let (runs_root, run_dir) = resolve_run_dirs(args)?;
     link_latest_run(&runs_root, &run_dir);
     // No-follow write (M3 adv-review M-2 sweep): hostile shared run dir —
@@ -796,9 +852,15 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
         .context("engine failed to start (inspect daemon.log and engine logs in the run dir)")?;
 
     // Hook channel AFTER boot so it carries the lifecycle generation (T5
-    // constructor contract: run_dir + port + generation).
-    let hooks: Arc<dyn HookChannel> = Arc::new(real_hook_channel_for_lifecycle(&lifecycle));
-    let lifecycle = Arc::new(Mutex::new(SendLifecycle(lifecycle)));
+    // constructor contract: run_dir + port + generation). M4 bootwire:
+    // the wire-correct boot selector — sglang is BYTE-IDENTICAL (it
+    // constructs the very same real_hook_channel_for_lifecycle), vLLM
+    // kinds fail closed without the control extension / booted bearer
+    // (m4-wiring T6; an sglang-shaped channel would 404/timeout every
+    // transaction there).
+    let hooks: Arc<dyn HookChannel> = boot_hook_channel_for_lifecycle(&lifecycle)
+        .map_err(|e| anyhow::anyhow!("hook channel boot refused: {e}"))?;
+    let lifecycle = Arc::new(Mutex::new(SendLifecycle::new(lifecycle)));
 
     // -- seam (production construction) ---------------------------------------
     let served_model = ws
@@ -807,6 +869,28 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| plan.model_path.display().to_string());
+
+    // -- M4 group-C boot seams (m4-wiring §7.1) -------------------------------
+    // Inert until consumed (the pulse window / quality runs / 1P1D fan-out
+    // own their consumption points) — arming the constructors at boot means
+    // nothing downstream can silently fall back to a deferred stub. The
+    // regate leg stays the loud `DeferredGoldenRegate` until the golden
+    // retest runner lands; the quality seam is the 300s config with the
+    // boot-supplied served model (m4-wiring §6.8 fix). No I/O happens
+    // here: the single-node boot is behavior-unchanged. Constructed BEFORE
+    // the seam below because that config MOVES `served_model`.
+    let group_c: GroupCBoot = group_c_boot(
+        peer_transport,
+        lifecycle.clone(),
+        hooks.clone(),
+        &served_model,
+    )
+    .map_err(anyhow::Error::msg)?;
+    println!(
+        "[rsi-serve] Group-C seams armed (pulse endpoint {}, quality seam 300s; golden regate deferred to the retest runner)",
+        group_c.pulse.endpoint_label()
+    );
+
     let seam = HttpSeam::from_config(&HttpSeamConfig {
         engine_kind: ws.engine_kind.clone(),
         base_url: format!("http://127.0.0.1:{}", plan.port),
@@ -845,11 +929,19 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
         },
     };
     let mut golden = GoldenState::default();
-    // M3 integration thread 1: the repo root is threaded to boot, so the
-    // gate delegates to the out-of-band-anchored lock (`repo_anchor_dir`
-    // → `<repo_root>/.redrsi/anchors`, outside any run dir). Fail closed
-    // on any pin mismatch; a missing pin degrades to a LOUD WeakSidecar.
-    let anchor_dir = repo_anchor_dir(&plan.repo_root);
+    // M4 bootwire (m4-anchor residual-3): the anchor root resolves through
+    // the POLICY resolver — `REDSRSI_ANCHOR_DIR` override honored with
+    // typed refusals (a malformed override fails the boot closed here);
+    // unset falls back to the boot-cwd layout (`repo_anchor_dir` →
+    // `<repo_root>/.redrsi/anchors`, outside any run dir) but is labelled
+    // `BootCwdImplicit` and the loud residual-risk diagnostic is echoed —
+    // implicit trust is never silent. Fail closed on any pin mismatch; a
+    // missing pin degrades to a LOUD WeakSidecar.
+    let anchor = resolve_boot_anchor(&plan.repo_root).map_err(anyhow::Error::msg)?;
+    if let Some(diag) = &anchor.diagnostic {
+        eprintln!("[rsi-serve] WARNING: {diag}");
+    }
+    let anchor_dir = anchor.dir;
     let gate = GoldenGate::lock(
         &ctx,
         &mut golden,
@@ -1217,6 +1309,57 @@ mod tests {
         fs::write(tmp.join("f.txt"), "x").ok();
         assert!(contained_path(&tmp, "f.txt").is_some());
         assert!(contained_path(&tmp, "../f.txt").is_none());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// M4 residuals item 4b (handed off): engine-tree reads must not
+    /// follow symlinks — a plant is a read primitive through the eval/
+    /// apply preview legs even when `contained_path` canonicalizes (an
+    /// in-tree link canonicalizes INSIDE the tree — accepted by a
+    /// path-only check — yet makes the preview read another file's bytes
+    /// under the edit's name).
+    #[test]
+    fn engine_source_reads_refuse_symlink_plants_and_victims_stay_intact() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rsi-live-nofollow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tree = tmp.join("engine");
+        fs::create_dir_all(&tree).expect("tree");
+        // Victims + the legitimate shape.
+        let victim = tmp.join("victim-outside.txt");
+        fs::write(&victim, b"VICTIM").expect("victim");
+        let real = tree.join("real.py");
+        fs::write(&real, b"print('ok')").expect("real source");
+        // Plant 1: in-tree symlink (the canonicalize-accepted case).
+        let link_inside = tree.join("link-inside.py");
+        std::os::unix::fs::symlink(&real, &link_inside).expect("plant inside");
+        // Plant 2: escaping symlink.
+        let link_outside = tree.join("link-outside.py");
+        std::os::unix::fs::symlink(&victim, &link_outside).expect("plant outside");
+        // Plant 3: dangling symlink.
+        let link_dangling = tree.join("link-dangling.py");
+        std::os::unix::fs::symlink(tmp.join("gone.py"), &link_dangling).expect("plant dangling");
+        // Plant 4: oversized regular file (cap refusal, not a symlink).
+        let big = tree.join("big.py");
+        fs::write(&big, vec![b'x'; 9 * 1024 * 1024]).expect("big file");
+
+        // Legitimate read unchanged — bytes exact.
+        assert_eq!(
+            read_engine_source_no_follow(&real).expect("regular read"),
+            "print('ok')"
+        );
+        // Every plant refused; both victims byte-intact.
+        assert!(read_engine_source_no_follow(&link_inside).is_err());
+        assert!(read_engine_source_no_follow(&link_outside).is_err());
+        assert!(read_engine_source_no_follow(&link_dangling).is_err());
+        assert!(read_engine_source_no_follow(&big).is_err());
+        assert_eq!(fs::read(&victim).expect("victim intact"), b"VICTIM");
+        assert_eq!(fs::read(&real).expect("victim intact"), b"print('ok')");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

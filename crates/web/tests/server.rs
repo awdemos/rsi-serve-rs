@@ -37,6 +37,8 @@ impl TestServer {
             port,
             token: config.token,
             board_path: config.board_path,
+            runs_root: config.runs_root,
+            remote_clusters: config.remote_clusters,
         };
         let (shutdown, rx) = tokio::sync::oneshot::channel();
         let handle = std::thread::spawn(move || {
@@ -96,6 +98,8 @@ fn test_config() -> WebConfig {
         port: 0,
         token: TOKEN.to_owned(),
         board_path: std::path::PathBuf::from("runs/latest/shared_board.json"),
+        runs_root: None,
+        remote_clusters: Vec::new(),
     }
 }
 

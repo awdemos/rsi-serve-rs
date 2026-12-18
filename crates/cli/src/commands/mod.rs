@@ -23,6 +23,7 @@ use rsi_runtime::{KillSignal, accelerator_lock_path, os_kill};
 
 pub mod ablation;
 pub mod add_agent;
+pub mod bootwire;
 pub mod demo;
 pub mod doctor;
 pub mod evolve;
