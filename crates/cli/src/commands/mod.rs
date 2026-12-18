@@ -20,6 +20,7 @@ use rsi_runtime::{KillSignal, accelerator_lock_path, os_kill};
 
 pub mod demo;
 pub mod doctor;
+pub mod evolve;
 pub mod live;
 pub mod start;
 
@@ -32,10 +33,6 @@ fn not_implemented(command: &str) -> ExitCode {
 
 pub fn web() -> ExitCode {
     not_implemented("web")
-}
-
-pub fn evolve() -> ExitCode {
-    not_implemented("evolve")
 }
 
 pub fn prepare_engine() -> ExitCode {

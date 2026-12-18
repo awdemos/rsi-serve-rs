@@ -1269,6 +1269,7 @@ dependencies = [
  "anyhow",
  "clap",
  "rsi-board",
+ "rsi-evolution",
  "rsi-governance",
  "rsi-llm",
  "rsi-parity",

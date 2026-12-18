@@ -113,10 +113,19 @@ pub fn py_float_repr(x: f64) -> String {
 /// value half-to-even, matching CPython (probe-verified: 0.125→0.12,
 /// 2.675→2.67, 12.345→12.35).
 pub fn py_round2(x: f64) -> f64 {
+    py_round(x, 2)
+}
+
+/// Python `round(x, places)` for finite `x` (M3 T6 — the outer-loop
+/// trajectory summary rounds at 2/3/4 places, outer_evolution.py:59, :79,
+/// :80). `{:.n}` rounds the exact binary value half-to-even, matching
+/// CPython (probe-verified incl. exact binary ties: 0.125→0.12,
+/// 0.375→0.38, 0.03125→0.031, 2.00005→2.0, 1.00005→1.0001).
+pub fn py_round(x: f64, places: usize) -> f64 {
     if !x.is_finite() {
         return x;
     }
-    format!("{:.2}", x).parse().unwrap_or(x)
+    format!("{:.*}", places, x).parse().unwrap_or(x)
 }
 
 /// Python `json.dumps(..., ensure_ascii=False)` string escaping: escape
