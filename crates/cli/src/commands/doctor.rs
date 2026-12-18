@@ -584,7 +584,7 @@ fn build_recommended_commands(
         live_rsi_monitor: "cargo run -q -p rsi-serve -- tui --once".to_string(),
         live_rsi_stop: "cargo run -q -p rsi-serve -- stop".to_string(),
         ablation_3way: format!(
-            "python3 engines/run_3way_ablation.py --scenario {sample_scenario} \
+            "cargo run -q -p rsi-serve -- ablation --scenario {sample_scenario} \
              --model-path {model_arg} --output-json runs/ablation_result.json"
         ),
     }

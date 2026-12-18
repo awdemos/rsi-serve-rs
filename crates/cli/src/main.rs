@@ -8,7 +8,8 @@ mod commands;
 mod doctor_report;
 
 use commands::{
-    StopArgs, TuiArgs, demo::DemoArgs, doctor::DoctorArgs, evolve::EvolveArgs, start::StartArgs,
+    StopArgs, TuiArgs, ablation::AblationArgs, add_agent::AddAgentArgs, demo::DemoArgs,
+    doctor::DoctorArgs, evolve::EvolveArgs, prepare_engine::PrepareEngineArgs, start::StartArgs,
     web::WebArgs,
 };
 
@@ -39,11 +40,13 @@ enum Command {
     Stop(StopArgs),
     /// Run outer-loop distillation on a finished run
     Evolve(EvolveArgs),
-    /// Snapshot and prepare the serving engine
-    PrepareEngine,
-    /// Add an agent to the team roster
-    AddAgent,
-    /// Replay a recorded run
+    /// Run the 3-way controlled lossless ablation (Track B, T16)
+    Ablation(AblationArgs),
+    /// Clone & patch an RSI-adapted hot-swap base engine (sglang/vllm/vllm-ascend)
+    PrepareEngine(PrepareEngineArgs),
+    /// Hot-plug a specialist agent via the control-inbox file queue
+    AddAgent(AddAgentArgs),
+    /// Replay a recorded run (stub — not an upstream subcommand, run.py:609-620)
     Replay,
 }
 
@@ -57,8 +60,9 @@ fn main() -> ExitCode {
         Command::Start(args) => commands::start::run(args),
         Command::Stop(args) => commands::stop(args),
         Command::Evolve(args) => commands::evolve::run(args),
-        Command::PrepareEngine => commands::prepare_engine(),
-        Command::AddAgent => commands::add_agent(),
+        Command::Ablation(args) => commands::ablation::run(args),
+        Command::PrepareEngine(args) => commands::prepare_engine::run(args),
+        Command::AddAgent(args) => commands::add_agent::run(args),
         Command::Replay => commands::replay(),
     }
 }

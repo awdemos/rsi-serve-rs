@@ -182,17 +182,28 @@ pub fn preflight_core(
 // 2. live measurements — real benchmarks through the seam, real restarts
 // ---------------------------------------------------------------------------
 
-/// [`EngineLifecycle`] is not `Send` because its kill hook is a
-/// `Box<dyn FnMut>` without a Send bound. The PRODUCTION default is a
-/// stateless function (the ownership module's kill wrapper, no captures)
-/// and lifecycle test overrides never leave their own thread; the
-/// controller owns exactly ONE lifecycle and every access goes through the
-/// Mutex below, so no unsynchronised cross-thread access is possible.
+/// Safe newtype over [`EngineLifecycle`] — the controller owns exactly ONE
+/// lifecycle and every access goes through the `Arc<Mutex<..>>` below.
+///
+/// M4 T18 ruling (was: `unsafe impl Send`): the wrapper was only needed
+/// because `EngineLifecycle::kill` was a `Box<dyn FnMut>` without a `Send`
+/// bound. The bound now lives on the field itself (lifecycle.rs, M4 T18),
+/// so `EngineLifecycle` is `Send` structurally and the unsafe is gone.
+/// The review's "never moved across threads" invariant was in any case not
+/// true — `LiveEngineAdapter: EngineAdapter: Send + Sync` is handed to the
+/// scheduler, which `tokio::spawn`s it (scheduler.rs:216-221, :339-347) —
+/// and was sound only because the production hook is the stateless
+/// `os_kill`. Soundness is now enforced by the type system, not by a claim.
 pub struct SendLifecycle(EngineLifecycle);
 
-// SAFETY: see doc comment — stateless default kill hook, single owner,
-// all accesses Mutex-guarded.
-unsafe impl Send for SendLifecycle {}
+// Compile-time soundness assertion (M4 T18): if a future field makes
+// `EngineLifecycle` !Send again, this fails to compile instead of silently
+// re-introducing UB via an unsafe impl.
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<EngineLifecycle>();
+    assert_send::<SendLifecycle>();
+};
 
 /// Production [`TransactionMeasurements`]: every speed measurement runs the
 /// T7a benchmark helpers over the real [`InferenceSeam`] (the golden state's

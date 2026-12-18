@@ -172,8 +172,9 @@ pub enum EvolveError {
     /// T4/T5 KB failure propagates loudly (incl. `OverridesTooDeep`,
     /// `SymlinkRefused`, caps) — never swallowed (T5 binding note).
     Kb(KbError),
-    /// `--llm-audit` requested but no [`AuditorLlm`] is wired (the Rust
-    /// port has no client yet; upstream would build one from env).
+    /// `--llm-audit` requested but no [`AuditorLlm`] was injected (the
+    /// `evolve` CLI always injects one behind the flag — M4 T7 — so this
+    /// is the seam-level guard for other embedders).
     AuditorUnavailable(String),
     /// A wired [`AuditorLlm`] failed.
     AuditorFailure(String),
@@ -364,8 +365,9 @@ impl MonotonicAnchor {
 
 /// Seam for the configured Auditor LLM (upstream
 /// `OpenAICompatibleLLMClient.chat_json_with_stats`, outer_evolution.py:19,
-/// :146-155). The Rust port ships no client yet: the CLI fails loudly with
-/// [`EvolveError::AuditorUnavailable`] until a caller wires one. An
+/// :146-155). The `evolve` CLI wires the `rsi-llm` client behind this seam
+/// (M4 T7); the refusal [`EvolveError::AuditorUnavailable`] remains for
+/// callers that request an LLM audit without injecting one. An
 /// implementation must pin [`AUDITOR_TEMPERATURE`] / [`AUDITOR_MAX_TOKENS`]
 /// and return the proposal as a JSON value (upstream stores the parsed
 /// reply dict).
@@ -887,7 +889,8 @@ pub struct OuterAuditOptions {
     /// `--llm-audit` (outer_evolution.py:166): require a wired
     /// [`AuditorLlm`] (loud refusal otherwise).
     pub llm_audit: bool,
-    /// The wired auditor (None in the Rust port today).
+    /// The wired auditor (the `evolve` CLI injects the `rsi-llm` client
+    /// behind `--llm-audit`, M4 T7; `None` otherwise).
     pub auditor: Option<Arc<dyn AuditorLlm>>,
     /// Role for the KB context view (default `""` — scenario-wide: every
     /// adopted recipe + unattributed negatives, skills_kb.py:72-74).
