@@ -81,8 +81,14 @@ pub struct SharedBoard {
     /// this unbounded): the persisted window is capped at the last 500
     /// entries (`ACCEPTED_LEDGER_CAP` in `live.rs`) — `accepted_count` stays
     /// exact and full history remains in the append-only `journal.jsonl`.
+    /// Rows are untrusted engine/LLM-derived text: `live.rs` sanitizes +
+    /// caps every string field at the write seam (M4 T20, §6.6-12), and
+    /// team composition re-sanitizes at the prompt boundary.
     #[serde(default)]
     pub accepted_ledger: Vec<LedgerEntry>,
+    /// Recent rejects (last 30). Same untrusted-input treatment as
+    /// [`SharedBoard::accepted_ledger`] (M4 T20): `reject_reason` and the
+    /// identity/mode fields are sanitized + capped in `live.rs`.
     #[serde(default)]
     pub rejected_recent: Vec<RejectedEntry>,
     #[serde(default)]
