@@ -693,3 +693,47 @@ fn current_git_head_matches_short_rev_parse() {
     let missing = HotSwapState::new(fx.join("nope"), "sglang");
     assert_eq!(missing.current_git_head(), "");
 }
+
+// ---------------------------------------------------------------------------
+// M3 residual risk (fixes-compare-outer.md out-of-scope list — hotswap.rs
+// snapshot writes): the accepted-snapshot sinks in the engine tree must
+// never follow a planted symlink. The engine tree is the hostile surface
+// `resolve_engine_rel` already contains caller-supplied paths for; the
+// fixed-name snapshot sinks must carry the same guarantee (HARDENED
+// precedent: workspace::write_no_follow).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn commit_accepted_refuses_planted_snapshot_symlink_and_victim_intact() {
+    let _env = env_lock();
+    let fx = fixture("planted-snapshot");
+
+    // Victim + plant at the launch-snapshot sink.
+    let victim = fx.join("victim.json");
+    write(&victim, "PRECIOUS");
+    std::os::unix::fs::symlink(&victim, fx.join("orsi_accepted_launch.json")).unwrap();
+
+    let state = state_for(&fx);
+    let req = launch_req();
+    let err = state
+        .commit_accepted(&req, 111.0)
+        .expect_err("a planted snapshot symlink must be refused, not written through");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("symlink"),
+        "typed refusal must say symlink: {msg}"
+    );
+
+    // Victim byte-intact, HEAD unmoved (nothing committed), and the
+    // stage-snapshot sink never got created (the refusal lands first).
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "PRECIOUS");
+    assert_eq!(
+        git(&fx.root, &["rev-parse", "HEAD"]).trim(),
+        fx.base,
+        "HEAD must not move on a refused commit"
+    );
+    assert!(
+        !fx.join("orsi_accepted_stage_overrides.json").exists(),
+        "stage snapshot must never be written after the refusal"
+    );
+}

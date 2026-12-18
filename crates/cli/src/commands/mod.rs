@@ -91,6 +91,15 @@ pub(crate) mod sys {
     pub const EPERM: i32 = 1;
     pub const ESRCH: i32 = 3;
     pub const EWOULDBLOCK: i32 = 11;
+    /// `open(2)` status flags (stable Linux ABI values — same stance as the
+    /// flock/kill constants above). `O_NOFOLLOW` makes the open itself fail
+    /// with `ELOOP` on a symlinked final component; `O_NONBLOCK` keeps a
+    /// planted FIFO from blocking the open (the fstat regular-file check
+    /// then refuses it). Same pair as `rsi-web`'s `board::open_no_follow`
+    /// (M3 adv-review M-3), declared here because the cli crate carries no
+    /// libc dependency.
+    pub const O_NONBLOCK: i32 = 0o4000;
+    pub const O_NOFOLLOW: i32 = 0o400000;
     /// `struct pollfd` (Linux ABI: `int fd; short events; short revents`).
     #[repr(C)]
     pub struct PollFd {
@@ -165,6 +174,119 @@ pub(crate) fn write_no_follow(path: &Path, data: &[u8]) -> io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+// ---------------------------------------------------------------------------
+// Symlink-resistant run-dir / TMPDIR reads (M3 residual-risk closure)
+// ---------------------------------------------------------------------------
+// The M-2 sweep hardened every cli WRITE sink but left the read legs listed
+// in fixes-web-cli.md: the stop path's pidfile read and the controller-side
+// config/board reads followed symlinks (and buffered uncapped). These are
+// the read-side mirrors of the same HARDENED precedent — `rsi-web`'s
+// `board::open_no_follow` (M3 adv-review M-3): one `O_NOFOLLOW|O_NONBLOCK`
+// open (planted symlink => ELOOP, planted FIFO cannot block), then `fstat`
+// ON THE OPENED FD (`File::metadata`) so the regular-file and cap checks
+// apply atomically to the inode we actually hold. Local ports for the same
+// zero-new-deps reason as `write_no_follow` (cli carries no libc).
+
+/// Read `path` as UTF-8 without ever following a symlink at the final
+/// component, refusing anything over `cap` bytes. Typed refusals:
+/// `InvalidInput` for a symlinked (incl. dangling) or non-regular file,
+/// `InvalidData` for oversize / non-UTF-8, `NotFound` passes through so
+/// callers keep their "absent => skip" semantics. Diagnostics carry the
+/// path only — never file content. Regular files read byte-identically to
+/// `fs::read_to_string` up to the cap.
+pub(crate) fn read_text_no_follow(path: &Path, cap: u64) -> io::Result<String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Friendly typed refusal for the common plant (diagnostics quality);
+    // atomicity comes from O_NOFOLLOW at open time, not from this check.
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to read {}: path is a symlink", path.display()),
+        ));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(sys::O_NOFOLLOW | sys::O_NONBLOCK)
+        .open(path)?;
+    // fstat on the opened fd: type + size are the inode we hold, so a
+    // swap between stat and read can never redirect or outgrow the check.
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to read {}: not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "refusing to read {}: {} bytes exceeds the {cap}-byte cap",
+                path.display(),
+                meta.len()
+            ),
+        ));
+    }
+    let mut buf = Vec::new();
+    // cap + 1 so a file that grew past the cap during the read is refused
+    // instead of silently truncated (same growth guard as web's board read).
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, cap + 1), &mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "refusing to read {}: grew past the {cap}-byte cap",
+                path.display()
+            ),
+        ));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing to read {}: not valid UTF-8", path.display()),
+        )
+    })
+}
+
+/// Open the accelerator-lock (or any flock-probe target) at `path`
+/// append-style without ever following a symlink at the final component.
+/// Regular-file behavior is byte-identical to the old
+/// `OpenOptions::new().append(true)[.create(true)]` open (no truncation,
+/// upstream `a+` parity run.py:64); a planted symlink — or a planted
+/// non-regular file — is a typed `InvalidInput` refusal instead of
+/// aliasing the flock onto an arbitrary inode (same-user availability) or
+/// blocking the open on a FIFO. `create` mirrors the old `.create(true)`
+/// flag; it never replaces an existing plant.
+pub(crate) fn open_lock_append_no_follow(path: &Path, create: bool) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to open {}: path is a symlink", path.display()),
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.append(true);
+    if create {
+        opts.create(true);
+    }
+    let file = opts
+        .custom_flags(sys::O_NOFOLLOW | sys::O_NONBLOCK)
+        .open(path)?;
+    // fstat on the opened fd (FIFO/device plants refused without blocking).
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to open {}: not a regular file", path.display()),
+        ));
+    }
+    Ok(file)
 }
 
 // ---------------------------------------------------------------------------
@@ -311,6 +433,8 @@ fn stop_execute(args: &StopArgs) -> Result<()> {
     stop_execute_with_proc_root(args, Path::new("/proc"))
 }
 
+const PIDFILE_READ_CAP: u64 = 64;
+
 fn stop_execute_with_proc_root(args: &StopArgs, proc_root: &Path) -> Result<()> {
     let board_fp = resolve_board_file(if args.run_dir.is_empty() {
         None
@@ -325,11 +449,22 @@ fn stop_execute_with_proc_root(args: &StopArgs, proc_root: &Path) -> Result<()> 
     let mut signaled: Vec<(String, u32, PathBuf)> = Vec::new();
     for (label, fname) in [("daemon", "daemon.pid"), ("web observatory", "web.pid")] {
         let pid_fp = run_dir.join(fname);
-        if !pid_fp.is_file() {
-            continue;
-        }
-        let raw = std::fs::read_to_string(&pid_fp)
-            .with_context(|| format!("failed to read {}", pid_fp.display()))?;
+        // M3 residual (fixes-web-cli.md stop leg): the pidfile READ must
+        // never follow a planted symlink — a hostile shared run dir points
+        // `daemon.pid`/`web.pid` at an arbitrary file. Upstream cmd_stop
+        // (run.py:467-518) reads the pidfile plainly; the repo's HARDENED
+        // precedent (M-2 write leg + web `board::open_no_follow`) governs
+        // here: one O_NOFOLLOW|O_NONBLOCK open + fstat, typed refusal,
+        // capped read. Absent stays "skip" (the old `!is_file()` gate);
+        // every hostile plant fails closed. For regular files the
+        // '<pid>\n' bytes and the whole reap flow below are unchanged.
+        let raw = match read_text_no_follow(&pid_fp, PIDFILE_READ_CAP) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to read {}", pid_fp.display()));
+            }
+        };
         let raw = raw.trim();
         // Non-numeric pidfile: unlinked silently (upstream :476-478).
         if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
@@ -392,24 +527,42 @@ fn stop_execute_with_proc_root(args: &StopArgs, proc_root: &Path) -> Result<()> 
         }
         // Verify the pod accelerator lease is released before returning so
         // an immediate restart never races (upstream :503-513).
+        // M3 residual (TMPDIR lock probes): upstream opens the lock plainly,
+        // but a planted TMPDIR symlink would alias the lease probe onto an
+        // arbitrary inode — HARDENED precedent (open_lock_append_no_follow)
+        // refuses it fail-closed. An ABSENT lock still skips the wait (the
+        // old `is_file()` gate); regular-file probing is unchanged.
         let lock_fp = accelerator_lock_path();
-        if lock_fp.is_file() {
-            let lock_deadline = Instant::now() + Duration::from_secs(15);
-            while Instant::now() < lock_deadline {
-                let lf = std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&lock_fp)
-                    .with_context(|| format!("failed to open {}", lock_fp.display()))?;
-                // SAFETY: `flock(2)` probe; EWOULDBLOCK => still held.
-                let rc = unsafe { sys::flock(lf.as_raw_fd(), sys::LOCK_EX | sys::LOCK_NB) };
-                if rc == 0 {
-                    // SAFETY: release the probe lock immediately (LOCK_UN),
-                    // mirroring upstream's `flock(lf, LOCK_UN)`.
-                    unsafe { sys::flock(lf.as_raw_fd(), sys::LOCK_UN) };
-                    break;
+        match std::fs::symlink_metadata(&lock_fp) {
+            Err(_) => {}
+            Ok(meta) if meta.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "refusing to verify accelerator lease {}: path is a symlink",
+                    lock_fp.display()
+                );
+            }
+            Ok(meta) if meta.is_file() => {
+                let lock_deadline = Instant::now() + Duration::from_secs(15);
+                while Instant::now() < lock_deadline {
+                    let lf = open_lock_append_no_follow(&lock_fp, false)
+                        .with_context(|| format!("failed to open {}", lock_fp.display()))?;
+                    // SAFETY: `flock(2)` probe; EWOULDBLOCK => still held.
+                    let rc = unsafe { sys::flock(lf.as_raw_fd(), sys::LOCK_EX | sys::LOCK_NB) };
+                    if rc == 0 {
+                        // SAFETY: release the probe lock immediately (LOCK_UN),
+                        // mirroring upstream's `flock(lf, LOCK_UN)`.
+                        unsafe { sys::flock(lf.as_raw_fd(), sys::LOCK_UN) };
+                        break;
+                    }
+                    drop(lf);
+                    std::thread::sleep(Duration::from_millis(200));
                 }
-                drop(lf);
-                std::thread::sleep(Duration::from_millis(200));
+            }
+            Ok(_) => {
+                anyhow::bail!(
+                    "refusing to verify accelerator lease {}: not a regular file",
+                    lock_fp.display()
+                );
             }
         }
         for (_, pid, pid_fp) in &signaled {
@@ -986,5 +1139,184 @@ mod tests {
         assert_eq!(poll_stdin_key(fd, timeout), KeyPoll::Key(b'q'));
         assert_eq!(poll_stdin_key(fd, timeout), KeyPoll::Eof);
         let _ = std::fs::remove_file(&path);
+    }
+
+    // -----------------------------------------------------------------------
+    // M3 residual risks (fixes-web-cli.md "reviewed, not changed" list) —
+    // hostile plants must be REFUSED, victims stay byte-intact.
+    // -----------------------------------------------------------------------
+
+    fn fresh_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "rsi-m4res-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    /// The stop path's pidfile READ leg must never follow a planted
+    /// symlink (hostile shared run dir points `daemon.pid`/`web.pid` at an
+    /// arbitrary file). Fail-closed typed refusal; the link and the victim
+    /// stay untouched. Upstream cmd_stop (run.py:467-518) reads plainly —
+    /// the repo's HARDENED precedent (M-2 write leg, web `open_no_follow`)
+    /// governs here.
+    #[test]
+    fn stop_refuses_symlinked_pidfile_and_victim_intact() {
+        let root = fresh_root("stop-link");
+        let run_dir = root.join("runs").join("r1");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let args = StopArgs {
+            run_dir: run_dir.to_str().unwrap().to_string(),
+        };
+        let proc = root.join("proc");
+
+        // Plant 1: daemon.pid -> victim whose text parses as a live pid.
+        // Pre-fix: the read follows the link, "4242" is dead in the fake
+        // proc tree => stale-unlinked (the LINK vanishes) and stop SUCCEEDS.
+        let victim = root.join("victim");
+        std::fs::write(&victim, b"4242\n").unwrap();
+        std::os::unix::fs::symlink(&victim, run_dir.join("daemon.pid")).unwrap();
+
+        let err = stop_execute_with_proc_root(&args, &proc).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("symlink"),
+            "must refuse the planted link: {msg}"
+        );
+        let meta = std::fs::symlink_metadata(run_dir.join("daemon.pid")).unwrap();
+        assert!(
+            meta.file_type().is_symlink(),
+            "refusal must not remove or replace the plant"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"4242\n", "victim intact");
+
+        // Plant 2: dangling link. Pre-fix: `!is_file()` skipped it silently
+        // ("absent") and stop succeeded; post-fix it is refused like any link.
+        std::fs::remove_file(run_dir.join("daemon.pid")).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere"), run_dir.join("daemon.pid")).unwrap();
+        let err = stop_execute_with_proc_root(&args, &proc).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("symlink"),
+            "dangling plant must be refused too"
+        );
+        assert!(root.join("nowhere").symlink_metadata().is_err());
+
+        // Plant 3: the web.pid leg of the same loop refuses identically.
+        std::fs::remove_file(run_dir.join("daemon.pid")).unwrap();
+        std::fs::write(run_dir.join("daemon.pid"), b"4242\n").unwrap();
+        std::os::unix::fs::symlink(&victim, run_dir.join("web.pid")).unwrap();
+        let err = stop_execute_with_proc_root(&args, &proc).unwrap_err();
+        assert!(format!("{err:#}").contains("symlink"));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"4242\n");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The no-follow text read primitive: regular files read exactly
+    /// (byte-identical, capped), symlinked and dangling plants are refused
+    /// with a typed error, oversize is refused, and a planted non-regular
+    /// file never gets read through.
+    #[test]
+    fn read_text_no_follow_regular_refusals_and_cap() {
+        let root = fresh_root("readnf");
+        let p = root.join("f");
+
+        // Regular: exact bytes, cap not reached.
+        std::fs::write(&p, b"12345\n").unwrap();
+        assert_eq!(read_text_no_follow(&p, 64).unwrap(), "12345\n");
+
+        // Cap boundary: len > cap refused; len == cap accepted.
+        std::fs::write(&p, b"12345").unwrap();
+        let err = read_text_no_follow(&p, 4).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(read_text_no_follow(&p, 5).unwrap(), "12345");
+
+        // Symlinked plant: refused, link + victim untouched.
+        let victim = root.join("victim");
+        std::fs::write(&victim, b"PRECIOUS").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let err = read_text_no_follow(&link, 64).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("symlink"));
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"PRECIOUS");
+
+        // Dangling symlink: refused (can only be an attack or a bug).
+        let dangling = root.join("dangling");
+        std::os::unix::fs::symlink(root.join("nowhere"), &dangling).unwrap();
+        assert!(read_text_no_follow(&dangling, 64).is_err());
+
+        // Absent: NotFound (callers keep their "absent => skip" semantics).
+        assert_eq!(
+            read_text_no_follow(&root.join("absent"), 64)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The no-follow append-open used by every accelerator-lock leg:
+    /// regular files open append-style WITHOUT truncating (lease byte
+    /// layout preserved), absent + create behaves like the old
+    /// append+create, and a planted symlink is refused instead of
+    /// aliasing the flock onto an arbitrary inode.
+    #[test]
+    fn open_lock_append_no_follow_refuses_planted_symlink() {
+        use std::io::Write;
+        let root = fresh_root("locknf");
+        let p = root.join("lock");
+
+        // Absent: no-create => NotFound; create => regular file.
+        assert_eq!(
+            open_lock_append_no_follow(&p, false).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let f = open_lock_append_no_follow(&p, true).unwrap();
+        drop(f);
+        assert!(std::fs::symlink_metadata(&p).unwrap().is_file());
+
+        // Append semantics preserved: an existing lock file is NEVER
+        // truncated by the open (upstream `a+` parity, run.py:64).
+        std::fs::write(&p, b"KEEP\n").unwrap();
+        drop(open_lock_append_no_follow(&p, false).unwrap());
+        assert_eq!(std::fs::read(&p).unwrap(), b"KEEP\n");
+        let mut f = open_lock_append_no_follow(&p, false).unwrap();
+        f.write_all(b"MORE\n").unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&p).unwrap(), b"KEEP\nMORE\n");
+
+        // Planted symlink: refused; link + victim untouched.
+        let victim = root.join("victim");
+        std::fs::write(&victim, b"PRECIOUS").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let err = open_lock_append_no_follow(&link, false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("symlink"));
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"PRECIOUS");
+        // Even with create=true a planted link is refused (never replaced).
+        assert!(open_lock_append_no_follow(&link, true).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
