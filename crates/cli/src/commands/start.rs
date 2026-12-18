@@ -116,9 +116,12 @@ pub struct StartArgs {
     #[arg(long)]
     pub engine_src: Option<String>,
 
-    /// Golden reference pack for the boot-time lossless gate — REQUIRED for
-    /// the live flow (server-side golden tokenization is deferred; see
-    /// crates/runtime/src/golden.rs).
+    /// Golden reference pack for the boot-time lossless gate — OPTIONAL
+    /// since M4 T8: without it the live boot server-tokenizes the golden
+    /// prompts from `--model` and self-calibrates a fresh anchored pack
+    /// (evaluation.py:367; crates/runtime/src/golden_tokenize.rs). A
+    /// frozen pack remains the only way to gate against a calibrated
+    /// reference (no recalibration).
     #[arg(long)]
     pub reference_pack: Option<PathBuf>,
 

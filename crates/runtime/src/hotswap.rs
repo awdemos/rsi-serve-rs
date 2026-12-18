@@ -987,8 +987,8 @@ impl<'a> GoldenGate<'a> {
     /// recalibrates). Without: two golden passes + stability filter + TF
     /// self-calibration, then the pack is SAVED (with its sidecar anchor)
     /// under `run_dir`. `state` must carry pre-filled `inputs` on the
-    /// fresh-lock path (`_tokenize_golden_texts_via_server` is deferred;
-    /// callers supply tokenized inputs).
+    /// fresh-lock path — M4 T8: [`crate::golden_tokenize`] supplies them
+    /// (server-side tokenization; boot wiring: cli `live.rs`).
     ///
     /// `anchor_dir` (M3 integration): `Some(dir)` delegates to
     /// [`lock_verified_golden_reference_anchored`] — the out-of-band pin
