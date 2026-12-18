@@ -1306,6 +1306,7 @@ name = "rsi-web"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "libc",
  "rsi-board",
  "serde_json",
  "tokio",

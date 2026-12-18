@@ -32,12 +32,16 @@
 //!   text, no parser detail (serde messages carry line/column and input
 //!   fragments — neither reaches the client).
 //! - The final board path component must be a regular file: a symlink
-//!   planted there (hostile shared run dir) is refused, mirroring
-//!   `board::store::refuse_symlink` on the write side. A symlinked *parent*
-//!   (the `runs/latest` pattern) is legitimate and works.
+//!   planted there (hostile shared run dir) is refused — ATOMICALLY, via
+//!   an `O_NOFOLLOW` open + `fstat` on the opened fd (M3 adv-review M-3:
+//!   the old `symlink_metadata` + `File::open` pair was a TOCTOU — a swap
+//!   between the two served the link target). A symlinked *parent* (the
+//!   `runs/latest` pattern) is legitimate and works: `O_NOFOLLOW` only
+//!   governs the final component.
 
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use axum::http::{StatusCode, header};
@@ -89,21 +93,51 @@ impl std::error::Error for BoardError {}
 /// Read `path` as a typed [`SharedBoard`], capped at `cap` bytes.
 ///
 /// Refusal order: symlink/non-regular/absent → [`BoardError::Unavailable`];
-/// `stat` over cap → [`BoardError::TooLarge`]; `take(cap + 1)` read over cap
-/// (file grew mid-read) → [`BoardError::TooLarge`]; non-UTF-8 or schema
-/// mismatch → [`BoardError::Malformed`].
+/// `fstat` on the opened fd over cap → [`BoardError::TooLarge`];
+/// `take(cap + 1)` read over cap (file grew mid-read) →
+/// [`BoardError::TooLarge`]; non-UTF-8 or schema mismatch →
+/// [`BoardError::Malformed`].
 pub fn read_board_capped(path: &Path, cap: u64) -> Result<SharedBoard, BoardError> {
-    // `symlink_metadata` does not follow the final link: a planted symlink
-    // is detectable before any open. Symlinked parent directories (the
-    // `runs/latest` pattern) are resolved by the OS and are fine.
-    let meta = fs::symlink_metadata(path).map_err(|_| BoardError::Unavailable)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    read_board_capped_with(path, cap, open_no_follow)
+}
+
+/// Open `path` for reading without ever following a symlink at the final
+/// component (M3 adv-review M-3): `O_NOFOLLOW` makes a planted symlink
+/// fail the open itself (`ELOOP`) instead of redirecting a second, racy
+/// path lookup — the refusal and the open are one atomic operation.
+/// `O_NONBLOCK` keeps a planted FIFO from blocking the open (the regular-
+/// file `fstat` check below then refuses it); it is a no-op for regular
+/// files. Symlinked *parent* directories (the `runs/latest` pattern)
+/// still resolve — the flags govern the final component only. `libc` is
+/// the pre-existing workspace dep (same edge `rsi-runtime` carries).
+pub fn open_no_follow(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// [`read_board_capped`] with an injectable open — the seam the TOCTOU
+/// test drives (plant the race between the size check and the open; with
+/// `open_no_follow` the swap can only make the open fail). Production
+/// callers use [`read_board_capped`].
+pub fn read_board_capped_with(
+    path: &Path,
+    cap: u64,
+    open: impl Fn(&Path) -> std::io::Result<fs::File>,
+) -> Result<SharedBoard, BoardError> {
+    // One atomic lookup: O_NOFOLLOW open (planted symlink => ELOOP), then
+    // `fstat` ON THE OPENED FD — the regular-file and size checks apply to
+    // the inode we actually hold, closing both the symlink TOCTOU and the
+    // stat/open size race (M3 adv-review M-3).
+    let mut file = open(path).map_err(|_| BoardError::Unavailable)?;
+    let meta = file.metadata().map_err(|_| BoardError::Unavailable)?;
+    if !meta.is_file() {
         return Err(BoardError::Unavailable);
     }
     if meta.len() > cap {
         return Err(BoardError::TooLarge);
     }
-    let mut file = fs::File::open(path).map_err(|_| BoardError::Unavailable)?;
     let mut buf = Vec::new();
     // cap + 1 so a file that grew past the cap during the read is refused
     // instead of being silently truncated into a partial board.
@@ -268,5 +302,62 @@ mod tests {
             "typed round-trip drifted from the golden fixture"
         );
         assert_eq!(got.as_object().unwrap().len(), 35);
+    }
+
+    // -----------------------------------------------------------------------
+    // M3 adv-review M-3: the symlink refusal must be ATOMIC with the open.
+    // `symlink_metadata` + `File::open` is a TOCTOU — a hostile process with
+    // run-dir write access swaps a regular board for a symlink between the
+    // two and the read serves the target. The fix opens with O_NOFOLLOW and
+    // fstats the opened fd, so the swap can only make the open fail.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn race_swapped_symlink_is_refused_and_victim_never_served() {
+        // Injectable-open seam: the opener performs the exact race — remove
+        // the regular board, plant a symlink to a victim, then open. With
+        // O_NOFOLLOW the open fails (ELOOP) and nothing is served.
+        let path = tmpfile("racelink");
+        let victim = path.with_file_name("victim.json");
+        fs::write(&victim, br#"{"status":"running","model_name":"victim"}"#).unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/board_golden.json");
+        fs::copy(&fixture, &path).unwrap();
+        let res = read_board_capped_with(&path, MAX_SERVED_BODY, |p| {
+            fs::remove_file(p).unwrap();
+            std::os::unix::fs::symlink(&victim, p).unwrap();
+            open_no_follow(p)
+        });
+        assert_eq!(res.unwrap_err(), BoardError::Unavailable);
+        assert_eq!(
+            fs::read(&victim).unwrap(),
+            br#"{"status":"running","model_name":"victim"}"#,
+            "race-swapped symlink target must never be served"
+        );
+        fs::remove_file(&victim).ok();
+        fs::remove_file(&path).ok();
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn fifo_board_is_refused_without_blocking() {
+        // A planted FIFO must not hang the open: O_NONBLOCK returns
+        // immediately and the fstat regular-file check refuses it (the old
+        // pre-open stat check refused it too — pin the no-hang property).
+        let path = tmpfile("fifo");
+        // SAFETY: libc::mkfifo is a thin syscall wrapper; failures surface
+        // via errno and assert below.
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o644) }, 0, "mkfifo");
+        let started = std::time::Instant::now();
+        let res = read_board_capped(&path, MAX_SERVED_BODY);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "open must not block on a planted FIFO"
+        );
+        assert_eq!(res.unwrap_err(), BoardError::Unavailable);
+        fs::remove_file(&path).ok();
+        fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }

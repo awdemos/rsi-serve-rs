@@ -95,6 +95,71 @@ pub(crate) mod sys {
 }
 
 // ---------------------------------------------------------------------------
+// Symlink-resistant run-dir writes (M3 adv-review M-2)
+// ---------------------------------------------------------------------------
+
+/// Write `data` to `path` without ever following a symlink at the final
+/// component — a hostile shared run dir can plant `web.pid`/`daemon.pid`
+/// as a symlink and turn a plain `fs::write` into an arbitrary-file
+/// truncate/write primitive. Local port of `rsi_runtime::workspace::
+/// write_no_follow` (that helper is `pub(crate)` there; the cli crate
+/// keeps zero new deps, mirroring the `sys` module's self-declared
+/// syscalls): refuse a symlink at the target, write via an `O_EXCL` tmp in
+/// the same directory (stale residue unlinked once, a re-planted symlink
+/// can only make the retry fail with `EEXIST` — never redirect), `fsync`,
+/// `rename` over the target, best-effort parent `fsync`. Tmp is removed on
+/// any failure. Regular-file behavior (create, overwrite) is unchanged —
+/// the `<pid>\n` byte layout `stop` reaps through is preserved exactly.
+pub(crate) fn write_no_follow(path: &Path, data: &[u8]) -> io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("refusing to write {}: path is a symlink", path.display()),
+        ));
+    }
+    let tmp = {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        path.with_file_name(format!("{name}.tmp"))
+    };
+    let result = (|| -> io::Result<()> {
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                if std::fs::symlink_metadata(&tmp).is_ok() {
+                    std::fs::remove_file(&tmp)?;
+                }
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?
+            }
+            Err(err) => return Err(err),
+        };
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        // `remove_file` unlinks a planted symlink instead of following it.
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
 // stop (upstream cmd_stop, run.py:467-518)
 // ---------------------------------------------------------------------------
 
