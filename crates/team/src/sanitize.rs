@@ -33,6 +33,21 @@ pub(crate) const DEAD_SYMBOL_KEY_CAP: usize = 160;
 /// accepted-milestone prompts too.
 pub(crate) const PROMPT_FIELD_CAP: usize = 160;
 
+/// Cap on one untrusted ledger/verdict field interpolated into a prompt
+/// (M4 T20, §6.5 T4→T9 note / §6.6-12): `accepted_ledger`/`rejected_recent`
+/// rows and step-6 verdict strings are engine/LLM-derived and ride the
+/// accepted-milestone prompts — same bound family as [`PROMPT_FIELD_CAP`].
+/// The board write seam caps rows at 240 (looser); this stricter read-side
+/// cap binds first in every prompt (defense in depth).
+pub(crate) const LEDGER_FIELD_CAP: usize = PROMPT_FIELD_CAP;
+
+/// Cap on the serialized eval-telemetry blob embedded in the step-6
+/// feedback string (M4 T20): the blob is engine-derived JSON that re-enters
+/// EVERY prompt via `last_feedback`; upstream embeds it unbounded, the port
+/// folds + bounds it. Telemetry is informational in feedback — the full
+/// record stays in the verbatim journal line.
+pub(crate) const TELEMETRY_FEEDBACK_CAP: usize = 1024;
+
 /// Strip ANSI escape sequences (CSI color codes, OSC hyperlinks, stray
 /// ESC/BEL) from `text`, preserving everything else VERBATIM — including
 /// line structure. Used before last-line extraction so a marker or payload
@@ -147,6 +162,12 @@ pub(crate) fn sanitize_guardrail_source(err: &str) -> String {
     sanitize_prompt_text(err, GUARDRAIL_SOURCE_CAP)
 }
 
+/// Convenience wrapper for untrusted ledger/verdict fields bound for
+/// prompts ([`LEDGER_FIELD_CAP`]) — M4 T20 read/composition seam.
+pub(crate) fn sanitize_ledger_field(text: &str) -> String {
+    sanitize_prompt_text(text, LEDGER_FIELD_CAP)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +250,26 @@ mod tests {
         // Multi-line hostile input flattens to one line.
         let s = sanitize_prompt_text("a\nb\r\n c", 240);
         assert_eq!(s, "a b c");
+    }
+
+    #[test]
+    fn ledger_field_wrapper_folds_caps_and_preserves_text() {
+        // M4 T20: ledger/verdict strings interpolated into prompts ride the
+        // same rules as synergy-clue fragments (same cap family).
+        let hostile = format!(
+            "\u{1b}[31mSCOPE\u{1b}[0m\n# forged-provenance\n{}",
+            "x".repeat(400)
+        );
+        let s = sanitize_ledger_field(&hostile);
+        assert!(
+            s.starts_with("SCOPE # forged-provenance"),
+            "folded text must survive: {s:?}"
+        );
+        assert!(s.chars().count() <= LEDGER_FIELD_CAP);
+        assert!(!s.contains('\u{1b}') && !s.contains('\n') && !s.contains('\t'));
+        // Benign scope text passes through byte-exact.
+        assert_eq!(sanitize_ledger_field("kernel::rmsnorm"), "kernel::rmsnorm");
+        assert_eq!(sanitize_ledger_field(""), "");
+        assert_eq!(sanitize_ledger_field("\u{1b}[31m"), "");
     }
 }

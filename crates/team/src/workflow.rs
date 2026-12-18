@@ -46,7 +46,9 @@ use serde_json::{Map, Value, json};
 
 use crate::autoscale::{AgentWorkflowConfig, WorkflowAndFleetEvolver};
 use crate::notes::ThreadSafeTaskNotes;
-use crate::sanitize::sanitize_guardrail_source;
+use crate::sanitize::{
+    TELEMETRY_FEEDBACK_CAP, sanitize_guardrail_source, sanitize_ledger_field, sanitize_prompt_text,
+};
 use crate::{EvolverOutcome, py_f64, truncate_chars};
 
 /// Upstream `MAX_REPAIRS` (step 4 bounded self-repair loop).
@@ -310,12 +312,20 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
         let wf = self.workflow_config(&snap);
         let imp_out = self.propose(&wf, &snap, &seeds, r_dir).await?;
 
+        // M4 T19: upstream parses against `dict(self.board.current_launch)`
+        // (nested_workflow.py:183) so no-op launch overrides are detected —
+        // the port now feeds the projected full launch dict instead of an
+        // empty map. `cur_env` stays empty: upstream reads
+        // `engine.env_overrides` (nested_workflow.py:184), a surface the
+        // port's `CentralScheduler` does not expose (scheduler crate is out
+        // of this task's scope — documented residual).
+        let cur_launch = self.current_launch_map();
         let (mut req, _fleet_notes) = parse_proposal_to_patch_request(
             &self.agent_id,
             &self.role,
             round,
             &imp_out,
-            &Map::new(),
+            &cur_launch,
             &Map::new(),
         );
         req.created_ts = now_unix_ts();
@@ -394,12 +404,13 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
                         &r_dir.join(format!("implement_repair_{repair_idx}.json")),
                         &out,
                     )?;
+                    // M4 T19: repair re-parse uses the same projected dict.
                     let (repaired, _) = parse_proposal_to_patch_request(
                         &self.agent_id,
                         &self.role,
                         round,
                         &out,
-                        &Map::new(),
+                        &cur_launch,
                         &Map::new(),
                     );
                     req = repaired;
@@ -519,16 +530,24 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
 
         if rec.accepted {
             let after = rec.after_tok_s.unwrap_or(0.0);
+            // M4 T20: scope/hypothesis/mode/commit are untrusted
+            // engine/LLM-derived strings — the notes render into EVERY
+            // prompt, so they ride the team sanitize rules (same crate).
             self.task_notes.record_round_outcome(
                 rec.seq_id,
                 "CANDIDATE_ADOPTED",
-                &format!("[{}] `{}`: {}", self.role, req.target_scope, rec.hypothesis),
+                &format!(
+                    "[{}] `{}`: {}",
+                    self.role,
+                    sanitize_ledger_field(&req.target_scope),
+                    sanitize_ledger_field(&rec.hypothesis)
+                ),
                 &format!(
                     "{} tok/s ({:+.2}%, mode={}, commit={})",
                     py_f64(after),
                     rec.speedup_pct,
-                    rec.apply_mode,
-                    rec.git_commit
+                    sanitize_ledger_field(&rec.apply_mode),
+                    sanitize_ledger_field(&rec.git_commit)
                 ),
                 None,
             );
@@ -542,14 +561,17 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
                 None,
                 Some(self.hot_plugged),
             )?;
+            // Feedback re-enters every next-round prompt via
+            // `last_feedback` — sanitize + bound each untrusted fragment
+            // (upstream embeds them raw and unbounded).
             self.set_feedback(format!(
                 "STEP 6 ADOPTED #{}! `{}` -> {} tok/s ({:+.2}%, commit={}). Real Eval Telemetry: {}.",
                 rec.seq_id,
-                req.target_scope,
+                sanitize_ledger_field(&req.target_scope),
                 py_f64(after),
                 rec.speedup_pct,
-                rec.git_commit,
-                tel_str
+                sanitize_ledger_field(&rec.git_commit),
+                sanitize_prompt_text(&tel_str, TELEMETRY_FEEDBACK_CAP)
             ));
             self.journal(
                 round,
@@ -568,14 +590,21 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
 
         if !is_transient && rec.apply_mode != "precheck_reject" {
             let call_counts = rec.eval_telemetry.get("rebound_call_counts");
+            // M4 T20: untrusted verdict text — sanitize + bound before it
+            // persists into the notes (rendered into every prompt).
             self.task_notes.record_round_outcome(
                 rec.seq_id,
                 "CANDIDATE_REJECTED",
-                &format!("[{}] `{}`: {}", self.role, req.target_scope, rec.hypothesis),
+                &format!(
+                    "[{}] `{}`: {}",
+                    self.role,
+                    sanitize_ledger_field(&req.target_scope),
+                    sanitize_ledger_field(&rec.hypothesis)
+                ),
                 &format!(
                     "{} | call_counts={}",
-                    truncate_chars(&rec.reject_reason, 180),
-                    py_repr(call_counts)
+                    sanitize_prompt_text(&rec.reject_reason, 180),
+                    sanitize_prompt_text(&py_repr(call_counts), 240)
                 ),
                 None,
             );
@@ -584,16 +613,22 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
             &self.agent_id,
             &self.role,
             "6/6_rejected",
-            &truncate_chars(&rec.reject_reason, 90),
+            &sanitize_prompt_text(&rec.reject_reason, 90),
             &req.target_scope,
             None,
             None,
             Some(self.hot_plugged),
         )?;
         let fleet_str = String::new();
+        // M4 T20: same treatment as the adopted feedback — the reject reason
+        // was previously embedded raw and UNBOUNDED here.
         self.set_feedback(format!(
             "STEP 6 REJECTED #{} on `{}` (mode={}): {}. Real Eval Telemetry: {}{fleet_str}",
-            rec.seq_id, req.target_scope, rec.apply_mode, rec.reject_reason, tel_str
+            rec.seq_id,
+            sanitize_ledger_field(&req.target_scope),
+            sanitize_ledger_field(&rec.apply_mode),
+            sanitize_ledger_field(&rec.reject_reason),
+            sanitize_prompt_text(&tel_str, TELEMETRY_FEEDBACK_CAP)
         ));
         self.journal(
             round,
@@ -787,6 +822,14 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
         snap: &rsi_board::SharedBoard,
         seeds: &[String],
     ) -> Value {
+        // M4 T20 read/composition seam: ledger rows are untrusted
+        // engine/LLM-derived text (§6.5 T4→T9 note). The board write seam
+        // already folds + caps them (rsi-board `live.rs`); the prompt
+        // boundary re-sanitizes independently (defense in depth — the sink
+        // does not trust its caller) so hostile rows can never carry ANSI,
+        // fence-breaking newlines, or unbounded length into the ```json
+        // context block. Windows stay bounded (8/18) — the 500-entry
+        // ledger cap is honored by every consumer.
         let accepted: Vec<Value> = snap
             .accepted_ledger
             .iter()
@@ -795,7 +838,7 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
             .map(|e| {
                 json!({
                     "seq_id": e.seq_id,
-                    "target_scope": e.target_scope,
+                    "target_scope": sanitize_ledger_field(&e.target_scope),
                     "speedup_pct": e.speedup_pct,
                     "after_tok_s": e.after_tok_s,
                 })
@@ -806,7 +849,9 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
             .iter()
             .rev()
             .take(18)
-            .map(|e| json!({"seq_id": e.seq_id, "reject_reason": e.reject_reason}))
+            .map(|e| {
+                json!({"seq_id": e.seq_id, "reject_reason": sanitize_ledger_field(&e.reject_reason)})
+            })
             .collect();
         json!({
             "agent_id": self.agent_id,
@@ -1056,18 +1101,16 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
         Ok(())
     }
 
-    /// The port's stand-in for upstream `board.current_launch`: the board
-    /// tracks the deployed topology width directly (`SharedBoard.tp_size`);
-    /// a full launch dict arrives with the launch-cfg work. The topology gate
-    /// reads only the TP width plus the memory fraction off the prospective
-    /// merge, so this single-key projection preserves its semantics.
+    /// The port's stand-in for upstream `board.current_launch` — the FULL
+    /// launch dict, not just the TP width (M4 T19, §6.6-12). Upstream's
+    /// `current_launch` IS the engine launch dict (`board.py:81/238/473/
+    /// 740`); the golden board schema carries no such field, so the
+    /// projection overlays the runtime's accepted-launch snapshot
+    /// (`orsi_accepted_launch.json`, written by the hotswap commit path) on
+    /// the board TP-width floor. See [`project_current_launch`].
     fn current_launch_map(&self) -> Map<String, Value> {
         let snap = self.board.snapshot();
-        let mut m = Map::new();
-        if snap.tp_size > 0 {
-            m.insert("tp_size".to_owned(), json!(snap.tp_size));
-        }
-        m
+        project_current_launch(&self.engine_dir, &snap)
     }
 
     /// Upstream abstain branch: no executable candidate → model waits for
@@ -1125,6 +1168,13 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
         request: Option<&PatchRequest>,
         verdict: Option<&rsi_governance::AttemptRecord>,
     ) -> Result<(), WorkflowError> {
+        // M4 T20 (documented decision): the journal stays a VERBATIM
+        // structured JSONL audit sink — proposal/request/verdict serialize
+        // as-is (upstream parity; replay/audit needs the raw record), and
+        // serde escapes every control character, so no raw ANSI/ESC byte
+        // ever reaches the file. Nothing in board/team renders journal
+        // lines into prompts; the untrusted-input treatment lives at the
+        // prompt/feedback/notes seams and the board write seam instead.
         let mut line = json!({
             "ts": now_unix_ts(),
             "round": round,
@@ -1264,6 +1314,67 @@ fn py_float_or(m: &Map<String, Value>, keys: &[&str]) -> Option<f64> {
         });
     }
     None
+}
+
+/// M4 T19 (§6.6-12): the port's `board.current_launch` projection — the
+/// FULL launch dict, closing the `current_launch_map` tp_size-only
+/// carryover (PORT_MAP §6.5 cited `workflow.rs:988-996`).
+///
+/// Upstream `board.current_launch` IS the engine launch dict: seeded at
+/// baseline (`board.py:238`), replaced on every accept (`board.py:473`),
+/// persisted in `full_dict` (`board.py:740`), and consumed as such for
+/// no-op launch-override detection (`nested_workflow.py:183-191`), the
+/// topology-memory gate (`nested_workflow.py:364-370`), and the
+/// `accepted_launch` prompt fields (`nested_workflow.py:411/440/535/566/
+/// 828/921`). The golden board schema carries no `current_launch` field
+/// (fixture is the schema authority), so the projection builds the dict
+/// from the two sources the port does have:
+///
+/// 1. the runtime's accepted-launch snapshot `<engine_dir>/
+///    orsi_accepted_launch.json` — the Rust counterpart of the persisted
+///    engine launch dict (written by the hotswap commit path; restore
+///    semantics parity `runtime/workspace.rs:1139-1163`: capped read,
+///    `_`-prefixed keys skipped). `engine_dir` is attacker-writable, so
+///    the read is capped (M2-B T1 MEDIUM-1 precedent) and missing /
+///    malformed / oversized snapshots degrade to the board floor — never
+///    an error, never a panic (fail-closed).
+/// 2. the board TP-width floor (`SharedBoard.tp_size`) — the pre-existing
+///    single-key projection, kept as the fallback for the pre-first-accept
+///    window (upstream's dict at that point is the baseline `launch_cfg`,
+///    which the ported board does not carry; the topology gate needs only
+///    the width, so the degraded dict preserves its semantics).
+///
+/// Snapshot keys win over the floor (upstream's dict IS the engine truth;
+/// the board width is a derived summary). Conservative reading: pre-first-
+/// accept the dict is TP-width-only — documented residual, not invented.
+pub fn project_current_launch(
+    engine_dir: &Path,
+    snap: &rsi_board::SharedBoard,
+) -> Map<String, Value> {
+    let mut m = Map::new();
+    if snap.tp_size > 0 {
+        m.insert("tp_size".to_owned(), json!(snap.tp_size));
+    }
+    // Capped snapshot read — same 64 KiB class as the runtime's artifact
+    // caps; a launch dict is small, anything larger is hostile or corrupt.
+    const LAUNCH_SNAPSHOT_MAX_BYTES: u64 = 64 * 1024;
+    let acc = engine_dir.join("orsi_accepted_launch.json");
+    if let Ok(meta) = acc.metadata()
+        && meta.is_file()
+        && meta.len() <= LAUNCH_SNAPSHOT_MAX_BYTES
+        && let Ok(txt) = std::fs::read_to_string(&acc)
+        && txt.len() as u64 <= LAUNCH_SNAPSHOT_MAX_BYTES
+        && let Ok(obj) = serde_json::from_str::<Map<String, Value>>(&txt)
+    {
+        for (k, v) in obj {
+            // `_`-prefixed keys are runtime internals — restore-snapshot
+            // parity (`workspace.rs` skips them on the way back in).
+            if !k.starts_with('_') {
+                m.insert(k, v);
+            }
+        }
+    }
+    m
 }
 
 /// Upstream `fast_screen.validate_topology_memory_coupling`
