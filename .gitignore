@@ -4,3 +4,19 @@
 .worktrees/
 *.tmp
 .superpowers/
+
+# Local secrets & environment (NEVER commit — mirrors upstream .gitignore)
+.env
+.redrsi.env
+.orsi.env
+.redrsi.clusters.json
+.orsi.clusters.json
+*.pem
+*.key
+
+# Local runtime state: out-of-band reference-pack anchor pins must never
+# be committed (a committed pin lets a repo-write actor self-attest OOB).
+/.redrsi/
+runs/
+*.pid
+daemon.log

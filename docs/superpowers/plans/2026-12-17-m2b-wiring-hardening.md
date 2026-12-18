@@ -1,6 +1,6 @@
 # M2-B Plan — Wiring, Hardening Endgame, Remaining Module Ports
 
-Base: main @ 20a02eb (post pass-2 hardening). Upstream (READ-ONLY): /var/home/a/code/RedRSI-Serve.
+Base: main @ 20a02eb (post pass-2 hardening). Upstream (READ-ONLY): <UPSTREAM>.
 Evidence base: .superpowers/adv-review-2026-12-17/*.md (gitignored), docs/PORT_MAP.md §6.5, M2 plan "Deferred to M2-B".
 Rules identical to M2: TDD, pathspec-add, no force-push/rebase, check.sh green before commit, no invented metrics, fixtures/ untouched, no secrets in output.
 

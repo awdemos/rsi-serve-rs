@@ -36,8 +36,10 @@ const TOKEN: &str = "deadbeefcafebabe0123456789abcdef";
 
 /// The read-only upstream template this crate vendored from. Presence is
 /// optional (other checkouts may not have the upstream repo); the sha256
-/// pin is asserted unconditionally either way.
-const UPSTREAM_TEMPLATE: &str = "/var/home/a/code/RedRSI-Serve/redrsi_serve/data/observatory.html";
+/// pin is asserted unconditionally either way. Override with RSI_UPSTREAM_TEMPLATE.
+fn upstream_template_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("RSI_UPSTREAM_TEMPLATE").map(std::path::PathBuf::from)
+}
 
 // ---------------------------------------------------------------------------
 // Server harness (same shape as tests/board.rs)
@@ -259,23 +261,26 @@ fn vendored_template_is_byte_identical_to_upstream_and_pinned_sha256() {
         "vendored template drifted from the pinned upstream digest — never \
          edit crates/web/src/data/observatory.html; re-vendor byte-identically"
     );
-    // When the read-only upstream copy is present, the strong form: diff
-    // the actual bytes, not just the digest.
-    let upstream = Path::new(UPSTREAM_TEMPLATE);
-    if upstream.exists() {
-        let upstream_bytes = fs::read(upstream).expect("read upstream template");
-        assert_eq!(
-            TEMPLATE.as_bytes(),
-            upstream_bytes.as_slice(),
-            "vendored copy is not byte-identical to the upstream template"
-        );
-        assert_eq!(
-            sha256_hex(&upstream_bytes),
-            UPSTREAM_SHA256_PIN,
-            "upstream template changed since vendoring — re-pin deliberately"
-        );
+    // When the read-only upstream copy is present (RSI_UPSTREAM_TEMPLATE),
+    // the strong form: diff the actual bytes, not just the digest.
+    if let Some(upstream) = upstream_template_path() {
+        if upstream.exists() {
+            let upstream_bytes = fs::read(&upstream).expect("read upstream template");
+            assert_eq!(
+                TEMPLATE.as_bytes(),
+                upstream_bytes.as_slice(),
+                "vendored copy is not byte-identical to the upstream template"
+            );
+            assert_eq!(
+                sha256_hex(&upstream_bytes),
+                UPSTREAM_SHA256_PIN,
+                "upstream template changed since vendoring — re-pin deliberately"
+            );
+        } else {
+            eprintln!("RSI_UPSTREAM_TEMPLATE not present; pin-only check ran");
+        }
     } else {
-        eprintln!("upstream template not present at {UPSTREAM_TEMPLATE}; pin-only check ran");
+        eprintln!("RSI_UPSTREAM_TEMPLATE unset; pin-only check ran");
     }
 }
 
