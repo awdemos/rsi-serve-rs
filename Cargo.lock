@@ -1248,6 +1248,7 @@ dependencies = [
  "anyhow",
  "flate2",
  "libc",
+ "regex",
  "rsi-governance",
  "rustpython-parser",
  "serde_json",
