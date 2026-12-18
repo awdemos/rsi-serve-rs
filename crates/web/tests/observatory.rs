@@ -25,7 +25,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener as StdListener, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
