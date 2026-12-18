@@ -73,6 +73,7 @@ use serde_json::Value;
 
 use super::link_latest_run;
 use super::start::{StartArgs, print_trial, py_f64, resolve_run_dirs};
+use super::write_no_follow;
 
 /// hotswap's `SeamError` is a plain public-field struct (no constructor).
 fn seam_err(msg: impl Into<String>) -> SeamError {
@@ -692,9 +693,11 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
 
     let (runs_root, run_dir) = resolve_run_dirs(args)?;
     link_latest_run(&runs_root, &run_dir);
-    std::fs::write(
-        run_dir.join("daemon.pid"),
-        format!("{}\n", std::process::id()),
+    // No-follow write (M3 adv-review M-2 sweep): hostile shared run dir —
+    // a planted daemon.pid symlink must never redirect this write.
+    write_no_follow(
+        &run_dir.join("daemon.pid"),
+        format!("{}\n", std::process::id()).as_bytes(),
     )
     .context("failed to write daemon.pid")?;
 

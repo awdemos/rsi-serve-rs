@@ -38,7 +38,9 @@ use anyhow::{Context, Result, bail};
 use clap::Args;
 use rsi_web::{WebConfig, bind_listener, serve};
 
-use super::{board_parent, pid_is_alive, pid_is_our_controller, resolve_board_file};
+use super::{
+    board_parent, pid_is_alive, pid_is_our_controller, resolve_board_file, write_no_follow,
+};
 
 /// Environment/config key carrying the bearer token. `.redrsi.env` uses
 /// the same key (repo-root anchored, like the doctor's LLM chain).
@@ -132,7 +134,14 @@ fn startup_line(port: u16, pid: u32, board: &Path, source: TokenSource) -> Strin
 /// Remove `web.pid` only when it still carries OUR pid — a successor
 /// server may already have written its own (pidfile-race safe; `stop`
 /// unlinks unconditionally after exit, this is the self-cleanup leg).
+/// A symlinked pidfile is never ours to clean (M3 adv-review M-2): the
+/// leg refuses silently instead of following the link.
 fn cleanup_web_pidfile(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return;
+    }
     if let Ok(text) = std::fs::read_to_string(path)
         && text.trim() == std::process::id().to_string()
     {
@@ -196,7 +205,10 @@ async fn execute(args: &WebArgs) -> Result<()> {
     let line = startup_line(config.port, pid, &config.board_path, source);
     println!("{line}");
     io::stdout().flush().ok();
-    std::fs::write(&pid_fp, format!("{pid}\n"))
+    // No-follow write (M3 adv-review M-2): a symlink planted at web.pid in
+    // a hostile shared run dir is a typed refusal, never a truncate/write
+    // into the link target. `<pid>\n` byte layout unchanged for `stop`.
+    write_no_follow(&pid_fp, format!("{pid}\n").as_bytes())
         .with_context(|| format!("failed to write {}", pid_fp.display()))?;
 
     // 8. Serve until SIGTERM/SIGINT — first signal wins, axum graceful
@@ -218,9 +230,21 @@ async fn execute(args: &WebArgs) -> Result<()> {
 
 /// `Some(path)` when `web.pid` holds a stale/foreign pid (caller unlinks);
 /// `Err` when a live rsi-serve already owns the slot (refuse to double-
-/// serve). Identity proof is `stop`'s exact-match needles — a recycled
-/// pid onto an innocent process never blocks a restart.
+/// serve) OR the pidfile is a symlink (M3 adv-review M-2: a planted link
+/// is a typed refusal — never silently "absent" (a following read would
+/// fail and the write leg would then follow it) and never "stale" (a
+/// symlink is not ours to unlink)). Identity proof is `stop`'s exact-match
+/// needles — a recycled pid onto an innocent process never blocks a
+/// restart.
 fn check_stale_web_pid(pid_fp: &Path) -> Result<Option<PathBuf>> {
+    if let Ok(meta) = std::fs::symlink_metadata(pid_fp)
+        && meta.file_type().is_symlink()
+    {
+        bail!(
+            "refusing web.pid {}: it is a symlink — remove it to clear the slot",
+            pid_fp.display()
+        );
+    }
     let Ok(raw) = std::fs::read_to_string(pid_fp) else {
         return Ok(None);
     };
@@ -327,6 +351,90 @@ mod tests {
         // Absent => nothing to clean.
         let _ = std::fs::remove_file(&fp);
         assert_eq!(check_stale_web_pid(&fp).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // M3 adv-review M-2: a hostile shared run dir plants `web.pid` as a
+    // symlink; the write leg must never follow it (plain fs::write = an
+    // arbitrary-file truncate/write primitive) and the read legs must
+    // refuse it rather than silently treating it as absent/stale.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn write_no_follow_writes_regular_and_refuses_symlink() {
+        let dir = std::env::temp_dir().join(format!("rsi-web-nofollow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("web.pid");
+        // Regular file: create + exact bytes + overwrite — the `<pid>\n`
+        // layout `stop` reaps through stays byte-identical.
+        write_no_follow(&fp, b"4242\n").unwrap();
+        assert_eq!(std::fs::read(&fp).unwrap(), b"4242\n");
+        write_no_follow(&fp, b"4343\n").unwrap();
+        assert_eq!(std::fs::read(&fp).unwrap(), b"4343\n");
+        // Planted symlink at the target: refused, victim byte-intact, no
+        // tmp residue left behind.
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"PRECIOUS").unwrap();
+        std::fs::remove_file(&fp).unwrap();
+        std::os::unix::fs::symlink(&victim, &fp).unwrap();
+        assert!(write_no_follow(&fp, b"1\n").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"PRECIOUS");
+        assert!(
+            !dir.join("web.pid.tmp").exists(),
+            "no tmp residue on refusal"
+        );
+        // Dangling symlink: refused, the target is NOT created.
+        let dangle = dir.join("dangle");
+        let absent = dir.join("never-created");
+        std::os::unix::fs::symlink(&absent, &dangle).unwrap();
+        assert!(write_no_follow(&dangle, b"1\n").is_err());
+        assert!(!absent.exists(), "dangling target must not be created");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_stale_web_pid_refuses_symlinked_pidfile() {
+        let dir = std::env::temp_dir().join(format!("rsi-web-stalelink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("web.pid");
+        // Dangling link: a following read degrades to "absent" (Ok(None))
+        // and the write leg would then follow it — a typed refusal instead.
+        std::os::unix::fs::symlink(dir.join("nowhere"), &fp).unwrap();
+        assert!(
+            check_stale_web_pid(&fp).is_err(),
+            "symlinked pidfile must be refused, not treated as absent"
+        );
+        std::fs::remove_file(&fp).unwrap();
+        // Link to a regular file carrying a dead pid: "stale" is wrong —
+        // a symlink is never ours to unlink on our way to a fresh write.
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"4294967290\n").unwrap();
+        std::os::unix::fs::symlink(&victim, &fp).unwrap();
+        assert!(
+            check_stale_web_pid(&fp).is_err(),
+            "symlinked pidfile must be refused, not treated as stale"
+        );
+        assert!(fp.is_symlink(), "the planted link must stay in place");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_web_pidfile_never_touches_symlinked_pidfile() {
+        let dir = std::env::temp_dir().join(format!("rsi-web-cleanuplink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp = dir.join("web.pid");
+        // A link carrying OUR pid must not be "cleaned" by following it —
+        // self-cleanup only ever owns a regular file we wrote.
+        let victim = dir.join("victim");
+        std::fs::write(&victim, format!("{}\n", std::process::id()).as_bytes()).unwrap();
+        std::os::unix::fs::symlink(&victim, &fp).unwrap();
+        cleanup_web_pidfile(&fp);
+        assert!(fp.is_symlink(), "cleanup must not unlink a planted symlink");
+        assert!(victim.is_file(), "victim stays byte-intact");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

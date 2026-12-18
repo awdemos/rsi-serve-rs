@@ -602,3 +602,73 @@ fn stop_reaps_web_pid() {
         "port must be released after stop"
     );
 }
+
+/// M3 adv-review M-2: a hostile shared run dir plants `web.pid` as a
+/// symlink. The write leg must refuse (typed, exit 1) instead of following
+/// the link — the pre-fix `fs::write` truncated/created the link target
+/// (arbitrary-file write primitive), and the read leg silently treated an
+/// unreadable link as "absent" and sailed on to the write. Both plant
+/// shapes are checked: dangling (target must NOT be created) and a link to
+/// a dead-pid file (must NOT be treated as stale-and-unlinked). The victim
+/// stays byte-intact and the link itself is left in place.
+#[test]
+fn web_refuses_symlinked_pidfile_and_victim_intact() {
+    for (tag, seed) in [("dangling", None), ("deadnum", Some("4294967290\n"))] {
+        let tmp = TempDir::new(&format!("symlinkpid-{tag}"));
+        let run_dir = fixture_run_dir(&tmp, "r1");
+        let victim = tmp.path().join("victim.txt");
+        if let Some(body) = seed {
+            fs::write(&victim, body).expect("seed victim");
+        }
+        let link = run_dir.join("web.pid");
+        std::os::unix::fs::symlink(&victim, &link).expect("symlink");
+
+        let sink = OutSink::new(tmp.path(), tag);
+        let mut child = spawn_web(
+            &tmp,
+            &run_dir,
+            free_port(),
+            Some("symlink-probe-token"),
+            &sink,
+        );
+        // Bounded wait: a refusal exits fast; the pre-fix behavior (write
+        // through the link, then serve forever) never exits — kill and
+        // fail loudly instead of hanging the suite.
+        let status = {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Ok(Some(s)) = child.try_wait() {
+                    break s;
+                }
+                if Instant::now() >= deadline {
+                    let _ = unsafe { kill(child.id() as i32, SIGTERM) };
+                    let _ = child.wait();
+                    panic!("web must refuse the symlinked pidfile, not serve through it");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        assert_ne!(
+            status.code(),
+            Some(0),
+            "symlinked pidfile must be a typed refusal (exit 1)"
+        );
+        let stderr = sink.text();
+        assert!(
+            stderr.contains("symlink"),
+            "refusal must say why, got: {stderr}"
+        );
+        assert!(link.is_symlink(), "the planted link must stay untouched");
+        match seed {
+            None => assert!(
+                !victim.exists(),
+                "dangling target must NOT be created through the link"
+            ),
+            Some(body) => assert_eq!(
+                fs::read_to_string(&victim).expect("victim intact"),
+                body,
+                "victim must stay byte-intact"
+            ),
+        }
+    }
+}

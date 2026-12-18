@@ -73,6 +73,7 @@ use clap::Args;
 use rsi_board::{LiveBoard, write_atomic};
 
 use super::link_latest_run;
+use super::write_no_follow;
 use rsi_llm::{FixtureClient, FixtureReply};
 use rsi_runtime::{accelerator_lock_path, enable_child_subreaper, reap_zombie_children};
 use rsi_scheduler::{CentralScheduler, MockEngineAdapter, SchedulerConfig};
@@ -380,9 +381,14 @@ fn spawn_detached(args: &StartArgs) -> Result<()> {
     }
     let child = child.spawn().context("failed to spawn detached worker")?;
     // daemon.pid = CHILD pid (upstream :414); the worker rewrites it with
-    // its own pid once it holds the lease (:73 — same value).
-    std::fs::write(run_dir.join("daemon.pid"), format!("{}\n", child.id()))
-        .context("failed to write daemon.pid")?;
+    // its own pid once it holds the lease (:73 — same value). No-follow
+    // write (M3 adv-review M-2 sweep): a planted symlink in the run dir
+    // must never redirect this into a victim file.
+    write_no_follow(
+        &run_dir.join("daemon.pid"),
+        format!("{}\n", child.id()).as_bytes(),
+    )
+    .context("failed to write daemon.pid")?;
 
     println!(
         "[rsi-serve] Started detached RSI daemon (PID={})",
@@ -445,12 +451,15 @@ async fn execute(args: &StartArgs) -> Result<()> {
         let path = engine_dir.join(rel);
         std::fs::create_dir_all(path.parent().expect("tree paths have parents"))
             .with_context(|| format!("failed to create {}", path.display()))?;
-        std::fs::write(&path, content)
+        // No-follow write (M3 adv-review M-2 sweep): the run dir is the
+        // hostile-shared trust boundary — a planted `engine/<rel>` symlink
+        // must never redirect the tree write.
+        write_no_follow(&path, content.as_bytes())
             .with_context(|| format!("failed to write {}", path.display()))?;
     }
-    std::fs::write(
-        run_dir.join("daemon.pid"),
-        format!("{}\n", std::process::id()),
+    write_no_follow(
+        &run_dir.join("daemon.pid"),
+        format!("{}\n", std::process::id()).as_bytes(),
     )
     .context("failed to write daemon.pid")?;
 

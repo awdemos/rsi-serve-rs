@@ -12,3 +12,7 @@ tokio = { workspace = true, features = ["net"] }
 # only gains rsi-web dependency edges.
 rsi-board = { path = "../board" }
 serde_json = { workspace = true }
+# M3 adv-review M-3 (board-read TOCTOU): `libc::O_NOFOLLOW` for the atomic
+# no-follow open. Pre-existing workspace dep (same edge `rsi-runtime`
+# carries) — no new external package.
+libc = { workspace = true }
