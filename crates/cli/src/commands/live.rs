@@ -775,6 +775,24 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
     // unchanged (nothing fans out on this path).
     let peer_transport = boot_peer_transport().map_err(anyhow::Error::msg)?;
 
+    // M4 bootwire (m4-anchor residual-3) + M1 (bootwire adv-review): the
+    // anchor root resolves through the POLICY resolver — `REDSRSI_ANCHOR_DIR`
+    // override honored with typed refusals (a malformed override fails the
+    // boot closed HERE, before any run-dir/pidfile/engine work — post-boot
+    // resolution would orphan a live engine holding the GPU with a released
+    // lease); unset falls back to the boot-cwd layout (`repo_anchor_dir` →
+    // `<repo_root>/.redrsi/anchors`, outside any run dir) but is labelled
+    // `BootCwdImplicit` and the loud residual-risk diagnostic is echoed —
+    // implicit trust is never silent. Same placement principle as the
+    // peer-transport gate above: config refusals precede resource
+    // acquisition. Fail closed on any pin mismatch at the gate below; a
+    // missing pin degrades to a LOUD WeakSidecar.
+    let anchor = resolve_boot_anchor(&plan.repo_root).map_err(anyhow::Error::msg)?;
+    if let Some(diag) = &anchor.diagnostic {
+        eprintln!("[rsi-serve] WARNING: {diag}");
+    }
+    let anchor_dir = anchor.dir;
+
     let (runs_root, run_dir) = resolve_run_dirs(args)?;
     link_latest_run(&runs_root, &run_dir);
     // No-follow write (M3 adv-review M-2 sweep): hostile shared run dir —
@@ -979,19 +997,10 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
         golden.speed_inputs = tok.speed_inputs;
         golden.probe_inputs = tok.probe_inputs;
     }
-    // M4 bootwire (m4-anchor residual-3): the anchor root resolves through
-    // the POLICY resolver — `REDSRSI_ANCHOR_DIR` override honored with
-    // typed refusals (a malformed override fails the boot closed here);
-    // unset falls back to the boot-cwd layout (`repo_anchor_dir` →
-    // `<repo_root>/.redrsi/anchors`, outside any run dir) but is labelled
-    // `BootCwdImplicit` and the loud residual-risk diagnostic is echoed —
-    // implicit trust is never silent. Fail closed on any pin mismatch; a
-    // missing pin degrades to a LOUD WeakSidecar.
-    let anchor = resolve_boot_anchor(&plan.repo_root).map_err(anyhow::Error::msg)?;
-    if let Some(diag) = &anchor.diagnostic {
-        eprintln!("[rsi-serve] WARNING: {diag}");
-    }
-    let anchor_dir = anchor.dir;
+    // Anchor root was policy-resolved PRE-BOOT (M1: beside the
+    // peer-transport gate, before any run-dir/engine work) — `anchor_dir`
+    // in scope above; fail closed on any pin mismatch, missing pin degrades
+    // to a LOUD WeakSidecar.
     let gate = GoldenGate::lock(
         &ctx,
         &mut golden,
