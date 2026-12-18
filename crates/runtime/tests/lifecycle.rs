@@ -2349,3 +2349,36 @@ fn vllm_control_boot_pings_control_endpoint_with_generation_bearer() {
     // VllmControlChannel contract — pinned in the hook_channel suites).
     assert!(boot_hook_channel_for_lifecycle(&lc).is_ok());
 }
+
+/// Upstream `tests/test_reliability.py:46-57`
+/// (test_worker_failure_does_not_require_launcher_exit): a caught capability
+/// probe (WARNING + bare `ValueError:`) is NOT a terminal startup failure —
+/// but a rank-prefixed `ERROR RuntimeError: Worker failed with error ...`
+/// line is, even while the launcher process stays alive. Pins the first
+/// `FATAL_STARTUP_MARKERS` entry ("RuntimeError: Worker failed with error ")
+/// with the DP-rank prefix shape production logs carry.
+#[test]
+fn terminal_startup_failure_ignores_caught_probes_and_detects_rank_prefixed_worker_failure() {
+    let tmp = TempDir::new("startup-marker1");
+    let log = tmp.0.join("engine-1.log");
+    std::fs::write(
+        &log,
+        "WARNING: optional kernel unavailable\nValueError: caught capability probe\n",
+    )
+    .unwrap();
+    assert_eq!(
+        terminal_startup_failure(&log),
+        "",
+        "caught import/capability-probe errors must not look terminal"
+    );
+    std::fs::write(
+        &log,
+        "WARNING: optional kernel unavailable\nValueError: caught capability probe\n(EngineCore_DP1) ERROR RuntimeError: Worker failed with error 'backend does not implement operation'\n",
+    )
+    .unwrap();
+    assert_eq!(
+        terminal_startup_failure(&log),
+        "(EngineCore_DP1) ERROR RuntimeError: Worker failed with error 'backend does not implement operation'",
+        "the rank-prefixed worker-failure line must be surfaced verbatim (stripped)"
+    );
+}

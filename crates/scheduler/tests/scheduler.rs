@@ -986,3 +986,105 @@ async fn eval_error_maps_to_runtime_error_record() {
         rec.reject_reason
     );
 }
+
+/// Upstream `tests/test_gpu_dispatch.py:103-138`
+/// (test_dispatch_crash_settles_waiter_and_next_request_still_runs): an
+/// engine exception during dispatch must settle that waiter as a
+/// `runtime_error` record AND leave the dispatcher usable — the NEXT
+/// request still runs. The port has no resident GPU thread that can crash
+/// mid-dispatch; the hermetic equivalent is an adapter that raises exactly
+/// once on the first apply. Order-agnostic on purpose (SJF tie-break):
+/// exactly one verdict is the crash record, the other is the accepted one.
+#[tokio::test(flavor = "current_thread")]
+async fn dispatch_error_settles_waiter_and_next_request_still_runs() {
+    struct FlakyAdapter {
+        inner: MockEngineAdapter,
+        applies: std::sync::atomic::AtomicUsize,
+    }
+    impl EngineAdapter for FlakyAdapter {
+        fn engine_kind(&self) -> &str {
+            "mock"
+        }
+        fn apply_patch(
+            &self,
+            req: &PatchRequest,
+        ) -> Result<rsi_scheduler::ApplyOutcome, rsi_scheduler::ApplyError> {
+            if self
+                .applies
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                return Err(rsi_scheduler::ApplyError::Engine(
+                    "dispatcher exploded".to_string(),
+                ));
+            }
+            self.inner.apply_patch(req)
+        }
+        fn evaluate(&self, req: &PatchRequest) -> Result<EvalOutcome, EvalError> {
+            self.inner.evaluate(req)
+        }
+    }
+
+    let req1 = edit_req(
+        "flaky-1",
+        "schedule",
+        "conservativeness = 1",
+        "conservativeness = 9",
+    );
+    // Explicit PatchRequest: `edit_req` hardcodes the schedule_batch.py
+    // target, so req2 carries its own scheduler.py edit (both searches are
+    // unique in their files — the test is dispatch-order agnostic).
+    let req2 = PatchRequest {
+        req_id: "flaky-2".to_string(),
+        agent_id: "agent-flaky-2".to_string(),
+        role: "schedule".to_string(),
+        target_scope: "scope-flaky-2".to_string(),
+        hypothesis: "hypothesis-flaky-2".to_string(),
+        edits: vec![FileEdit {
+            file_path: "python/sglang/srt/managers/scheduler.py".to_string(),
+            symbol_name: "loop".to_string(),
+            search_code: "def loop(self):".to_string(),
+            replace_code: "def loop(self):  # v2".to_string(),
+        }],
+        ..Default::default()
+    };
+    let inner = MockEngineAdapter::new(tree())
+        .with_fixture_for(&req1, gain_script(90.0, 11.0))
+        .with_fixture_for(&req2, gain_script(80.0, 12.5));
+    let sched = CentralScheduler::new(
+        Arc::new(FlakyAdapter {
+            inner,
+            applies: Default::default(),
+        }),
+        cfg(),
+    );
+    let rx1 = sched.submit(&req1);
+    let rx2 = sched.submit(&req2);
+    wait_ready(&sched, 2).await;
+    sched.start();
+
+    let r1 = recv_within(rx1, 2000).await;
+    let r2 = recv_within(rx2, 2000).await;
+    let (crash, ok) = if r1.apply_mode == "runtime_error" {
+        (r1, r2)
+    } else {
+        (r2, r1)
+    };
+    assert_eq!(crash.apply_mode, "runtime_error");
+    assert!(!crash.accepted);
+    assert!(
+        crash.reject_reason.contains("dispatcher exploded"),
+        "{}",
+        crash.reject_reason
+    );
+    assert!(
+        ok.accepted,
+        "the request after a failed dispatch must still run: {:?}",
+        ok.reject_reason
+    );
+    assert_eq!(
+        sched.pending_count(),
+        0,
+        "dispatcher must drain fully — no stranded waiter"
+    );
+}

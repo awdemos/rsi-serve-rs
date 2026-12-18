@@ -2222,3 +2222,42 @@ fn notes_outcome_class_closed_set() {
     );
     assert_control_free(&j, "round_journal");
 }
+
+/// Upstream `tests/test_diagnostics.py:38-41` — a symlinked FILE pointing
+/// outside the engine tree must never surface in `search_codebase` matches:
+/// rglob yields the link and `p.is_file()` follows it, but the per-match
+/// containment check (investigator.py:264, `engine_dir not in
+/// p.resolve().parents`) drops anything resolving outside the workspace.
+/// Companion to `search_codebase_symlink_cycle_terminates_without_crash`
+/// (which pins the external *directory* leak guard + cycle termination).
+#[test]
+fn search_codebase_excludes_symlinked_file_pointing_outside_tree() {
+    let t = TempDir::new("ext-file-link");
+    let dir = t.path().join("eng");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("engine.py"), "max_prefill_tokens = 8192\n").unwrap();
+    let outside = TempDir::new("ext-file-out");
+    std::fs::write(
+        outside.path().join("outside.py"),
+        "max_prefill_tokens = 999\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(outside.path().join("outside.py"), dir.join("linked.py")).unwrap();
+
+    let tb = open_toolbox(&dir, json!({}), None, BTreeMap::new());
+    let out = tb
+        .execute_tool("search_codebase", &json!({"query": "max_prefill_tokens"}))
+        .unwrap();
+    assert_eq!(out.value["ok"], json!(true));
+    let files: Vec<String> = out.value["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["file"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        files,
+        vec!["engine.py".to_owned()],
+        "the outside-resolving symlink must be excluded; only the real file matches"
+    );
+}
