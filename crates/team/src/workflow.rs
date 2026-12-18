@@ -1417,6 +1417,66 @@ pub fn validate_topology_memory_coupling(
     (true, "ok".to_owned())
 }
 
+// ---------------------------------------------------------------------------
+// FastScreener integration anchor (M4 gap #4 — additive only, unwired)
+// ---------------------------------------------------------------------------
+
+/// Integration anchor for the ported `fast_screen` pipeline
+/// ([`rsi_runtime::fast_screen`], upstream `fast_screen.py:194-376`).
+///
+/// Upstream wiring status (cited): the ONLY production consumer of
+/// `fast_screen` is `nested_workflow.py:35` —
+/// [`validate_topology_memory_coupling`] (above), already called from the
+/// CPU preflight chain at [`NestedWorkflowRunner`]'s preflight step
+/// (`:1105` call site). `FastScreener` itself is the §II.1/§III.3
+/// next-generation architecture and has NO upstream call site yet, so this
+/// anchor ships UNWIRED — a documented seam deferral. When the nested
+/// workflow grows a screening step, the production call site is the CPU
+/// preflight chain right after the topology-coupling gate (the `:1095-
+/// 1112` block), behind an injected screener so the default path stays
+/// byte-identical.
+///
+/// Composition mirrors the upstream track dispatch (`:208`, `:311`):
+/// - `kernel_op` → `screen_kernel_candidate` (0-GPU AST + microbench);
+///   the anchor passes the static arm (no sources/script — those are
+///   implement-step artifacts not reachable here), so the result is the
+///   `:301-309` static pass.
+/// - `router_sched` / `topology_args` →
+///   `screen_deployment_or_router_candidate` (topology-coupling gate +
+///   short-window probe seam; no probe at the anchor → the `:333-342`
+///   static pass).
+///
+/// The coupling port above stays frozen (M4 gap2 hard scope: additive
+/// only, never restructure); the runtime module carries its own
+/// parity-tested copy of the same `:159-175` check for the screener's
+/// topology track.
+pub fn fast_screen_anchor(
+    candidate_id: &str,
+    proposal: &Value,
+    candidate_launch: &Map<String, Value>,
+    prev_launch: &Map<String, Value>,
+) -> rsi_runtime::fast_screen::FastScreenResult {
+    let category = rsi_runtime::fast_screen::classify_candidate_category(proposal);
+    let screener = rsi_runtime::fast_screen::FastScreener::new(1, 1.5, true);
+    if category == "kernel_op" {
+        screener.screen_kernel_candidate(
+            candidate_id,
+            &BTreeMap::new(),
+            None,
+            &rsi_runtime::fast_screen::UnavailableMicrobenchRunner,
+            30.0,
+        )
+    } else {
+        screener.screen_deployment_or_router_candidate(
+            candidate_id,
+            &category,
+            candidate_launch,
+            prev_launch,
+            None,
+        )
+    }
+}
+
 /// Upstream `_parse_proposal_to_patch_request` (nested_workflow.py): LLM
 /// proposal JSON → [`PatchRequest`], with alias fallbacks and scope
 /// derivation. Returns `(request, fleet_notes)`; fleet notes are only
@@ -1762,6 +1822,50 @@ mod tests {
         assert_eq!(
             sanitize_name_component("agent\u{4e1c}id").as_deref(),
             Some("agentid")
+        );
+    }
+
+    #[test]
+    fn fast_screen_anchor_routes_tracks_and_preserves_coupling() {
+        // The anchor composes the runtime fast_screen tracks (M4 gap #4)
+        // without touching the frozen coupling port above.
+        let prev = json!({"tp_size": 8}).as_object().unwrap().clone();
+
+        // topology_args with a TP reduction + low mem fraction => the
+        // runtime screener reproduces the verbatim coupling reject.
+        let cand = json!({"tp_size": 4, "mem_fraction_static": 0.5})
+            .as_object()
+            .unwrap()
+            .clone();
+        let r = fast_screen_anchor("c1", &json!({"target_component": "x"}), &cand, &prev);
+        assert!(!r.passed);
+        assert_eq!(r.category, "topology_args");
+        assert_eq!(r.stage_failed, "topology_memory_coupling");
+        assert!(r.reason.starts_with("TP reduced (8 -> 4)"));
+
+        // kernel_op routes to the kernel track (static arm, no sources).
+        let r2 = fast_screen_anchor(
+            "c2",
+            &json!({"candidate_category": "kernel_op"}),
+            &Map::new(),
+            &prev,
+        );
+        assert!(r2.passed);
+        assert_eq!(r2.category, "kernel_op");
+        assert_eq!(r2.reason, "Passed 0-GPU AST precheck");
+
+        // router_sched routes to the deployment track (static pass).
+        let r3 = fast_screen_anchor(
+            "c3",
+            &json!({"candidate_category": "router_sched"}),
+            &Map::new(),
+            &prev,
+        );
+        assert!(r3.passed);
+        assert_eq!(r3.category, "router_sched");
+        assert_eq!(
+            r3.reason,
+            "Passed static precheck (awaiting formal traffic window)"
         );
     }
 }
