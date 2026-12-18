@@ -2347,6 +2347,17 @@ pub fn boot_hook_channel_for_lifecycle(
     lifecycle: &EngineLifecycle,
 ) -> Result<Arc<dyn HookChannel>, LifecycleError> {
     let spec = &lifecycle.spec;
+    // L3 (group-C): the operator's inert kill switch gates the selector
+    // itself — the boot loop already refuses to ping with
+    // `disable_hot_runtime` (`hook_supported=false`); handing back a LIVE
+    // channel here would let the config flip a leg on (nonce cmd-file
+    // writes + engine POSTs) when the operator asked for inert. Typed
+    // refusal, fixed text — the 1P1D deferral precedent below.
+    if spec.disable_hot_runtime {
+        return Err(LifecycleError::Startup(
+            "hot runtime disabled — hook channel refused".to_owned(),
+        ));
+    }
     match spec.engine_kind.as_str() {
         "sglang" => Ok(Arc::new(real_hook_channel_for_lifecycle(lifecycle))),
         "vllm" | "vllm-ascend" | "vllm_ascend" => {
@@ -2442,13 +2453,27 @@ impl LifecyclePulseEngine {
         admin: bool,
         timeout: Duration,
     ) -> Result<Value, SeamError> {
+        // M1: `http_post_to` takes the FULL `Authorization` header VALUE
+        // (it builds `Authorization: {auth}` — hook_channel.rs:437-445);
+        // every other caller prepends the scheme (hook_channel.rs:403,
+        // :680; the T6 boot test parses `split_once("Bearer ")` strictly).
+        // A bare token diverges from upstream's `admin=True` wire header
+        // (hardware.py:100-103) and 401s on every admin leg against a
+        // real engine.
         let auth = if admin {
-            Some(self.cfg.admin_token.as_str())
+            Some(format!("Bearer {}", self.cfg.admin_token))
         } else {
             None
         };
-        let raw = http_post_to(&self.cfg.host, self.cfg.port, path, payload, auth, timeout)
-            .map_err(|_| SeamError::new("pulse engine request failed"))?;
+        let raw = http_post_to(
+            &self.cfg.host,
+            self.cfg.port,
+            path,
+            payload,
+            auth.as_deref(),
+            timeout,
+        )
+        .map_err(|_| SeamError::new("pulse engine request failed"))?;
         serde_json::from_slice(&raw)
             .map_err(|_| SeamError::new("pulse engine response is not JSON"))
     }

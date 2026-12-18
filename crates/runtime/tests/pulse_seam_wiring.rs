@@ -231,11 +231,13 @@ fn pulse_engine_admin_legs_carry_upstream_wire_shapes() {
     assert_eq!(reqs.len(), 4);
     assert_eq!(reqs[0].path, "/start_profile");
     assert_eq!(reqs[0].body, request);
-    assert!(
-        reqs[0].auth.contains(ADMIN_KEY),
-        "admin bearer: {:?}",
-        reqs[0].auth
-    );
+    // M1 wire-format regression: http_post_to takes the FULL header value,
+    // so the recorded line must be the complete `Authorization: Bearer
+    // ***` — a bare token 401s on every admin leg against a real
+    // engine (hardware.py:100-103 admin=True parity, hook_channel.rs:403
+    // precedent). `contains(ADMIN_KEY)` would hide exactly that bug.
+    let bearer = format!("Authorization: Bearer {ADMIN_KEY}");
+    assert_eq!(reqs[0].auth, bearer, "admin bearer: {:?}", reqs[0].auth);
     assert_eq!(reqs[1].path, "/generate");
     assert!(reqs[1].auth.is_empty(), "pulse inference is NOT admin");
     assert_eq!(
@@ -248,10 +250,10 @@ fn pulse_engine_admin_legs_carry_upstream_wire_shapes() {
     );
     assert_eq!(reqs[2].path, "/stop_profile");
     assert_eq!(reqs[2].body, json!({}));
-    assert!(reqs[2].auth.contains(ADMIN_KEY));
+    assert_eq!(reqs[2].auth, bearer, "admin bearer: {:?}", reqs[2].auth);
     assert_eq!(reqs[3].path, "/flush_cache");
     assert_eq!(reqs[3].body, json!({}));
-    assert!(reqs[3].auth.contains(ADMIN_KEY));
+    assert_eq!(reqs[3].auth, bearer, "admin bearer: {:?}", reqs[3].auth);
 }
 
 #[test]

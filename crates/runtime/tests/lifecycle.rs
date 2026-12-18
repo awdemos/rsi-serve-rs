@@ -2282,6 +2282,37 @@ fn boot_hook_channel_unknown_engine_kind_refused() {
 }
 
 #[test]
+fn boot_hook_channel_refused_when_hot_runtime_disabled() {
+    // L3 (group-c missed-item): `disable_hot_runtime` is the operator's
+    // kill switch — the boot loop honors it (`hook_supported=false`, ping
+    // skipped) but the post-boot channel SELECTOR ignored it, handing back
+    // a live channel that writes nonce cmd files and POSTs to the engine
+    // even when the operator asked for inert. The gate precedes the kind
+    // arms and matches the 1P1D refusal precedent (typed Startup, fixed
+    // text — lifecycle.rs:1891-1896 style).
+    let fx = Fixture::new("boot-chan-hot-off");
+    let mut s = fx.spec();
+    s.disable_hot_runtime = true;
+    s.engine_kind = "sglang".to_owned();
+    let lc = fx.lifecycle(s);
+    let err = boot_hook_channel_for_lifecycle(&lc).err().expect("refused");
+    assert!(err.to_string().contains("hot runtime disabled"), "{err}");
+
+    // vLLM kinds refuse identically — the gate is kind-independent (and
+    // fires BEFORE the control-extension/token checks).
+    let fx2 = Fixture::new("boot-chan-hot-off-vllm");
+    let mut s2 = fx2.spec();
+    s2.disable_hot_runtime = true;
+    s2.engine_kind = "vllm".to_owned();
+    s2.vllm_control_enabled = true;
+    let lc2 = fx2.lifecycle(s2);
+    let err2 = boot_hook_channel_for_lifecycle(&lc2)
+        .err()
+        .expect("refused (vllm)");
+    assert!(err2.to_string().contains("hot runtime disabled"), "{err2}");
+}
+
+#[test]
 fn vllm_control_boot_pings_control_endpoint_with_generation_bearer() {
     let fx = Fixture::new("boot-chan-vllm-boot");
     let probe = ControlProbe::start();
