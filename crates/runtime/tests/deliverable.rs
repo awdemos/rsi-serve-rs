@@ -265,8 +265,14 @@ fn export_writes_full_bundle_with_exact_contents() {
     assert_eq!(acc[0]["gpu_eval_sec"], json!(14.2));
     assert_eq!(acc[0]["git_commit"], json!("opt-sha"));
     assert_eq!(acc[0]["accuracy_check"], json!({"prob_diff": 0.0}));
-    // Returned report == file content.
-    assert_eq!(report, report_file);
+    // Returned report == file content. Compare as TEXT, not re-parsed Values:
+    // serde_json's default f64 parser is not correctly rounded, so a full
+    // Value round-trip of generated_at can differ by 1 ulp (flaky ~2/20).
+    let written = format!("{}\n", serde_json::to_string_pretty(&report).unwrap());
+    assert_eq!(
+        written, text,
+        "file must be byte-exact serialization of returned report"
+    );
 
     // README.md: exact upstream lines.
     let readme = std::fs::read_to_string(out.join("README.md")).unwrap();
