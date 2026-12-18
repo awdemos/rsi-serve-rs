@@ -110,9 +110,9 @@ pub use profiling::{
     PulseClock, PulseConfig, PulseEngine, PulseError, PulseOutcome, PulseRecovery, PyFrame,
     PyHotpath, StageHotspot, StageWaterfall, SystemPulseClock, TRACE_VALID_CATEGORIES,
     WaterfallConfig, WaterfallMeasurement, attribute_python_stacks, attribute_stage_hotspots,
-    hardware_hotspots, hardware_profile_request, load_trace_document, load_trace_events,
-    measure_stage_waterfall, parse_py_frame, profile_activities, run_profile_pulse,
-    stack_profile_request,
+    hardware_hotspots, hardware_profile_request, hotspot_demand_name, hotspot_demand_share,
+    load_trace_document, load_trace_events, measure_stage_waterfall, parse_py_frame,
+    profile_activities, run_profile_pulse, stack_profile_request,
 };
 pub use quality_retest::{
     INSTRUCTION, PairedCycle, QualityConfig, QualityEngine, QualityEngineFactory, QualityError,
