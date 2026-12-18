@@ -375,8 +375,15 @@ fn live_seam_gate_pass_accepts_with_parity_flags() {
     let mut state = frozen_state();
     let run_dir = fx.root.join("run");
     fs::create_dir_all(&run_dir).unwrap();
-    let gate = GoldenGate::lock(&fx.pack_ctx("accept"), &mut state, &seam, None, &run_dir)
-        .expect("fresh lock over real HTTP must succeed");
+    let gate = GoldenGate::lock(
+        &fx.pack_ctx("accept"),
+        &mut state,
+        &seam,
+        None,
+        &run_dir,
+        None,
+    )
+    .expect("fresh lock over real HTTP must succeed");
     assert!(!gate.pack_sha().is_empty());
     assert!(run_dir.join("reference_pack.json").is_file());
 
@@ -427,8 +434,15 @@ fn live_seam_gate_fail_rejects_with_false_parity() {
     let mut state = frozen_state();
     let run_dir = fx.root.join("run");
     fs::create_dir_all(&run_dir).unwrap();
-    let gate = GoldenGate::lock(&fx.pack_ctx("reject"), &mut state, &seam, None, &run_dir)
-        .expect("fresh lock must succeed");
+    let gate = GoldenGate::lock(
+        &fx.pack_ctx("reject"),
+        &mut state,
+        &seam,
+        None,
+        &run_dir,
+        None,
+    )
+    .expect("fresh lock must succeed");
 
     let mut meas = GoldenGateMeasurements::new(
         FakeMeasurements {
