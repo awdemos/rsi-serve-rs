@@ -387,9 +387,50 @@ pub fn last_n_tf(vals: &[f64], n: usize) -> Option<Vec<f64>> {
 /// (evaluation.py:90, :136).
 pub struct HttpSeam {
     engine_kind: String,
+    host: String,
     port: u16,
     model_id: String,
+    /// Optional `Authorization: Bearer` for engines booted with an API key.
+    /// Never logged, never echoed in an error (redaction contract).
+    token: Option<String>,
     timeout: Duration,
+}
+
+/// Production boot configuration for [`HttpSeam`] (M3 prereq item 2).
+///
+/// Resolution happens caller-side (the CLI boot composes this from the
+/// lifecycle port, the served-model name, and — where an engine was booted
+/// with an API key — its bearer); the struct itself is the validated input
+/// boundary. Hand-rolled `Debug` so neither the bearer nor the base URL can
+/// leak through derived output (pass-2 redaction precedent).
+pub struct HttpSeamConfig {
+    /// `sglang` or a vLLM variant (`vllm`, `vllm-ascend`).
+    pub engine_kind: String,
+    /// `http://HOST:PORT` — loopback hosts only (`127.0.0.1`, `localhost`,
+    /// `[::1]`); the transport is plaintext TCP by design (upstream pins
+    /// `127.0.0.1`, hardware.py:112).
+    pub base_url: String,
+    /// Optional bearer token. Must be non-empty printable ASCII when set
+    /// (header-injection guard); never logged, never in errors.
+    pub token: Option<String>,
+    /// Served-model name for the vLLM payload (evaluation.py:123); may be
+    /// empty for sglang (its payload carries no model field).
+    pub model: String,
+    /// Per-request timeout; must be positive. [`HttpSeam::new`] defaults to
+    /// 120s (upstream's `_infer_one` default).
+    pub timeout: Duration,
+}
+
+impl fmt::Debug for HttpSeamConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpSeamConfig")
+            .field("engine_kind", &self.engine_kind)
+            .field("base_url", &"[REDACTED]")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("model", &self.model)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl HttpSeam {
@@ -399,10 +440,44 @@ impl HttpSeam {
     pub fn new(engine_kind: &str, port: u16) -> Self {
         Self {
             engine_kind: engine_kind.to_string(),
+            host: "127.0.0.1".to_string(),
             port,
             model_id: String::new(),
+            token: None,
             timeout: Duration::from_secs_f64(120.0),
         }
+    }
+
+    /// Production construction (M3 prereq item 2): validate a resolved
+    /// [`HttpSeamConfig`] and build the seam usable at boot. Every failure
+    /// is a fixed, sanitized string — the base URL, any query, and the
+    /// token never appear in messages (pass-2 redaction precedent; a URL
+    /// with credentials in the userinfo would otherwise leak through).
+    pub fn from_config(cfg: &HttpSeamConfig) -> Result<Self, SeamError> {
+        let (host, port) = parse_loopback_base(&cfg.base_url)?;
+        if cfg.engine_kind.trim().is_empty() {
+            return Err(SeamError::new("engine kind must not be empty"));
+        }
+        if cfg.timeout.is_zero() {
+            return Err(SeamError::new("engine seam timeout must be positive"));
+        }
+        if let Some(token) = &cfg.token {
+            // Bearer tokens ride in a request header: CR/LF or non-printable
+            // bytes would be header injection. Fixed message, no echo.
+            if token.is_empty() || !token.bytes().all(|b| (0x21..0x7f).contains(&b)) {
+                return Err(SeamError::new(
+                    "engine token must be non-empty printable ASCII",
+                ));
+            }
+        }
+        Ok(Self {
+            engine_kind: cfg.engine_kind.clone(),
+            host,
+            port,
+            model_id: cfg.model.clone(),
+            token: cfg.token.clone(),
+            timeout: cfg.timeout,
+        })
     }
 
     pub fn with_model_id(mut self, model_id: &str) -> Self {
@@ -415,9 +490,9 @@ impl HttpSeam {
         self
     }
 
-    /// `http://127.0.0.1:{port}{path}` (hardware.py:112).
+    /// `http://{host}:{port}{path}` (hardware.py:112).
     pub fn endpoint(&self, path: &str) -> String {
-        format!("http://127.0.0.1:{}{path}", self.port)
+        format!("http://{}:{}{path}", self.host, self.port)
     }
 
     pub fn path_for(&self) -> &'static str {
@@ -433,7 +508,14 @@ impl HttpSeam {
     }
 
     fn post(&self, payload: &Value, path: &str) -> Result<Value, SeamError> {
-        http_post(self.port, path, payload, self.timeout)
+        http_post(
+            &self.host,
+            self.port,
+            path,
+            payload,
+            self.timeout,
+            self.token.as_deref(),
+        )
     }
 }
 
@@ -518,6 +600,53 @@ fn io_err(e: std::io::Error) -> SeamError {
     }
 }
 
+/// Parse a boot-time engine base URL into `(host, port)` (M3 prereq item 2).
+///
+/// Accepts exactly `http://HOST:PORT` with a loopback host (`127.0.0.1`,
+/// `localhost`, or the bracketed IPv6 literal `[::1]`) — the transport is
+/// plaintext TCP and upstream pins `127.0.0.1` (hardware.py:112), so a
+/// remote or TLS base is a configuration error, not something to paper
+/// over. Userinfo, path, query, and fragment are refused: a URL carrying
+/// credentials or a query must never be accepted (and never echoed).
+///
+/// Every error is a fixed sanitized string; the input never appears in any
+/// message (pass-2 redaction precedent).
+fn parse_loopback_base(base_url: &str) -> Result<(String, u16), SeamError> {
+    let invalid = || SeamError::new("engine base URL must be http://loopback-host:port");
+    let rest = match base_url.strip_prefix("http://") {
+        Some(rest) => rest,
+        None => return Err(invalid()),
+    };
+    // No userinfo (`user[:pass]@`), path, query, or fragment — the authority
+    // must be the whole remainder.
+    if rest.contains('@') || rest.contains('/') || rest.contains('?') || rest.contains('#') {
+        return Err(invalid());
+    }
+    let (host, port_s) = match rest.rsplit_once(':') {
+        Some(v) => v,
+        None => return Err(invalid()),
+    };
+    // Bracketed IPv6 literal — the only bracketed form allowed.
+    let host = if host.starts_with('[') {
+        if !host.ends_with(']') || !host.contains("::") {
+            return Err(invalid());
+        }
+        &host[1..host.len() - 1]
+    } else {
+        host
+    };
+    if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+        return Err(SeamError::new(
+            "engine base URL host must be loopback (127.0.0.1, localhost, or [::1])",
+        ));
+    }
+    let port: u16 = port_s.parse().map_err(|_| invalid())?;
+    if port == 0 {
+        return Err(invalid());
+    }
+    Ok((host.to_string(), port))
+}
+
 /// Total response ceiling (headers + body, pre- and post-chunk-decode).
 /// Engine responses here are small JSON documents; anything past this is a
 /// hostile or compromised peer — reject instead of growing memory without
@@ -526,12 +655,14 @@ fn io_err(e: std::io::Error) -> SeamError {
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 fn http_post(
+    host: &str,
     port: u16,
     path: &str,
     payload: &Value,
     timeout: Duration,
+    token: Option<&str>,
 ) -> Result<Value, SeamError> {
-    let addr = ("127.0.0.1", port)
+    let addr = (host, port)
         .to_socket_addrs()
         .map_err(io_err)?
         .next()
@@ -543,10 +674,22 @@ fn http_post(
     let body = serde_json::to_vec(payload)
         .map_err(|e| SeamError::new(format!("payload serialization failed: {e}")))?;
     let mut req = format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\n"
     )
     .into_bytes();
+    // Engines booted with an API key (vLLM `--api-key`) require the bearer.
+    // `from_config` already rejected header-injecting tokens; the value
+    // never enters any error or log (redaction contract).
+    if let Some(token) = token {
+        req.extend_from_slice(format!("Authorization: Bearer {token}\r\n").as_bytes());
+    }
+    req.extend_from_slice(
+        format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .as_bytes(),
+    );
     req.extend_from_slice(&body);
     stream.write_all(&req).map_err(io_err)?;
     stream.flush().map_err(io_err)?;

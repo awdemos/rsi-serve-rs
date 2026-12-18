@@ -107,8 +107,9 @@ pub use retest::{
     run_replay, summarize,
 };
 pub use seam::{
-    HttpSeam, InferBatch, InferResult, InferenceSeam, SeamError, build_sglang_payload,
-    build_vllm_payload, last_n_tf, parse_sglang_response, parse_token_id, parse_vllm_response,
+    HttpSeam, HttpSeamConfig, InferBatch, InferResult, InferenceSeam, SeamError,
+    build_sglang_payload, build_vllm_payload, last_n_tf, parse_sglang_response, parse_token_id,
+    parse_vllm_response,
 };
 pub use spawner::{
     FakeProcScript, FakeProcState, FakeSpawner, ProcessSpawner, RealSpawner, SpawnCall, SpawnError,

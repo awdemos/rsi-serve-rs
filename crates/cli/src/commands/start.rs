@@ -87,12 +87,48 @@ use serde_json::{Map, Value};
 
 use crate::commands::sys;
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub struct StartArgs {
     /// Offline M1 lifecycle: MockEngineAdapter + FixtureClient (no GPU, no
-    /// LLM endpoint). Required — live engine control lands in M2.
+    /// LLM endpoint). Without it, `start` runs the LIVE engine flow
+    /// (M3 prereq item 2): real engine boot + golden gate + real LLM.
     #[arg(long)]
     pub mock_engine: bool,
+
+    /// Local model checkpoint directory — REQUIRED for the live flow
+    /// (upstream `p_start --model required=True`, run.py:628).
+    #[arg(long)]
+    pub model: Option<PathBuf>,
+
+    /// Engine kind override (`sglang` / `vllm` / `vllm-ascend`); default =
+    /// the doctor engine probe's recommendation.
+    #[arg(long)]
+    pub engine_kind: Option<String>,
+
+    /// Local HTTP port for the candidate serving engine (upstream default
+    /// 30000, run.py:640).
+    #[arg(long)]
+    pub port: Option<u16>,
+
+    /// Base-engine git repo path, or `auto` to snapshot the installed
+    /// package (upstream run.py:629).
+    #[arg(long)]
+    pub engine_src: Option<String>,
+
+    /// Golden reference pack for the boot-time lossless gate — REQUIRED for
+    /// the live flow (server-side golden tokenization is deferred; see
+    /// crates/runtime/src/golden.rs).
+    #[arg(long)]
+    pub reference_pack: Option<PathBuf>,
+
+    /// Python interpreter for engine bootstrap and unit-test subprocesses.
+    #[arg(long)]
+    pub python_bin: Option<String>,
+
+    /// Constrain the launch config to a minimal baseline (upstream
+    /// `--minimal-baseline`).
+    #[arg(long)]
+    pub minimal_baseline: bool,
 
     /// Workflow rounds before the budget stop (upstream `--max-minutes`
     /// analogue for the mock).
@@ -126,12 +162,6 @@ pub struct StartArgs {
 }
 
 pub fn run(args: StartArgs) -> ExitCode {
-    if !args.mock_engine {
-        eprintln!(
-            "start: not implemented for live engines in M1 — pass --mock-engine for the offline lifecycle (live engine control plane lands in M2)"
-        );
-        return ExitCode::from(2);
-    }
     // Upstream run.py:389-390 dispatches `--_internal-worker` (and
     // `--foreground`) into the controller; the plain `--daemon` parent
     // spawns the detached worker instead. This port keeps the M1 contract
@@ -175,7 +205,15 @@ pub fn run(args: StartArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let code = match rt.block_on(execute(&args)) {
+    let code = match rt.block_on(async {
+        if args.mock_engine {
+            execute(&args).await
+        } else {
+            // M3 prereq item 2: the live flow — fail-closed preflight first,
+            // then real engine boot + golden gate + real LLM loop.
+            super::live::execute_live(&args).await
+        }
+    }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             // No env values in errors (T4 redaction contract); mock lifecycle
@@ -240,13 +278,17 @@ fn controller_lease() -> Result<std::fs::File> {
 fn spawn_detached(args: &StartArgs) -> Result<()> {
     let (runs_root, run_dir) = resolve_run_dirs(args)?;
     // Initializing board (upstream :394-397 — only when absent, so a
-    // re-attach into an existing run dir never clobbers state).
-    let board_path = run_dir.join("shared_board.json");
-    if !board_path.is_file() {
-        let scenario = MockScenario::new(args.rounds as usize);
-        let mut initializing = seed_board(&scenario);
-        initializing.status = "initializing".to_string();
-        write_atomic(&initializing, &board_path)?;
+    // re-attach into an existing run dir never clobbers state). Mock only:
+    // the live worker seeds its own zeroed board after preflight, so a
+    // doomed live start never leaves a mock-seeded board behind.
+    if args.mock_engine {
+        let board_path = run_dir.join("shared_board.json");
+        if !board_path.is_file() {
+            let scenario = MockScenario::new(args.rounds as usize);
+            let mut initializing = seed_board(&scenario);
+            initializing.status = "initializing".to_string();
+            write_atomic(&initializing, &board_path)?;
+        }
     }
     // Deterministic `latest` -> the NAMED run dir (upstream
     // `_update_latest_symlink(run_dir)`, run.py:39-48 / :398) — best-effort
@@ -280,9 +322,34 @@ fn spawn_detached(args: &StartArgs) -> Result<()> {
     // plus the injected run dir and the hidden worker marker.
     let exe = std::env::current_exe().context("failed to resolve current exe")?;
     let mut child = std::process::Command::new(exe);
+    child.arg("start");
+    if args.mock_engine {
+        child.arg("--mock-engine");
+    }
+    // Live-flow flags (M3 prereq item 2): forward the PARSED values so the
+    // worker re-runs the same fail-closed preflight + boot.
+    if let Some(m) = &args.model {
+        child.args(["--model", &m.display().to_string()]);
+    }
+    if let Some(k) = &args.engine_kind {
+        child.args(["--engine-kind", k]);
+    }
+    if let Some(p) = args.port {
+        child.args(["--port", &p.to_string()]);
+    }
+    if let Some(s) = &args.engine_src {
+        child.args(["--engine-src", s]);
+    }
+    if let Some(r) = &args.reference_pack {
+        child.args(["--reference-pack", &r.display().to_string()]);
+    }
+    if let Some(pb) = &args.python_bin {
+        child.args(["--python-bin", pb]);
+    }
+    if args.minimal_baseline {
+        child.arg("--minimal-baseline");
+    }
     child
-        .arg("start")
-        .arg("--mock-engine")
         .args(["--rounds", &args.rounds.to_string()])
         .args(["--runs-root", &runs_root.display().to_string()])
         .args(["--run-dir", &run_dir.display().to_string()]);
@@ -332,7 +399,7 @@ fn spawn_detached(args: &StartArgs) -> Result<()> {
 /// (canonicalized — upstream cmd_start resolves it too, run.py:384-385;
 /// the banner, the `latest` link, and the child argv all carry the real
 /// absolute path).
-fn resolve_run_dirs(args: &StartArgs) -> Result<(PathBuf, PathBuf)> {
+pub(crate) fn resolve_run_dirs(args: &StartArgs) -> Result<(PathBuf, PathBuf)> {
     let runs_root = args
         .runs_root
         .clone()
@@ -595,7 +662,7 @@ async fn execute(args: &StartArgs) -> Result<()> {
 
 /// Upstream trial print (`orchestration/scheduler.py:731-742`), mock-styled
 /// prefix. No env values — scripted numbers only.
-fn print_trial(rec: &rsi_governance::AttemptRecord) {
+pub(crate) fn print_trial(rec: &rsi_governance::AttemptRecord) {
     let ts = utc_hhmmss(now_secs());
     if rec.accepted {
         println!(
@@ -629,7 +696,7 @@ fn print_trial(rec: &rsi_governance::AttemptRecord) {
 // ---------------------------------------------------------------------------
 
 /// Python `str(float)` rendering (same rule as the workspace helpers).
-fn py_f64(x: f64) -> String {
+pub(crate) fn py_f64(x: f64) -> String {
     if x.is_finite() && x.fract() == 0.0 && x.abs() < 1e16 {
         format!("{x:.1}")
     } else {
@@ -716,9 +783,7 @@ mod tests {
             rounds: 1,
             runs_root: Some(root.join("runs")),
             run_dir: Some(messy),
-            daemon: false,
-            keep_server_alive: false,
-            worker: false,
+            ..Default::default()
         };
         let (runs_root, run_dir) = resolve_run_dirs(&args).expect("resolve");
         assert_eq!(run_dir, std::fs::canonicalize(&nested).unwrap());

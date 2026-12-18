@@ -20,6 +20,7 @@ use rsi_runtime::{KillSignal, accelerator_lock_path, os_kill};
 
 pub mod demo;
 pub mod doctor;
+pub mod live;
 pub mod start;
 
 const NOT_IMPLEMENTED_EXIT_CODE: u8 = 2;
