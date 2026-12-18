@@ -772,3 +772,91 @@ fn history_feeds_back_compacted_into_next_prompt() {
     assert_eq!(hist[0]["result"]["ok"], json!(false));
     assert_eq!(payload["last_error"], json!(""));
 }
+
+// ---------------------------------------------------------------------------
+// D-L1 hardening (adv-review 2026-12-18): artifact leaf sanitization +
+// capped proposal-error value
+// ---------------------------------------------------------------------------
+
+fn string_leaves(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|x| string_leaves(x, out)),
+        Value::Object(map) => map.values().for_each(|x| string_leaves(x, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn artifact_leaves_carry_no_agent_control_bytes() {
+    // D-L1 (hardening, documented deviation): artifacts are written
+    // leaf-sanitized (mirror of the prompt re-entry path) — an ESC chosen
+    // by the agent in a rejected tool name must not ride into the artifact
+    // (upstream writes raw; serde only JSON-escapes for validity, and any
+    // raw-rendering consumer would see agent-controlled control bytes).
+    let (mut h, _td) = harness(
+        vec![(
+            json!({"action": "tool", "tool": "pwn\u{1b}[2J", "args": {}}),
+            1.0,
+            10.0,
+        )],
+        json!({}),
+    );
+    let stop = AtomicBool::new(false);
+    h.runner.run_one_workflow_round(&stop).unwrap();
+    let root = h.run_dir.join("direct_goal");
+    for name in ["00001-proposal.json", "00001-result.json"] {
+        let bytes = std::fs::read(root.join(name)).unwrap();
+        assert!(!bytes.contains(&0x1b), "raw ESC byte in {name}");
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut leaves = Vec::new();
+        string_leaves(&parsed, &mut leaves);
+        for s in &leaves {
+            assert!(
+                !s.chars().any(char::is_control),
+                "control char in {name} leaf: {s:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn proposal_error_embeds_only_a_capped_value() {
+    // D-L1: or_object embeds the offending proposal value into the typed
+    // error — char-capped so an agent-controlled value can never blow up
+    // the message (upstream formats the raw repr unbounded).
+    let huge = format!("\u{1b}{}", "A".repeat(5000));
+    let (mut h, _td) = harness(
+        vec![(
+            json!({
+                "action": "submit",
+                "launch_updates": {"\u{1b}[2J": 1},
+                "env_updates": huge,
+            }),
+            1.0,
+            10.0,
+        )],
+        json!({}),
+    );
+    let stop = AtomicBool::new(false);
+    let err = h.runner.run_one_workflow_round(&stop).unwrap_err();
+    let DirectGoalError::Proposal(msg) = &err else {
+        panic!("expected Proposal, got {err:?}");
+    };
+    assert!(msg.starts_with("env_updates must be an object"), "{msg}");
+    assert!(
+        msg.chars().count() <= 260,
+        "embedded value must be capped, got {} chars",
+        msg.chars().count()
+    );
+    // The pre-dispatch proposal artifact is leaf-sanitized too.
+    let bytes = std::fs::read(h.run_dir.join("direct_goal/00001-proposal.json")).unwrap();
+    assert!(!bytes.contains(&0x1b));
+    let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut leaves = Vec::new();
+    string_leaves(&parsed, &mut leaves);
+    assert!(
+        leaves.iter().all(|s| !s.chars().any(char::is_control)),
+        "proposal artifact leaves must be sanitized"
+    );
+}
