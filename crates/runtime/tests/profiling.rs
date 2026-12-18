@@ -723,3 +723,414 @@ fn fast_profile_report_capture_status_and_error_defaults() {
     .to_json();
     assert_eq!(kept["profile_error"], json!("RuntimeError: boom"));
 }
+
+// ---------------------------------------------------------------------------
+// M4 follow-up (M3 open item): the live pulse loop — start_profile → bounded
+// probe sampling → stop_profile → quiesce barrier (profiling.py:231-272,
+// :133-161). Orchestration is REAL behind injected seams; the engine HTTP
+// legs, SSH trace retrieval, and restart/re-gate recovery are wiring points
+// (deferred-seam precedent: workspace.rs DeferredHookShimInstaller).
+// Hermetic: fake engine + fake clock; no network, no GPU, no engine.
+// ---------------------------------------------------------------------------
+
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use rsi_runtime::profiling::{
+    DeferredPulseRecovery, PulseClock, PulseConfig, PulseEngine, PulseError, PulseOutcome,
+    PulseRecovery, SystemPulseClock, run_profile_pulse,
+};
+use rsi_runtime::seam::SeamError;
+
+#[derive(Default)]
+struct PulseLog {
+    starts: Vec<Value>,
+    infers: Vec<(Vec<i64>, usize)>,
+    stops: usize,
+    flushes: usize,
+}
+
+struct FakePulseClock {
+    t: Arc<StdMutex<f64>>,
+    sleeps: Arc<StdMutex<Vec<Duration>>>,
+}
+
+impl FakePulseClock {
+    fn new() -> Self {
+        Self {
+            t: Arc::new(StdMutex::new(0.0)),
+            sleeps: Arc::new(StdMutex::new(Vec::new())),
+        }
+    }
+}
+
+impl PulseClock for FakePulseClock {
+    fn now_secs(&self) -> f64 {
+        *self.t.lock().unwrap()
+    }
+    fn sleep(&self, d: Duration) {
+        self.sleeps.lock().unwrap().push(d);
+        *self.t.lock().unwrap() += d.as_secs_f64();
+    }
+}
+
+struct FakePulseEngine {
+    log: Arc<StdMutex<PulseLog>>,
+    clock: Arc<FakePulseClock>,
+    start_err: Option<String>,
+    /// 1-based index of the probe whose inference fails (None = all pass).
+    infer_err_at: Option<usize>,
+    stop_err: Option<String>,
+    /// Scripted `/flush_cache` barrier result (Ok value or Err message).
+    flush: Result<Value, String>,
+    advance_per_infer: f64,
+}
+
+impl FakePulseEngine {
+    fn new(clock: Arc<FakePulseClock>) -> Self {
+        Self {
+            log: Arc::new(StdMutex::new(PulseLog::default())),
+            clock,
+            start_err: None,
+            infer_err_at: None,
+            stop_err: None,
+            flush: Ok(Value::Bool(true)),
+            advance_per_infer: 0.0,
+        }
+    }
+}
+
+impl PulseEngine for FakePulseEngine {
+    fn endpoint_label(&self) -> String {
+        "fake:1".to_string()
+    }
+    fn start_profile(&self, request: &Value) -> Result<(), SeamError> {
+        self.log.lock().unwrap().starts.push(request.clone());
+        match &self.start_err {
+            None => Ok(()),
+            Some(e) => Err(SeamError::new(e.clone())),
+        }
+    }
+    fn pulse_infer(&self, input_ids: &[i64], max_new: usize) -> Result<(), SeamError> {
+        let mut log = self.log.lock().unwrap();
+        let idx = log.infers.len() + 1;
+        log.infers.push((input_ids.to_vec(), max_new));
+        drop(log);
+        *self.clock.t.lock().unwrap() += self.advance_per_infer;
+        match self.infer_err_at {
+            Some(n) if n == idx => Err(SeamError::new(format!("probe {idx} boom"))),
+            _ => Ok(()),
+        }
+    }
+    fn stop_profile(&self) -> Result<(), SeamError> {
+        self.log.lock().unwrap().stops += 1;
+        match &self.stop_err {
+            None => Ok(()),
+            Some(e) => Err(SeamError::new(e.clone())),
+        }
+    }
+    fn flush_cache(&self) -> Result<Value, SeamError> {
+        self.log.lock().unwrap().flushes += 1;
+        self.flush.clone().map_err(SeamError::new)
+    }
+}
+
+struct FakeRecovery {
+    calls: Arc<StdMutex<usize>>,
+    outcome: Result<Option<String>, String>,
+}
+
+impl FakeRecovery {
+    fn new(outcome: Result<Option<String>, String>) -> Self {
+        Self {
+            calls: Arc::new(StdMutex::new(0)),
+            outcome,
+        }
+    }
+}
+
+impl PulseRecovery for FakeRecovery {
+    fn restart_and_regate(&self) -> Result<Option<String>, SeamError> {
+        *self.calls.lock().unwrap() += 1;
+        match &self.outcome {
+            Ok(o) => Ok(o.clone()),
+            Err(e) => Err(SeamError::new(e.clone())),
+        }
+    }
+}
+
+fn pulse_cfg() -> PulseConfig {
+    PulseConfig {
+        trace_dir: "/run/prof_1".to_string(),
+        activities: vec!["CPU".to_string(), "GPU".to_string()],
+        probes: vec![vec![7i64; 2000], vec![1, 2, 3, 4, 5]],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn pulse_loop_happy_path_parity() {
+    let clock = Arc::new(FakePulseClock::new());
+    let engine = FakePulseEngine::new(clock.clone());
+    let recovery = FakeRecovery::new(Ok(None));
+    let out: PulseOutcome =
+        run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).expect("clean pulse");
+
+    // start body == hardware_profile_request exact (profiling.py:234-241).
+    let log = engine.log.lock().unwrap();
+    assert_eq!(log.starts.len(), 1);
+    assert_eq!(
+        log.starts[0],
+        hardware_profile_request("/run/prof_1", &["CPU", "GPU"])
+    );
+    // Probes: golden inputs capped at 1024 tokens, max_new 16 (:253); the
+    // second (short) probe passes through whole.
+    assert_eq!(log.infers.len(), 2);
+    assert_eq!(log.infers[0].0.len(), 1024);
+    assert_eq!(log.infers[0].1, 16);
+    assert_eq!(log.infers[1].0, vec![1, 2, 3, 4, 5]);
+    assert_eq!(log.infers[1].1, 16);
+    // Stop + settle + barrier (:257-269, :261, :147).
+    assert_eq!(log.stops, 1);
+    assert_eq!(log.flushes, 1);
+    drop(log);
+    assert_eq!(
+        *clock.sleeps.lock().unwrap(),
+        vec![Duration::from_millis(800)]
+    );
+
+    assert_eq!(out.pulses_completed, 2);
+    assert_eq!(out.probes_planned, 2);
+    assert_eq!(out.profile_error, None);
+    assert_eq!(
+        out.profile_cleanup.as_deref(),
+        Some("all_endpoints_quiescent")
+    );
+    assert_eq!(out.profile_cleanup_error, None);
+    assert!(!out.restarted_and_regated);
+    assert_eq!(*recovery.calls.lock().unwrap(), 0);
+    // cleanup_sec stamped off the clock seam, Python round(x, 3) (:161).
+    assert_eq!(out.wall_sec, 0.8);
+}
+
+#[test]
+fn pulse_loop_budget_bounds_duration() {
+    // Port-added wall guard: a slow/hung engine seam can never stretch the
+    // profiling window past the budget — sampling stops, stop+quiesce still
+    // run (the engine must never be left mid-export).
+    let clock = Arc::new(FakePulseClock::new());
+    let mut engine = FakePulseEngine::new(clock.clone());
+    engine.advance_per_infer = 1.0;
+    let recovery = FakeRecovery::new(Ok(None));
+    let mut cfg = pulse_cfg();
+    cfg.probes = (0..8).map(|i| vec![i as i64]).collect();
+    cfg.budget = Duration::from_secs(3);
+    let out = run_profile_pulse(&engine, &recovery, &*clock, &cfg).expect("bounded pulse");
+
+    assert_eq!(out.pulses_completed, 3);
+    assert_eq!(out.probes_planned, 3, "deadline checked before planning");
+    let err = out.profile_error.expect("budget cutoff must be loud");
+    assert!(err.contains("budget"), "got: {err}");
+    let log = engine.log.lock().unwrap();
+    assert_eq!(log.stops, 1);
+    assert_eq!(log.flushes, 1);
+    assert_eq!(
+        out.profile_cleanup.as_deref(),
+        Some("all_endpoints_quiescent")
+    );
+}
+
+#[test]
+fn pulse_loop_barrier_refusal_routes_to_recovery() {
+    // profiling.py:148 — success=false refuses the barrier; recovery
+    // (:153-159) restarts + re-gates; passing gate stamps the exact string.
+    let clock = Arc::new(FakePulseClock::new());
+    let mut engine = FakePulseEngine::new(clock.clone());
+    engine.flush = Ok(json!({ "success": false }));
+    let recovery = FakeRecovery::new(Ok(None));
+    let out = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).expect("regated");
+
+    assert_eq!(*recovery.calls.lock().unwrap(), 1);
+    assert!(out.restarted_and_regated);
+    assert_eq!(
+        out.profile_cleanup.as_deref(),
+        Some("restarted_and_numerically_checked")
+    );
+    assert_eq!(
+        out.profile_cleanup_error.as_deref(),
+        Some("RuntimeError: Post-profile barrier refused by fake:1")
+    );
+    // The pulse itself still completed before the barrier.
+    assert_eq!(out.pulses_completed, 2);
+}
+
+#[test]
+fn pulse_loop_regate_failure_is_the_exact_upstream_error() {
+    // profiling.py:158 — 'Post-profile service recovery failed numerical
+    // gate: ' + reason; the run RAISES (no silent pass).
+    let clock = Arc::new(FakePulseClock::new());
+    let mut engine = FakePulseEngine::new(clock.clone());
+    engine.flush = Ok(Value::Bool(false)); // `result is False` parity (:148)
+    let recovery = FakeRecovery::new(Ok(Some("accuracy regressed 3%".to_string())));
+    let err = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Post-profile service recovery failed numerical gate: accuracy regressed 3%"
+    );
+}
+
+#[test]
+fn pulse_loop_barrier_acceptance_is_strict_python_identity() {
+    // :148 — refusal is `result is False` or a dict with success is False /
+    // ok is False. Only those shapes refuse; everything else accepts.
+    for (flush, expect_refusal) in [
+        (Ok(json!(false)), true),
+        (Ok(json!({ "success": false })), true),
+        (Ok(json!({ "ok": false })), true),
+        (Ok(json!({ "success": true })), false),
+        (Ok(json!(null)), false),
+        (Ok(json!(true)), false),
+        (Ok(json!("quiescent")), false),
+    ] {
+        let clock = Arc::new(FakePulseClock::new());
+        let mut engine = FakePulseEngine::new(clock.clone());
+        engine.flush = flush.clone();
+        let recovery = FakeRecovery::new(Ok(None));
+        let out = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).unwrap();
+        if expect_refusal {
+            assert_eq!(*recovery.calls.lock().unwrap(), 1, "flush={flush:?}");
+            assert!(out.restarted_and_regated);
+        } else {
+            assert_eq!(*recovery.calls.lock().unwrap(), 0, "flush={flush:?}");
+            assert_eq!(
+                out.profile_cleanup.as_deref(),
+                Some("all_endpoints_quiescent"),
+                "flush={flush:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pulse_loop_start_error_records_and_still_stops_and_quiesces() {
+    // profiling.py:242 — profile_active is set BEFORE start, so a failed
+    // start still reaches the stop+quiesce finally block (:357-358 fold).
+    let clock = Arc::new(FakePulseClock::new());
+    let mut engine = FakePulseEngine::new(clock.clone());
+    engine.start_err = Some("start refused".to_string());
+    let recovery = FakeRecovery::new(Ok(None));
+    let out = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).expect("quiesced");
+
+    let log = engine.log.lock().unwrap();
+    assert!(log.infers.is_empty(), "no sampling after a failed start");
+    assert_eq!(log.stops, 1);
+    assert_eq!(log.flushes, 1);
+    drop(log);
+    assert_eq!(out.pulses_completed, 0);
+    assert_eq!(
+        out.profile_error.as_deref(),
+        Some("SeamError: start refused")
+    );
+    assert_eq!(
+        out.profile_cleanup.as_deref(),
+        Some("all_endpoints_quiescent")
+    );
+}
+
+#[test]
+fn pulse_loop_infer_error_records_and_quiesces() {
+    // :252-253 + :357-358 — a probe failure folds into profile_error; the
+    // remaining probes are skipped, stop+quiesce still run.
+    let clock = Arc::new(FakePulseClock::new());
+    let mut engine = FakePulseEngine::new(clock.clone());
+    engine.infer_err_at = Some(2);
+    let recovery = FakeRecovery::new(Ok(None));
+    let out = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).expect("quiesced");
+
+    assert_eq!(out.pulses_completed, 1);
+    assert_eq!(
+        out.profile_error.as_deref(),
+        Some("SeamError: probe 2 boom")
+    );
+    let log = engine.log.lock().unwrap();
+    assert_eq!(log.infers.len(), 2, "failure breaks the sampling loop");
+    assert_eq!(log.stops, 1);
+    assert_eq!(log.flushes, 1);
+    assert_eq!(
+        out.profile_cleanup.as_deref(),
+        Some("all_endpoints_quiescent")
+    );
+}
+
+#[test]
+fn pulse_loop_stop_error_is_suppressed_like_upstream() {
+    // :256-269 — contextlib.suppress around /stop_profile: a failing stop
+    // never derails the quiesce barrier.
+    let clock = Arc::new(FakePulseClock::new());
+    let mut engine = FakePulseEngine::new(clock.clone());
+    engine.stop_err = Some("stop refused".to_string());
+    let recovery = FakeRecovery::new(Ok(None));
+    let out = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).expect("quiesced");
+    assert_eq!(
+        out.profile_cleanup.as_deref(),
+        Some("all_endpoints_quiescent")
+    );
+    assert_eq!(out.pulses_completed, 2);
+}
+
+#[test]
+fn pulse_loop_flush_transport_error_routes_to_recovery() {
+    // An unreachable barrier endpoint takes the same except branch (:151).
+    let clock = Arc::new(FakePulseClock::new());
+    let mut engine = FakePulseEngine::new(clock.clone());
+    engine.flush = Err("flush down".to_string());
+    let recovery = FakeRecovery::new(Ok(None));
+    let out = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).expect("regated");
+    assert_eq!(*recovery.calls.lock().unwrap(), 1);
+    assert_eq!(
+        out.profile_cleanup_error.as_deref(),
+        Some("SeamError: flush down")
+    );
+    assert!(out.restarted_and_regated);
+}
+
+#[test]
+fn pulse_loop_recovery_seam_failure_propagates() {
+    // :154 — an exception inside the recovery branch propagates (upstream
+    // does not catch it); the pulse run fails loudly.
+    let clock = Arc::new(FakePulseClock::new());
+    let mut engine = FakePulseEngine::new(clock.clone());
+    engine.flush = Ok(json!({ "ok": false }));
+    let recovery = FakeRecovery::new(Err("restart crashed".to_string()));
+    let err = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).unwrap_err();
+    assert!(
+        matches!(err, PulseError::RecoveryFailed(_)),
+        "recovery seam failure must be typed, got: {err:?}"
+    );
+    assert_eq!(err.to_string(), "restart crashed");
+}
+
+#[test]
+fn deferred_pulse_recovery_is_loud_not_silent() {
+    // Deferred-seam precedent (workspace.rs DeferredHookShimInstaller): the
+    // unwired recovery installer refuses with a typed error — a refused
+    // barrier can never masquerade as a clean quiesce.
+    let clock = Arc::new(FakePulseClock::new());
+    let mut engine = FakePulseEngine::new(clock.clone());
+    engine.flush = Ok(Value::Bool(false));
+    let err =
+        run_profile_pulse(&engine, &DeferredPulseRecovery, &*clock, &pulse_cfg()).unwrap_err();
+    assert!(matches!(err, PulseError::RecoveryFailed(_)), "got: {err:?}");
+    assert!(err.to_string().contains("not wired"), "got: {err}");
+}
+
+#[test]
+fn system_pulse_clock_sleeps_and_monotones() {
+    // The real clock: monotonic now_secs + real sleep (smoke; the loop tests
+    // drive the fake).
+    let clock = SystemPulseClock::new();
+    let t0 = clock.now_secs();
+    clock.sleep(Duration::from_millis(20));
+    assert!(clock.now_secs() > t0);
+    let _ = clock.now_secs();
+}
