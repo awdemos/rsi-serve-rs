@@ -468,3 +468,139 @@ fn update_agent_status_sanitizes_detail_and_target() {
     assert_eq!(ag.detail, "Synthesizing Coarse-to-Fine hypothesis");
     assert_eq!(ag.target, "kernel::rmsnorm");
 }
+
+/// Upstream `tests/test_gpu_dispatch.py:31-55`
+/// (test_queue_publish_does_not_release_another_agents_gpu_lock): while one
+/// agent holds the GPU lock for an accuracy eval, the scheduler's queue/
+/// telemetry publishes must not drop the foreign holder's lock. The port's
+/// publish seam is [`LiveBoard::set_gpu_lock_state`] +
+/// [`LiveBoard::refresh_scheduler_telemetry`]; the pin: a held lock survives
+/// unrelated board mutations (rival attempt, status refresh, telemetry
+/// refresh) byte-for-byte, and the telemetry refresh updates ONLY the
+/// queue-telemetry fields.
+#[test]
+fn gpu_lock_state_survives_concurrent_board_mutations() {
+    let tmp = TempDir::new("gpu-lock");
+    let board = LiveBoard::new(tmp.0.join("shared_board.json"), SharedBoard::default());
+    board
+        .set_gpu_lock_state(
+            true,
+            "agent_schedule",
+            "accuracy",
+            "scope-acc",
+            Some(2),
+            1.5,
+        )
+        .unwrap();
+
+    // Unrelated mutations by a rival agent + scheduler telemetry publishes.
+    let rec = AttemptRecord {
+        seq_id: 1,
+        agent_id: "agent_kernel_norm".to_string(),
+        role: "kernel_norm".to_string(),
+        target_scope: "scope-kn".to_string(),
+        hypothesis: "h".to_string(),
+        accepted: false,
+        apply_mode: "hot_fast".to_string(),
+        reject_reason: "no gain".to_string(),
+        gpu_eval_sec: 1.0,
+        ..Default::default()
+    };
+    board
+        .record_attempt(
+            &PatchRequest {
+                agent_id: "agent_kernel_norm".to_string(),
+                ..Default::default()
+            },
+            &rec,
+        )
+        .unwrap();
+    board
+        .update_agent_status(
+            "agent_kernel_norm",
+            "kernel_norm",
+            "working",
+            "d",
+            "t",
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    board.refresh_scheduler_telemetry(3, 4).unwrap();
+
+    let snap = board.snapshot();
+    assert!(snap.gpu_lock.locked, "a foreign lock must never be dropped");
+    assert_eq!(snap.gpu_lock.holder, "agent_schedule");
+    assert_eq!(snap.gpu_lock.stage, "accuracy");
+    assert_eq!(snap.gpu_lock.target_scope, "scope-acc");
+    assert_eq!(snap.gpu_lock.gpu_busy_total_s, 1.5);
+    // Telemetry-only fields DID update (the publish happened — it just
+    // could not touch the lock ownership fields).
+    assert_eq!(snap.gpu_lock.scheduler.pending_requests, 3);
+    assert_eq!(snap.gpu_lock.ready_queue_depth, 4);
+}
+
+/// Upstream `tests/test_opensource_and_bilingual.py:205-212`
+/// (test_roofline_hopper_alias_and_hypothesis_sanitization, backtick parity
+/// arm): `_clean_hypothesis_text` truncates at 1200 chars but must never
+/// leave an odd number of backticks — an unclosed markdown code fence would
+/// leak into every downstream prompt. The writer closes the fence.
+#[test]
+fn hypothesis_truncation_keeps_backticks_balanced() {
+    let tmp = TempDir::new("hyp-backtick");
+    let board = LiveBoard::new(tmp.0.join("shared_board.json"), SharedBoard::default());
+    // Three backticks (odd) with the overrun entirely past the 1200 window:
+    // truncation alone would leave the fence unclosed.
+    let hypothesis = format!(
+        "Enable `chunked_prefill_size=16384` and `{}",
+        "x".repeat(1300)
+    );
+    let rec = AttemptRecord {
+        seq_id: 1,
+        agent_id: "agent_kernel_norm".to_string(),
+        role: "kernel_attn".to_string(),
+        target_scope: "scope".to_string(),
+        hypothesis: hypothesis.clone(),
+        accepted: true,
+        apply_mode: "hot_fast".to_string(),
+        after_ms: Some(80.0),
+        after_tok_s: Some(20.0),
+        speedup_pct: 25.0,
+        byte_exact_passed: true,
+        unit_test_passed: true,
+        gpu_eval_sec: 1.0,
+        git_commit: "c".to_string(),
+        ..Default::default()
+    };
+    board
+        .record_attempt(
+            &PatchRequest {
+                hypothesis: hypothesis.clone(),
+                ..Default::default()
+            },
+            &rec,
+        )
+        .unwrap();
+    let h = &board.snapshot().accepted_ledger[0].hypothesis;
+    let n_ticks = h.matches('`').count();
+    assert_eq!(
+        n_ticks % 2,
+        0,
+        "backtick count must stay even (fence closed), got {n_ticks}: {h:?}"
+    );
+    assert!(
+        h.starts_with("Enable `chunked_prefill_size=16384` and `"),
+        "head must survive truncation: {h:?}"
+    );
+    assert!(
+        h.ends_with("...`"),
+        "truncation marker + closing fence expected, got tail: {:?}",
+        h.chars().rev().take(6).collect::<String>()
+    );
+    assert!(
+        h.chars().count() <= 1200 + 4,
+        "1200-char window + '...' + closing backtick, got {}",
+        h.chars().count()
+    );
+}
