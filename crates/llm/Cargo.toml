@@ -8,5 +8,9 @@ edition = "2024"
 regex = { workspace = true }
 reqwest = { workspace = true }
 rsi-runtime = { path = "../runtime" }
-serde_json = { workspace = true }
+# preserve_order: the auditor's user prompt is byte-parity with upstream
+# `json.dumps(summary, indent=2)` (insertion key order — outer_evolution.py:152);
+# feature unification already forces this in workspace builds, the explicit
+# declaration keeps `cargo test -p rsi-llm` self-consistent. No new crate.
+serde_json = { workspace = true, features = ["preserve_order"] }
 tokio = { workspace = true }
