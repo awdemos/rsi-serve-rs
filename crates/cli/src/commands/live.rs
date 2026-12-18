@@ -46,7 +46,9 @@ use anyhow::{Context, Result, bail};
 use rsi_board::LiveBoard;
 use rsi_llm::{LlmConfig, ReqwestClient};
 use rsi_runtime::SpeedSample;
-use rsi_runtime::golden::{GoldenState, PackContext, WorkloadContract};
+use rsi_runtime::golden::{
+    GoldenState, PackAnchorStrength, PackContext, WorkloadContract, repo_anchor_dir,
+};
 use rsi_runtime::hook_channel::{HookChannel, HookCmd, real_hook_channel_for_lifecycle};
 use rsi_runtime::hotswap::{
     DEFAULT_MIN_GAIN_PCT, GoldenGate, GoldenGateMeasurements, HotSwapState, SeamError,
@@ -99,6 +101,10 @@ pub struct LivePlan {
     pub port: u16,
     pub reference_pack: PathBuf,
     pub python_bin: String,
+    /// The boot process's working directory — the repo root the out-of-band
+    /// golden anchor lives under (`repo_anchor_dir` → `<repo_root>/.redrsi/
+    /// anchors`, same trust tier as `.redrsi.env`, M3 integration thread 1).
+    pub repo_root: PathBuf,
 }
 
 /// Real probing wrapper: engine probe + LLM env resolution, then the pure
@@ -126,6 +132,7 @@ pub fn preflight(args: &StartArgs) -> std::result::Result<LivePlan, String> {
             .python_bin
             .clone()
             .unwrap_or_else(|| "python3".to_string()),
+        repo_root,
     })
 }
 
@@ -824,14 +831,37 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
         },
     };
     let mut golden = GoldenState::default();
+    // M3 integration thread 1: the repo root is threaded to boot, so the
+    // gate delegates to the out-of-band-anchored lock (`repo_anchor_dir`
+    // → `<repo_root>/.redrsi/anchors`, outside any run dir). Fail closed
+    // on any pin mismatch; a missing pin degrades to a LOUD WeakSidecar.
+    let anchor_dir = repo_anchor_dir(&plan.repo_root);
     let gate = GoldenGate::lock(
         &ctx,
         &mut golden,
         seam_static,
         Some(&plan.reference_pack),
         &run_dir,
+        Some(&anchor_dir),
     )
     .map_err(|e| anyhow::anyhow!("golden gate lock failed: {e}"))?;
+    // Honest anchor stamp at boot — WeakSidecar is NEVER reported as
+    // out-of-band (the load path also echoed the diagnostic to stderr).
+    match gate.anchor_strength() {
+        Some(PackAnchorStrength::OutOfBand) => println!(
+            "[rsi-serve] Golden gate anchored OUT-OF-BAND (pack {} @ {})",
+            gate.pack_sha(),
+            anchor_dir.display()
+        ),
+        Some(PackAnchorStrength::WeakSidecar) => eprintln!(
+            "[rsi-serve] WARNING: golden gate anchor is WEAK (sidecar-only, no out-of-band pin at {}): {}",
+            anchor_dir.display(),
+            gate.anchor_diagnostic().unwrap_or("no diagnostic recorded"),
+        ),
+        None => eprintln!(
+            "[rsi-serve] WARNING: golden gate lock returned no anchor strength (unanchored lock)"
+        ),
+    }
 
     // -- adapter + baseline ----------------------------------------------------
     let mut hs = HotSwapState::new(engine_dir.clone(), &ws.engine_kind);

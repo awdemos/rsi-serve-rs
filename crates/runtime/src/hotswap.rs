@@ -37,7 +37,8 @@ use rsi_governance::{PatchRequest, sha256_hex};
 use serde_json::{Map, Value, json};
 
 use crate::golden::{
-    GoldenError, GoldenState, PackContext, lock_verified_golden_reference, run_golden_accuracy,
+    GoldenError, GoldenState, PackAnchorStrength, PackContext,
+    lock_verified_golden_reference, lock_verified_golden_reference_anchored, run_golden_accuracy,
 };
 use crate::hook_channel::{HookChannel, HookCmd};
 use crate::measurement::SpeedSample;
@@ -953,10 +954,12 @@ fn hooks_ok(hooks: &dyn HookChannel, cmd: &HookCmd, timeout: Duration) -> bool {
 /// The frozen two-level lossless reference bound to an inference seam — the
 /// production caller of [`run_golden_accuracy`] (pass2 HIGH-1: until T4 the
 /// gate had NO production callers, so acceptance was engine-self-asserted).
-/// Boot via [`GoldenGate::lock`] (loads the anchored reference pack, or
-/// locks a fresh one via [`lock_verified_golden_reference`]); every
-/// transaction's accuracy phase calls [`GoldenGate::check`], so acceptance
-/// can never move `current_best_*` / the ledger before the gate passes.
+/// Boot via [`GoldenGate::lock`] (loads the reference pack, or locks a fresh
+/// one; with an `anchor_dir` threaded to boot it delegates to the M3
+/// out-of-band-anchored lock and stamps the anchor `strength` honestly);
+/// every transaction's accuracy phase calls [`GoldenGate::check`], so
+/// acceptance can never move `current_best_*` / the ledger before the gate
+/// passes.
 ///
 /// Upstream holds the frozen state on the engine (`_golden_state`,
 /// `_golden_reference`); here the gate owns a frozen [`GoldenState`] clone —
@@ -965,6 +968,15 @@ pub struct GoldenGate<'a> {
     state: GoldenState,
     seam: &'a dyn InferenceSeam,
     pack_sha: String,
+    /// Honest out-of-band anchor verdict from the lock (M3 integration,
+    /// prereq-golden-anchoring §Integration point): `None` = unanchored
+    /// (T4 sidecar-only) lock. Downstream stamping must NEVER present a
+    /// [`PackAnchorStrength::WeakSidecar`] as [`PackAnchorStrength::OutOfBand`].
+    anchor: Option<PackAnchorStrength>,
+    /// The weak-anchor diagnostic (present exactly when `anchor` is
+    /// `WeakSidecar`); `load_reference_pack_anchored` also echoes it to
+    /// stderr at load time — never a silent fail-open.
+    anchor_diagnostic: Option<String>,
 }
 
 impl<'a> GoldenGate<'a> {
@@ -977,18 +989,46 @@ impl<'a> GoldenGate<'a> {
     /// under `run_dir`. `state` must carry pre-filled `inputs` on the
     /// fresh-lock path (`_tokenize_golden_texts_via_server` is deferred;
     /// callers supply tokenized inputs).
+    ///
+    /// `anchor_dir` (M3 integration): `Some(dir)` delegates to
+    /// [`lock_verified_golden_reference_anchored`] — the out-of-band pin
+    /// under `dir` (typically [`repo_anchor_dir`]) is authoritative on
+    /// load and written on the fresh-lock path — and the gate stamps the
+    /// returned [`PackAnchorStrength`] honestly
+    /// ([`GoldenGate::anchor_strength`]). `None` keeps the exact T4
+    /// sidecar-only semantics for existing callers.
     pub fn lock(
         ctx: &PackContext<'_>,
         state: &mut GoldenState,
         seam: &'a dyn InferenceSeam,
         reference_pack: Option<&Path>,
         run_dir: &Path,
+        anchor_dir: Option<&Path>,
     ) -> Result<Self, GoldenError> {
-        let pack_sha = lock_verified_golden_reference(ctx, state, seam, reference_pack, run_dir)?;
+        let (pack_sha, anchor, anchor_diagnostic) = match anchor_dir {
+            Some(dir) => {
+                let ap = lock_verified_golden_reference_anchored(
+                    ctx,
+                    state,
+                    seam,
+                    reference_pack,
+                    run_dir,
+                    dir,
+                )?;
+                (ap.sha, Some(ap.strength), ap.diagnostic)
+            }
+            None => (
+                lock_verified_golden_reference(ctx, state, seam, reference_pack, run_dir)?,
+                None,
+                None,
+            ),
+        };
         Ok(Self {
             state: state.clone(),
             seam,
             pack_sha,
+            anchor,
+            anchor_diagnostic,
         })
     }
 
@@ -998,6 +1038,23 @@ impl<'a> GoldenGate<'a> {
     #[must_use]
     pub fn pack_sha(&self) -> &str {
         &self.pack_sha
+    }
+
+    /// The honest out-of-band anchor strength from the lock (M3
+    /// integration): `None` = unanchored (T4 sidecar-only) lock, otherwise
+    /// exactly what [`lock_verified_golden_reference_anchored`] returned —
+    /// a [`PackAnchorStrength::WeakSidecar`] verdict must never be logged
+    /// or stamped as [`PackAnchorStrength::OutOfBand`].
+    #[must_use]
+    pub fn anchor_strength(&self) -> Option<PackAnchorStrength> {
+        self.anchor
+    }
+
+    /// The weak-anchor diagnostic (present exactly when
+    /// [`GoldenGate::anchor_strength`] is `WeakSidecar`).
+    #[must_use]
+    pub fn anchor_diagnostic(&self) -> Option<&str> {
+        self.anchor_diagnostic.as_deref()
     }
 
     /// One transaction accuracy-phase pass (hotswap.py:528-543,
@@ -1034,6 +1091,14 @@ impl<'a, M> GoldenGateMeasurements<'a, M> {
     #[must_use]
     pub fn pack_sha(&self) -> &str {
         self.gate.pack_sha()
+    }
+
+    /// The honest out-of-band anchor strength from the boot lock (M3
+    /// integration): `None` = unanchored lock; `WeakSidecar` must never be
+    /// presented as `OutOfBand` downstream (journal stamping / logs).
+    #[must_use]
+    pub fn anchor_strength(&self) -> Option<PackAnchorStrength> {
+        self.gate.anchor_strength()
     }
 }
 

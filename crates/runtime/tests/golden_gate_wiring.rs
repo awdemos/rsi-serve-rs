@@ -26,7 +26,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rsi_governance::PatchRequest;
 use rsi_runtime::SpeedSample;
-use rsi_runtime::golden::{GoldenInput, GoldenState, PackContext, WorkloadContract};
+use rsi_runtime::golden::{
+    GoldenInput, GoldenState, PackAnchorStrength, PackContext, WorkloadContract,
+    repo_anchor_dir, save_reference_pack,
+};
 use rsi_runtime::hook_channel::{HookChannel, HookCmd, ScriptedHookChannel};
 use rsi_runtime::hotswap::{
     GoldenGate, GoldenGateMeasurements, HotSwapState, SeamError, TransactionMeasurements,
@@ -336,6 +339,7 @@ fn gate_pass_accepts_and_commits() {
         &*seam,
         None,
         &run_dir,
+        None,
     )
     .expect("fresh lock must succeed");
     assert!(!gate.pack_sha().is_empty());
@@ -403,6 +407,7 @@ fn gate_divergence_rejects_before_commit() {
         &*seam,
         None,
         &run_dir,
+        None,
     )
     .expect("fresh lock must succeed");
 
@@ -472,8 +477,15 @@ fn gate_error_is_typed_reject_not_panic() {
     let mut state = frozen_state();
     let run_dir = fx.root.join("run");
     fs::create_dir_all(&run_dir).unwrap();
-    let gate = GoldenGate::lock(&fx.pack_ctx("gate-nan"), &mut state, &*seam, None, &run_dir)
-        .expect("fresh lock must succeed");
+    let gate = GoldenGate::lock(
+        &fx.pack_ctx("gate-nan"),
+        &mut state,
+        &*seam,
+        None,
+        &run_dir,
+        None,
+    )
+    .expect("fresh lock must succeed");
 
     let mut meas = GoldenGateMeasurements::new(
         FakeMeasurements {
@@ -506,7 +518,6 @@ fn gate_error_is_typed_reject_not_panic() {
 
 #[test]
 fn lock_requires_anchored_pack() {
-    use rsi_runtime::golden::save_reference_pack;
     let fx = Fixture::new("gate-pack");
     let run_dir = fx.root.join("run");
     fs::create_dir_all(&run_dir).unwrap();
@@ -529,6 +540,7 @@ fn lock_requires_anchored_pack() {
         &*seam,
         Some(&pack),
         &run_dir,
+        None,
     )
     .expect("anchored pack lock");
     assert_eq!(gate.pack_sha(), sha);
@@ -550,6 +562,7 @@ fn lock_requires_anchored_pack() {
         &*seam2,
         Some(&pack),
         &run_dir,
+        None,
     );
     let err = match gate2 {
         Ok(_) => panic!("self-attested pack must be refused"),
@@ -559,6 +572,168 @@ fn lock_requires_anchored_pack() {
         err.message,
         "Reference pack lacks external digest anchor (self-attested)"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 4b. M3 integration — anchored-lock delegation (prereq-golden-anchoring
+//     §Integration point): `GoldenGate::lock` delegates to
+//     `lock_verified_golden_reference_anchored` when an anchor dir is
+//     threaded to boot, and stamps the anchor `strength` HONESTLY — a
+//     WeakSidecar degradation must never be reportable as OutOfBand.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn lock_with_anchor_dir_pins_out_of_band_and_stamps_strength() {
+    // Fresh lock WITH an anchor dir: pack + run-dir sidecar (T4) AND the
+    // out-of-band pin under `repo_anchor_dir` are written; the gate stamps
+    // OutOfBand with no diagnostic (the pin was written at save time).
+    let fx = Fixture::new("gate-anchor-fresh");
+    let run_dir = fx.root.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let anchor_dir = repo_anchor_dir(&fx.root);
+    let seam = FakeSeam::new();
+    // Record passes (lock) + TF calibration pair.
+    for _ in 0..2 {
+        seam.queue_infer(res("answer", vec![4, 5], vec![-0.1, -0.2]));
+    }
+    seam.queue_tf(Ok(vec![vec![-0.1, -0.2]]));
+    seam.queue_tf(Ok(vec![vec![-0.1, -0.2]]));
+    let mut state = frozen_state();
+    let gate = GoldenGate::lock(
+        &fx.pack_ctx("gate-anchor-fresh"),
+        &mut state,
+        &*seam,
+        None,
+        &run_dir,
+        Some(&anchor_dir),
+    )
+    .expect("fresh anchored lock");
+    assert_eq!(gate.anchor_strength(), Some(PackAnchorStrength::OutOfBand));
+    assert_eq!(gate.anchor_diagnostic(), None);
+    // The pin exists under the anchor dir, carries the pack digest, and
+    // lives OUTSIDE the run dir (the T4 §1.2 threat boundary).
+    let pin = anchor_dir.join("reference_pack.json.sha256");
+    assert!(pin.is_file(), "out-of-band pin must exist");
+    assert_eq!(fs::read_to_string(&pin).unwrap().trim(), gate.pack_sha());
+    assert!(!run_dir.join(".redrsi").exists());
+    // Both run-dir anchors (T4) also present.
+    assert!(run_dir.join("reference_pack.json").is_file());
+    assert!(run_dir.join("reference_pack.json.sha256").is_file());
+    // The measurements wrapper surfaces the same honest strength.
+    let meas = GoldenGateMeasurements::new(
+        FakeMeasurements {
+            probe: sample(90.0, 111.0),
+            full: sample(80.0, 125.0),
+        },
+        gate,
+    );
+    assert_eq!(meas.anchor_strength(), Some(PackAnchorStrength::OutOfBand));
+}
+
+#[test]
+fn lock_anchored_load_without_pin_degrades_to_weak_sidecar_loudly() {
+    // Pack saved T4-style (sidecar only, NO out-of-band pin) + a lock that
+    // demands the anchor dir: the load degrades to WeakSidecar WITH the
+    // diagnostic — and the gate must never report OutOfBand for it.
+    let fx = Fixture::new("gate-anchor-weak");
+    let run_dir = fx.root.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let anchor_dir = repo_anchor_dir(&fx.root);
+    let pack = run_dir.join("reference_pack.json");
+    let state = frozen_state();
+    let sha = save_reference_pack(&fx.pack_ctx("gate-anchor-weak"), &state, &pack)
+        .expect("save T4-style");
+    assert!(!anchor_dir.join("reference_pack.json.sha256").exists());
+
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("answer", vec![4, 5], vec![-0.1, -0.2]));
+    let mut st = GoldenState::default();
+    let gate = GoldenGate::lock(
+        &fx.pack_ctx("gate-anchor-weak"),
+        &mut st,
+        &*seam,
+        Some(&pack),
+        &run_dir,
+        Some(&anchor_dir),
+    )
+    .expect("weak-anchor lock must succeed (loudly)");
+    assert_eq!(gate.anchor_strength(), Some(PackAnchorStrength::WeakSidecar));
+    let diag = gate.anchor_diagnostic().expect("weak diagnostic required");
+    assert!(diag.contains("weak anchor"), "{diag}");
+    assert!(diag.contains("out-of-band"), "{diag}");
+    assert_eq!(gate.pack_sha(), sha);
+}
+
+#[test]
+fn lock_anchored_rejects_out_of_band_pin_mismatch() {
+    // A run-dir attacker who rewrites pack + sidecar together cannot forge
+    // the out-of-band pin: pin present but mismatched = hard reject.
+    let fx = Fixture::new("gate-anchor-mismatch");
+    let run_dir = fx.root.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let anchor_dir = repo_anchor_dir(&fx.root);
+    let pack = run_dir.join("reference_pack.json");
+    let state = frozen_state();
+    save_reference_pack(&fx.pack_ctx("gate-anchor-mismatch"), &state, &pack).unwrap();
+    fs::create_dir_all(&anchor_dir).unwrap();
+    fs::write(
+        anchor_dir.join("reference_pack.json.sha256"),
+        format!("{}deadbeef\n", "0".repeat(56)),
+    )
+    .unwrap();
+
+    let seam = FakeSeam::new();
+    seam.queue_infer(res("answer", vec![4, 5], vec![-0.1, -0.2]));
+    let mut st = GoldenState::default();
+    let err = match GoldenGate::lock(
+        &fx.pack_ctx("gate-anchor-mismatch"),
+        &mut st,
+        &*seam,
+        Some(&pack),
+        &run_dir,
+        Some(&anchor_dir),
+    ) {
+        Ok(_) => panic!("mismatched out-of-band pin must be a hard reject"),
+        Err(e) => e,
+    };
+    assert_eq!(err.message, "Reference pack out-of-band anchor mismatch");
+}
+
+#[test]
+fn lock_without_anchor_dir_keeps_t4_sidecar_semantics() {
+    // anchor_dir = None: exact T4 behavior — no pin written, NO strength
+    // claim (None; existing callers keep their semantics), sidecar still
+    // required (covered by lock_requires_anchored_pack above).
+    let fx = Fixture::new("gate-anchor-none");
+    let run_dir = fx.root.join("run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let seam = FakeSeam::new();
+    for _ in 0..2 {
+        seam.queue_infer(res("answer", vec![4, 5], vec![-0.1, -0.2]));
+    }
+    seam.queue_tf(Ok(vec![vec![-0.1, -0.2]]));
+    seam.queue_tf(Ok(vec![vec![-0.1, -0.2]]));
+    let mut state = frozen_state();
+    let gate = GoldenGate::lock(
+        &fx.pack_ctx("gate-anchor-none"),
+        &mut state,
+        &*seam,
+        None,
+        &run_dir,
+        None,
+    )
+    .expect("T4 lock");
+    assert_eq!(
+        gate.anchor_strength(),
+        None,
+        "unanchored lock must not claim a strength"
+    );
+    assert_eq!(gate.anchor_diagnostic(), None);
+    assert!(
+        !fx.root.join(".redrsi").exists(),
+        "no out-of-band state written without an anchor dir"
+    );
+    assert!(run_dir.join("reference_pack.json.sha256").is_file());
 }
 
 // ---------------------------------------------------------------------------
