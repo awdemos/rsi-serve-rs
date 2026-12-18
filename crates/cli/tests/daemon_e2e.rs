@@ -277,7 +277,14 @@ fn daemon_reexec_setsid_pidfile_log_symlink_finalize() {
         "finalize_shutdown must force every agent stopped: {states:?}"
     );
 
-    // runs/latest: absolute symlink resolving into the run dir.
+    // runs/latest: absolute symlink resolving into the run dir. The
+    // worker re-links `latest` (non-atomic unlink+symlink) at finalize
+    // AFTER the board flips to stopped, so wait for the worker to exit
+    // before reading the link — otherwise a loaded box can catch the
+    // relink window (same race class as the explicit-run-dir test).
+    wait_until(Duration::from_secs(60), "worker to exit", || {
+        !pid_alive(pid)
+    });
     let link = std::fs::read_link(runs.join("latest")).expect("runs/latest exists");
     assert!(
         std::path::Path::new(&link).is_absolute(),
@@ -938,6 +945,20 @@ fn explicit_run_dir_canonicalized_latest_links_named_dir() {
         "banner must print the CANONICALIZED absolute run dir (upstream resolve()): {stdout}"
     );
 
+    // The worker re-links `runs/latest` (non-atomic unlink+symlink,
+    // upstream `_update_latest_symlink` parity) at boot AND at finalize,
+    // so on a loaded box the link is transiently absent tens of ms after
+    // the parent exits (measured: 5/200 runs under saturation). `latest`
+    // is stable only once the worker — the sole relinker — has exited;
+    // wait for that (same "worker to exit" pattern as the stop-leg
+    // tests), then assert deterministically. Every regression this test
+    // exists for (wrong target, decoy hijack, no link) still fails the
+    // asserts below loudly.
+    let pid = daemon_pid(&stdout);
+    wait_until(Duration::from_secs(60), "worker to exit", || {
+        !pid_alive(pid)
+    });
+
     // runs/latest -> the NAMED dir (absolute), not the newer decoy.
     let latest = runs.join("latest");
     assert!(latest.is_symlink(), "runs/latest must be a symlink");
@@ -953,7 +974,6 @@ fn explicit_run_dir_canonicalized_latest_links_named_dir() {
     );
 
     // The worker ran in the NAMED dir: it finalizes there (rounds=1).
-    let pid = daemon_pid(&stdout);
     wait_until(Duration::from_secs(60), "named run to finalize", || {
         read_board(&named)["status"]
             .as_str()
@@ -963,7 +983,6 @@ fn explicit_run_dir_canonicalized_latest_links_named_dir() {
         named.join("daemon.pid").is_file(),
         "the worker must materialize in the named run dir"
     );
-    let _ = pid;
 }
 
 /// web.pid stop leg: the second pidfile slot (upstream cmd_stop
