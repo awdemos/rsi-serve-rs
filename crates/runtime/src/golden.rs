@@ -44,10 +44,20 @@
 //!   (returned + echoed to stderr — never a silent fail-open). The
 //!   unanchored [`save_reference_pack`] / [`load_reference_pack`] keep the
 //!   exact T4 behavior for existing callers (hotswap `GoldenGate::lock`).
+//! - M4 anchor-root hardening (§6.6 open-item close-out): the anchor root
+//!   is no longer boot-cwd-implicit-trust. [`resolve_anchor_dir`] prefers
+//!   the explicit `REDSRSI_ANCHOR_DIR` override (validated: non-empty,
+//!   absolute, zero `..` traversal — typed refusals); unset falls back to
+//!   the [`repo_anchor_dir`] layout but labels it
+//!   [`AnchorDirSource::BootCwdImplicit`] with a loud residual-risk
+//!   diagnostic (plantable-in-clone; no new trust anchor exists in this
+//!   port). Anchor path resolution refuses symlinked roots/pins on both
+//!   the save and load paths (`refuse_symlinked_anchor_path`, the read-side
+//!   mirror of `write_no_follow`).
 
 use std::collections::BTreeSet;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rsi_governance::sha256_hex;
@@ -687,8 +697,158 @@ const MAX_ANCHOR_READ: u64 = 4096;
 /// the repo's `.redrsi.env` (envfile.rs) and deliberately OUTSIDE any run
 /// dir: a run-dir-write attacker (the T4 §1.2 threat) cannot reach it.
 /// The caller supplies the repo root; this helper only fixes the layout.
+///
+/// LAYOUT HELPER ONLY (M4 anchor-root ruling): this path is boot-cwd
+/// implicit — `repo_root` anchors on the invocation cwd (PORT_MAP §6.2
+/// item 1), so a repo-write actor can plant pack + pin here and forge an
+/// OutOfBand verdict. Policy resolution (env override, provenance, loud
+/// residual-risk diagnostic) is [`resolve_anchor_dir`]; boot code should
+/// resolve there, not call this directly.
 pub fn repo_anchor_dir(repo_root: &Path) -> PathBuf {
     repo_root.join(".redrsi").join("anchors")
+}
+
+// ---------------------------------------------------------------------------
+// M4 anchor-root hardening (§6.6 open-item close-out)
+// ---------------------------------------------------------------------------
+
+/// Explicit out-of-band anchor root override (M4 anchor-root ruling). When
+/// set, its value is the anchor root — validated: non-empty, ABSOLUTE, and
+/// zero `..` traversal (typed refusals otherwise). When unset, the implicit
+/// boot-cwd layout [`repo_anchor_dir`] remains for back-compat but is
+/// labelled [`AnchorDirSource::BootCwdImplicit`] and carries a loud
+/// residual-risk diagnostic — implicit boot-cwd trust is refused, never
+/// silent. There is no new trust anchor in this port (no embedded source
+/// root, no signed config), so the override only raises the bar when the
+/// operator points it at a root the clone-write actor cannot write
+/// (outside the repo/clone); see [`resolve_anchor_dir_with`].
+pub const ANCHOR_DIR_ENV: &str = "REDSRSI_ANCHOR_DIR";
+
+/// Where a resolved anchor root came from (M4 anchor-root ruling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorDirSource {
+    /// Explicit [`ANCHOR_DIR_ENV`] override — operator-chosen root.
+    /// Should point at a root the clone-write attacker cannot write
+    /// (outside the repo/clone); validation guarantees shape (absolute,
+    /// no traversal), not ownership.
+    EnvOverride,
+    /// Implicit `<repo_root>/.redrsi/anchors` from the boot cwd. RESIDUAL
+    /// RISK: a repo-write actor can plant pack + pin here and forge an
+    /// [`PackAnchorStrength::OutOfBand`] verdict — always paired with a
+    /// loud diagnostic; never trusted silently.
+    BootCwdImplicit,
+}
+
+/// Resolved out-of-band anchor root: directory + provenance + mandatory
+/// loud diagnostic. [`AnchorRoot::diagnostic`] is `None` exactly for
+/// [`AnchorDirSource::EnvOverride`]; boot code must echo it (stderr is
+/// the established channel — see [`load_reference_pack_anchored`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorRoot {
+    pub dir: PathBuf,
+    pub source: AnchorDirSource,
+    pub diagnostic: Option<String>,
+}
+
+/// Resolve the out-of-band anchor root for `repo_root` from the process
+/// environment ([`ANCHOR_DIR_ENV`]). Thin wrapper over the testable core
+/// [`resolve_anchor_dir_with`].
+pub fn resolve_anchor_dir(repo_root: &Path) -> Result<AnchorRoot, GoldenError> {
+    resolve_anchor_dir_with(repo_root, std::env::var(ANCHOR_DIR_ENV).ok().as_deref())
+}
+
+/// Typed anchor-root resolution (M4 anchor-root ruling):
+/// 1. `REDSRSI_ANCHOR_DIR` set (non-blank after trim) → must be ABSOLUTE
+///    and contain no `..` component (zero traversal — stricter than one
+///    level: an override that can escape its root is a typed refusal, not
+///    a clamped path); result is [`AnchorDirSource::EnvOverride`].
+/// 2. Otherwise → the implicit boot-cwd layout [`repo_anchor_dir`]
+///    ([`AnchorDirSource::BootCwdImplicit`]) with a loud diagnostic naming
+///    exactly where anchors are read from and the override to set. The
+///    implicit root is never silently trusted.
+///
+/// Residual risk (no new trust anchor available): an unset or repo-internal
+/// override leaves the M3 plantable-in-clone hole; the diagnostic + honest
+/// WeakSidecar stamping remain the mitigation until a trusted root exists.
+pub fn resolve_anchor_dir_with(
+    repo_root: &Path,
+    env_value: Option<&str>,
+) -> Result<AnchorRoot, GoldenError> {
+    if let Some(raw) = env_value {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(GoldenError::new(format!(
+                "{ANCHOR_DIR_ENV} is empty — refusing to resolve an anchor root"
+            )));
+        }
+        let dir = Path::new(trimmed);
+        if !dir.is_absolute() {
+            return Err(GoldenError::new(format!(
+                "{ANCHOR_DIR_ENV} must be an absolute path, got {:?} — refusing implicit-cwd anchor trust",
+                trimmed
+            )));
+        }
+        if dir.components().any(|c| c == Component::ParentDir) {
+            return Err(GoldenError::new(format!(
+                "{ANCHOR_DIR_ENV} must not contain '..' traversal, got {:?} — refusing",
+                trimmed
+            )));
+        }
+        return Ok(AnchorRoot {
+            dir: dir.to_path_buf(),
+            source: AnchorDirSource::EnvOverride,
+            diagnostic: None,
+        });
+    }
+    let dir = repo_anchor_dir(repo_root);
+    let diagnostic = format!(
+        "out-of-band anchor root {} is IMPLICIT (boot cwd / repo root): plantable-in-clone — \
+         a repo-write actor can plant a pack + pin there and forge an out-of-band \
+         verdict; anchors are read from {}; set {ANCHOR_DIR_ENV} to a trusted \
+         root outside the repo to close this (residual risk until then)",
+        dir.display(),
+        dir.display()
+    );
+    Ok(AnchorRoot {
+        dir,
+        source: AnchorDirSource::BootCwdImplicit,
+        diagnostic: Some(diagnostic),
+    })
+}
+
+/// Symlink-resistant anchor path resolution (M4 hardening; the read-side
+/// mirror of the crate's `write_no_follow`/O_NOFOLLOW write discipline):
+/// refuse an anchor root that traverses a symlink component, or whose pin
+/// path is itself a symlink. A planted symlink aims the "out-of-band" pin
+/// at attacker-writable storage — following it would forge an
+/// [`PackAnchorStrength::OutOfBand`] verdict — so both are typed rejects.
+/// Missing components are fine (nothing to follow yet; save creates them).
+fn refuse_symlinked_anchor_path(anchor_dir: &Path, pin: &Path) -> Result<(), GoldenError> {
+    let mut cur = PathBuf::new();
+    for part in anchor_dir.iter() {
+        cur.push(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(GoldenError::new(format!(
+                    "Reference pack out-of-band anchor path traverses a symlink ({}); \
+                     refusing — anchor roots must be real directories",
+                    cur.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(pin)
+        && meta.file_type().is_symlink()
+    {
+        return Err(GoldenError::new(format!(
+            "Reference pack out-of-band anchor pin is a symlink ({}); \
+             refusing — pin must be a regular file",
+            pin.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Out-of-band pin path for `pack` under `anchor_dir`: same `<name>.sha256`
@@ -727,11 +887,13 @@ pub struct AnchoredPack {
 
 /// `save_reference_pack` PLUS the out-of-band pin: writes the pack, its
 /// run-dir sidecar (T4 behavior), and the authoritative digest pin under
-/// `anchor_dir` (typically [`repo_anchor_dir`]). Fail-closed at save: if
-/// the pin cannot be written, this returns `Err` (the pack/sidecar may
-/// exist without a pin; the next load then degrades loudly to
-/// WeakSidecar). Integration point: `GoldenGate::lock` (hotswap.rs) should
-/// call [`lock_verified_golden_reference_anchored`] once the repo root is
+/// `anchor_dir` (resolve it with [`resolve_anchor_dir`] — [`repo_anchor_dir`]
+/// is the layout helper). Fail-closed at save: a symlinked anchor root/pin
+/// is a typed refusal BEFORE anything is written, and if the pin cannot be
+/// written this returns `Err` (the pack/sidecar may exist without a pin;
+/// the next load then degrades loudly to WeakSidecar). Integration point:
+/// `GoldenGate::lock` (hotswap.rs) should call
+/// [`lock_verified_golden_reference_anchored`] once the anchor root is
 /// threaded to boot; the unanchored pair stays for existing callers.
 pub fn save_reference_pack_anchored(
     ctx: &PackContext<'_>,
@@ -739,9 +901,12 @@ pub fn save_reference_pack_anchored(
     path: &Path,
     anchor_dir: &Path,
 ) -> Result<String, GoldenError> {
+    // M4: fail closed on a symlinked anchor root/pin before ANY write.
+    let pin_path = anchor_pin_path(anchor_dir, path);
+    refuse_symlinked_anchor_path(anchor_dir, &pin_path)?;
     let sha = save_reference_pack(ctx, state, path)?;
     std::fs::create_dir_all(anchor_dir)?;
-    write_no_follow(&anchor_pin_path(anchor_dir, path), sha.as_bytes())?;
+    write_no_follow(&pin_path, sha.as_bytes())?;
     Ok(sha)
 }
 
@@ -928,6 +1093,13 @@ pub fn load_reference_pack(
 ///    the verdict in [`AnchoredPack::diagnostic`] and must surface it.
 /// 3. Pin present but unreadable for a non-missing reason (permissions,
 ///    oversized plant) → hard reject; only `NotFound` degrades.
+/// 4. Symlinked anchor root component or symlinked pin (M4 hardening) →
+///    typed reject BEFORE reading; a planted symlink would aim the pin at
+///    attacker-writable storage and forge an OutOfBand verdict.
+///
+/// Resolve `anchor_dir` with [`resolve_anchor_dir`] (env override +
+/// provenance + loud boot-cwd residual-risk diagnostic) rather than calling
+/// [`repo_anchor_dir`] directly.
 pub fn load_reference_pack_anchored(
     ctx: &PackContext<'_>,
     state: &mut GoldenState,
@@ -988,6 +1160,10 @@ fn load_reference_pack_inner(
         }
         AnchorMode::OutOfBand(anchor_dir) => {
             let pin = anchor_pin_path(anchor_dir, path);
+            // M4 anchor-root hardening: refuse symlinked anchor root/pin
+            // BEFORE reading — a planted symlink would aim the "out-of-band"
+            // pin at attacker-writable storage (typed reject, never followed).
+            refuse_symlinked_anchor_path(anchor_dir, &pin)?;
             match read_capped(&pin, MAX_ANCHOR_READ) {
                 Ok(bytes) => {
                     let pin_text = String::from_utf8_lossy(&bytes).trim().to_owned();
@@ -1221,7 +1397,8 @@ pub fn lock_verified_golden_reference(
 /// [`lock_verified_golden_reference`] except that the reference pack is
 /// loaded through [`load_reference_pack_anchored`] and, on the fresh-lock
 /// path, saved through [`save_reference_pack_anchored`] with the out-of-band
-/// pin under `anchor_dir` (typically [`repo_anchor_dir`]). Returns the sha
+/// pin under `anchor_dir` (resolve with [`resolve_anchor_dir`] — M4
+/// anchor-root hardening). Returns the sha
 /// plus the anchor-strength verdict — callers (boot-time `GoldenGate`
 /// wiring, verdict/journal stamping) must surface a WeakSidecar diagnostic
 /// rather than dropping it. Integration point: `GoldenGate::lock`
