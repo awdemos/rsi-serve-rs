@@ -61,6 +61,8 @@ impl TestServer {
             port,
             token: config.token,
             board_path: config.board_path,
+            runs_root: config.runs_root,
+            remote_clusters: config.remote_clusters,
         };
         let (shutdown, rx) = tokio::sync::oneshot::channel();
         let handle = std::thread::spawn(move || {
@@ -236,6 +238,8 @@ fn server_with_board(board_path: PathBuf) -> TestServer {
         port: 0,
         token: TOKEN.to_owned(),
         board_path,
+        runs_root: None,
+        remote_clusters: Vec::new(),
     };
     TestServer::start(config)
 }

@@ -8,6 +8,8 @@
 
 use std::path::PathBuf;
 
+use crate::collector::RemoteClusterMeta;
+
 /// Typed config-validation failures. Messages are fixed strings: they never
 /// echo the token or any user-supplied value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,19 +43,50 @@ pub struct WebConfig {
     pub port: u16,
     pub token: String,
     pub board_path: PathBuf,
+    /// Sibling `runs/` enumeration root for the observatory collector
+    /// (M4 bootwire: `web --runs-root` passthrough into
+    /// [`crate::collector::ObservatoryCollector::with_runs_root`]).
+    /// `None` = the configured board only — the byte-unchanged default.
+    pub runs_root: Option<PathBuf>,
+    /// Validated remote-cluster inventory (M4 bootwire: `web
+    /// --clusters-json` passthrough via
+    /// [`crate::collector::parse_remote_clusters`]). Inert until a probing
+    /// [`crate::collector::RemoteLeg`] lands (T5) — the entries ride
+    /// validated; empty = no remote clusters (default).
+    pub remote_clusters: Vec<RemoteClusterMeta>,
 }
 
 impl WebConfig {
     /// Validate and construct. Fails closed: no socket is ever opened for
-    /// an invalid config.
+    /// an invalid config. The M4 bootwire passthroughs default OFF
+    /// (`runs_root: None`, `remote_clusters: []`) — set them with
+    /// [`Self::with_runs_root`] / [`Self::with_remote_clusters`].
     pub fn new(port: u16, token: String, board_path: PathBuf) -> Result<Self, ConfigError> {
         let cfg = Self {
             port,
             token,
             board_path,
+            runs_root: None,
+            remote_clusters: Vec::new(),
         };
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// M4 bootwire: also scan sibling run dirs under `root` (additive —
+    /// the configured board stays cluster #1).
+    #[must_use]
+    pub fn with_runs_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.runs_root = Some(root.into());
+        self
+    }
+
+    /// M4 bootwire: carry a validated remote-cluster inventory (additive —
+    /// inert without a probing remote leg).
+    #[must_use]
+    pub fn with_remote_clusters(mut self, clusters: Vec<RemoteClusterMeta>) -> Self {
+        self.remote_clusters = clusters;
+        self
     }
 
     /// Validate the config invariants. Public so [`crate::serve`] can
