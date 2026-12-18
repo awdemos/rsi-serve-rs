@@ -596,6 +596,90 @@ async fn cuda_extension_allowed_role_passes_the_workflow_gate() {
 }
 
 #[tokio::test]
+async fn env_fence_rejects_forbidden_env_updates_before_dispatch() {
+    // pass2-fix-verification N-3: the team validate gate now shares the
+    // scheduler's protected-env fence — a candidate carrying a proxy var
+    // is preflight-blocked inside the repair loop (shared "protected"
+    // reason) and never reaches submit. Pre-fix the round sailed through
+    // CPU validation and only the scheduler dispatch gate caught it.
+    let h = Harness::new("env-fence", true);
+    let proposal = json!({
+        "summary": "proxy injection",
+        "env_overrides": {"HTTPS_PROXY": "http://evil.example:9"}
+    });
+    // Dedicated scheduler with NO fixture registered: if the fence fails to
+    // fire, the round reaches submit and comes back a plain Rejected —
+    // never PreflightBlocked.
+    let sched = Arc::new(CentralScheduler::new(
+        Arc::new(MockEngineAdapter::new(h.scenario.tree.clone())),
+        SchedulerConfig::default(),
+    ));
+    sched.start();
+    let llm = llm_with(vec![proposal.clone(), proposal.clone(), proposal.clone()]);
+    let runner = ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: "agent_env_fence".to_string(),
+        role: "schedule".to_string(),
+        mission: "test mission".to_string(),
+        llm,
+        scheduler: sched,
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("blocked is not an error");
+    assert_eq!(outcome.kind, RoundKind::PreflightBlocked);
+    assert!(
+        runner.last_feedback().contains("protected"),
+        "feedback must cite the shared env fence, got: {}",
+        runner.last_feedback()
+    );
+    assert_eq!(h.evolver.agent_stat("agent_env_fence").preflight_blocks, 3);
+}
+
+#[tokio::test]
+async fn env_fence_allows_harmless_env_updates_through_to_submit() {
+    // Mirror direction: a benign tuning var must NOT hit the new fence —
+    // the round reaches submit and comes back a plain Rejected (mock has
+    // no fixture for it), which proves it passed CPU validation.
+    let h = Harness::new("env-fence-ok", true);
+    let proposal = json!({
+        "summary": "benign tuning",
+        "env_overrides": {"SGLANG_MEM_FRACTION": "0.85"}
+    });
+    let sched = Arc::new(CentralScheduler::new(
+        Arc::new(MockEngineAdapter::new(h.scenario.tree.clone())),
+        SchedulerConfig::default(),
+    ));
+    sched.start();
+    let llm = llm_with(vec![proposal.clone()]);
+    let runner = ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: "agent_env_ok".to_string(),
+        role: "spec_graph".to_string(),
+        mission: "test mission".to_string(),
+        llm,
+        scheduler: sched,
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("round must not error");
+    assert_ne!(
+        outcome.kind,
+        RoundKind::PreflightBlocked,
+        "harmless env must pass the fence"
+    );
+    assert!(outcome.request.is_some());
+}
+
+#[tokio::test]
 async fn distilled_guardrail_is_single_line_bounded_and_ansi_free() {
     // Adversarial-review fix (sec-hardening cluster C, MEDIUM-1): whatever
     // preflight error text the LLM can shape (here: the distillation marker
@@ -632,18 +716,12 @@ async fn distilled_guardrail_is_single_line_bounded_and_ansi_free() {
         .iter()
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
-    // NOTE: today every one of the 3 preflight blocks distills a copy —
-    // the evolver's guardrail dedupe (autoscale.rs) compares the prefixed
-    // stored string against the unprefixed rule and never fires (pre-existing
-    // bug, reported separately). The assertions below hold whether the count
-    // is 3 (current) or 1 (dedupe fixed).
-    assert!(
-        !guardrails.is_empty(),
-        "marker must distill at least one guardrail"
-    );
-    assert!(
-        guardrails.windows(2).all(|w| w[0] == w[1]),
-        "distilled guardrails must be identical across blocks: {guardrails:?}"
+    // N-5 fixed (autoscale dedupe now compares the prefixed stored form):
+    // the 3 identical preflight blocks distill exactly one guardrail.
+    assert_eq!(
+        guardrails.len(),
+        1,
+        "dedupe must collapse identical blocks into one guardrail: {guardrails:?}"
     );
     for g in &guardrails {
         assert!(
@@ -1636,4 +1714,133 @@ fn walk(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 fn _assert_send_sync() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Mutex<MockEvalScript>>();
+}
+
+// ---------------------------------------------------------------------------
+// M2-B T4 (T12 minor): the role-boundary gate classifies with the adapter's
+// REAL hook-channel flag (upstream `getattr(eng, "_hook_supported", True)`),
+// not the old `true` hardcode.
+// ---------------------------------------------------------------------------
+
+/// [`rsi_scheduler::EngineAdapter`] wrapper that delegates to the mock but
+/// reports a dead hot control channel (the real adapters' state comes from
+/// the live engine; the mock default stays `true`).
+struct NoHotChannelAdapter {
+    inner: MockEngineAdapter,
+}
+
+impl rsi_scheduler::EngineAdapter for NoHotChannelAdapter {
+    fn engine_kind(&self) -> &str {
+        self.inner.engine_kind()
+    }
+    fn apply_patch(
+        &self,
+        req: &PatchRequest,
+    ) -> Result<rsi_scheduler::ApplyOutcome, rsi_scheduler::ApplyError> {
+        self.inner.apply_patch(req)
+    }
+    fn evaluate(
+        &self,
+        req: &PatchRequest,
+    ) -> Result<rsi_scheduler::EvalOutcome, rsi_scheduler::EvalError> {
+        self.inner.evaluate(req)
+    }
+    fn hot_channel_active(&self) -> bool {
+        false
+    }
+}
+
+/// A pure source edit classifies HOT when the channel is live, but a
+/// hook-less engine can only serve it via cold restart — the fast-eval
+/// role-boundary gate must fire with the `hot_channel_inactive` blocker.
+#[tokio::test]
+async fn fast_eval_role_boundary_uses_adapter_hot_channel_flag() {
+    let h = Harness::new("hotchan-off", true);
+    // Dedicated scheduler with NO fixture: if the gate fails to fire the
+    // round reaches submit and comes back a plain Rejected instead.
+    let sched = Arc::new(CentralScheduler::new(
+        Arc::new(NoHotChannelAdapter {
+            inner: MockEngineAdapter::new(h.scenario.tree.clone()),
+        }),
+        SchedulerConfig::default(),
+    ));
+    sched.start();
+    let proposal = json!({
+        "summary": "hot-only edit under a dead control channel",
+        "search_replace_blocks": [{
+            "file": "srt/layers/attention/flash_decode.py",
+            "symbol": "forward",
+            "search": "    # rsi-mock-anchor-kernel_attn\n",
+            "replace": "    # rsi-mock-rev-nochannel\n"
+        }]
+    });
+    let llm = llm_with(vec![proposal.clone(), proposal.clone(), proposal.clone()]);
+    let runner = rsi_team::workflow::ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: "agent_kernel_attn".to_string(),
+        role: "kernel_attn".to_string(),
+        mission: "mock mission for kernel_attn".to_string(),
+        llm,
+        scheduler: sched,
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("blocked is not an error");
+    assert_eq!(outcome.kind, RoundKind::PreflightBlocked);
+    let req = outcome.request.expect("request recorded");
+    // Undeclared tier backfilled from the classification: no live channel
+    // means every source edit is cold.
+    assert_eq!(req.declared_eval_tier, "cold_restart");
+    let fb = runner.last_feedback();
+    assert!(
+        fb.contains("Fast-Eval Role Boundary") && fb.contains("hot_channel_inactive"),
+        "feedback must cite the role boundary + the dead-channel blocker, got: {fb}"
+    );
+}
+
+/// Mirror direction: the identical edit passes preflight on the default
+/// (channel-live) adapter — proving the flag, not the proposal, decides.
+#[tokio::test]
+async fn fast_eval_role_boundary_passes_with_live_channel_adapter() {
+    let h = Harness::new("hotchan-on", true);
+    let proposal = json!({
+        "summary": "hot-only edit with a live control channel",
+        "search_replace_blocks": [{
+            "file": "srt/layers/attention/flash_decode.py",
+            "symbol": "forward",
+            "search": "    # rsi-mock-anchor-kernel_attn\n",
+            "replace": "    # rsi-mock-rev-nochannel\n"
+        }]
+    });
+    let sched = Arc::new(CentralScheduler::new(
+        Arc::new(MockEngineAdapter::new(h.scenario.tree.clone())),
+        SchedulerConfig::default(),
+    ));
+    sched.start();
+    let llm = llm_with(vec![proposal.clone()]);
+    let runner = rsi_team::workflow::ParallelNestedWorkflowRunner::new(RunnerCfg {
+        agent_id: "agent_kernel_attn".to_string(),
+        role: "kernel_attn".to_string(),
+        mission: "mock mission for kernel_attn".to_string(),
+        llm,
+        scheduler: sched,
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+    });
+
+    let outcome = runner.run_round().await.expect("round succeeds");
+    assert_ne!(
+        outcome.kind,
+        RoundKind::PreflightBlocked,
+        "a live channel must not trigger the cold-channel blocker: {:?}",
+        outcome.kind
+    );
 }

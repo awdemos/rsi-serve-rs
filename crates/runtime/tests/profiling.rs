@@ -1,0 +1,634 @@
+//! Integration tests for `rsi_runtime::profiling` — the Rust port of the
+//! self-contained computation cores of upstream `runtime/profiling.py`
+//! (`EngineProfilingMixin._measure_stage_waterfall` + Chrome-trace
+//! attribution) and `profile_trace.py` (`hardware_hotspots`).
+//!
+//! Ruling (documented in the module header): the pure math/attribution is
+//! ported REAL; the live pulse orchestration (start/stop_profile HTTP, SSH
+//! trace fetch, quiesce barrier + restart recovery) is deferred to the live
+//! wiring layer — its argument construction is ported and tested here
+//! (pattern: workspace.rs deferred seams).
+//!
+//! Hermetic: fixture trace docs are in-process JSON; file-IO tests use a
+//! tempdir; no network, no GPU, no engine.
+
+use std::path::PathBuf;
+
+use rsi_runtime::{
+    EngineRelResolver, FastProfileReport, NO_DEVICE_EVENTS_NOTE, PROFILE_WORKLOAD_SCOPE,
+    WaterfallConfig, WaterfallMeasurement, attribute_python_stacks, attribute_stage_hotspots,
+    hardware_hotspots, hardware_profile_request, load_trace_document, load_trace_events,
+    measure_stage_waterfall, parse_py_frame, profile_activities, stack_profile_request,
+};
+use serde_json::{Value, json};
+
+fn tempfile_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "rsi-profiling-test-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn base_cfg() -> WaterfallConfig {
+    WaterfallConfig {
+        chunked_prefill_size: 0, // falsy → upstream default 8192
+        total_prefill_tokens: 8192.0,
+        speed_output_len: 256.0,
+        full_batch_ms: 0.0,
+        agent_breakdown: None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage waterfall (profiling.py:80-131)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn waterfall_baseline_estimates_and_bottleneck() {
+    let m = WaterfallMeasurement {
+        input_tokens: 1024,
+        ttft_ms: Some(100.0),
+        decode_64_ms: Some(64.0),
+    };
+    let wf = measure_stage_waterfall(&m, &base_cfg());
+    assert_eq!(wf.single_req_input_tokens, 1024);
+    assert_eq!(wf.single_req_ttft_ms, 100.0);
+    assert_eq!(wf.single_req_decode_64tok_ms, 64.0);
+    assert_eq!(wf.single_req_tpot_ms, 1.0); // round(64/64, 2)
+    // num_chunks = max(1, 8192/8192) = 1; denom = max(1, 1024/8192) = 1
+    // est_prefill = 100.0; est_decode = 1.0 * 256 = 256.0
+    assert_eq!(wf.full_batch_e2e_ms, 356.0); // ref = max(1, 356)
+    assert_eq!(wf.estimated_prefill_share_pct, 28.1); // round(100/356*100, 1)
+    assert_eq!(wf.estimated_decode_share_pct, 71.9);
+    assert_eq!(wf.primary_bottleneck_stage, "decode"); // 28.1 <= 42
+    assert!(wf.agent_session_metrics.is_none());
+    assert!(wf.primary_objective.is_none());
+}
+
+#[test]
+fn waterfall_full_batch_override_wins() {
+    let m = WaterfallMeasurement {
+        input_tokens: 1024,
+        ttft_ms: Some(100.0),
+        decode_64_ms: Some(64.0),
+    };
+    let cfg = WaterfallConfig {
+        full_batch_ms: 999.96,
+        ..base_cfg()
+    };
+    let wf = measure_stage_waterfall(&m, &cfg);
+    assert_eq!(wf.full_batch_e2e_ms, 1000.0); // round(999.96, 1)
+}
+
+#[test]
+fn waterfall_bottleneck_thresholds_are_exact() {
+    // est_prefill = ttft, est_decode = tpot(1.0) * speed_output_len when
+    // input >= chunk and total == chunk (denominator and chunk factor = 1).
+    let case = |ttft: f64, out_len: f64| {
+        let m = WaterfallMeasurement {
+            input_tokens: 8192,
+            ttft_ms: Some(ttft),
+            decode_64_ms: Some(64.0),
+        };
+        let cfg = WaterfallConfig {
+            speed_output_len: out_len,
+            ..base_cfg()
+        };
+        measure_stage_waterfall(&m, &cfg)
+    };
+    assert_eq!(case(58.0, 42.0).primary_bottleneck_stage, "prefill"); // >= 58
+    assert_eq!(case(42.0, 58.0).primary_bottleneck_stage, "decode"); // <= 42
+    assert_eq!(
+        case(50.0, 50.0).primary_bottleneck_stage,
+        "balanced_prefill_and_decode"
+    );
+    // Clamps: 5% floor / 95% ceiling.
+    let floor = case(0.0, 1000.0);
+    assert_eq!(floor.estimated_prefill_share_pct, 5.0);
+    let ceil = case(1_000_000.0, 1.0);
+    assert_eq!(ceil.estimated_prefill_share_pct, 95.0);
+}
+
+#[test]
+fn waterfall_failed_measurements_degrade_to_zero_like_upstream_except_pass() {
+    let m = WaterfallMeasurement {
+        input_tokens: 1024,
+        ttft_ms: None, // upstream `except Exception: pass` keeps 0.0
+        decode_64_ms: None,
+    };
+    let wf = measure_stage_waterfall(&m, &base_cfg());
+    assert_eq!(wf.single_req_ttft_ms, 0.0);
+    assert_eq!(wf.single_req_decode_64tok_ms, 0.0);
+    assert_eq!(wf.single_req_tpot_ms, 0.0);
+    assert_eq!(wf.full_batch_e2e_ms, 1.0); // max(1, 0+0)
+    assert_eq!(wf.estimated_prefill_share_pct, 5.0); // 5% floor of 0 ratio
+    assert_eq!(wf.primary_bottleneck_stage, "decode");
+}
+
+#[test]
+fn waterfall_agent_breakdown_overrides_objective_and_bottleneck() {
+    let m = WaterfallMeasurement {
+        input_tokens: 8192,
+        ttft_ms: Some(58.0),
+        decode_64_ms: Some(64.0),
+    };
+    let mut cfg = WaterfallConfig {
+        speed_output_len: 42.0,
+        ..base_cfg()
+    };
+    // Computed share would be 58.0 → "prefill"; a truthy agent p90 forces
+    // the balanced verdict (profiling.py:117-130).
+    assert_eq!(
+        measure_stage_waterfall(&m, &cfg).primary_bottleneck_stage,
+        "prefill"
+    );
+    cfg.agent_breakdown = Some(json!({
+        "agent_ttft_p90_ms": 12.5,
+        "agent_ttft_mean_ms": 10.0,
+        "agent_ttft_p50_ms": 11.0,
+        "turn_ttft_mean_ms": 5.0,
+        "turn_ttft_p90_ms": 9.0,
+        "tpot_est_ms": 2.0,
+        "turn_tpot_p90_ms": 3.0,
+        "turn_itl_p99_ms": 7.0,
+    }));
+    let wf = measure_stage_waterfall(&m, &cfg);
+    assert_eq!(
+        wf.primary_objective.as_deref(),
+        Some("minimize_agent_ttft_p90_ms (sum_{i=1..K-1} turn_E2E_i + final_turn_TTFT_K)")
+    );
+    let metrics = wf.agent_session_metrics.expect("metrics block");
+    assert_eq!(metrics["agent_ttft_p90_ms"], json!(12.5));
+    // Key remap parity: turn_tpot_mean_ms <- tpot_est_ms,
+    // turn_itl_p99_ms_prefill_collision <- turn_itl_p99_ms.
+    assert_eq!(metrics["turn_tpot_mean_ms"], json!(2.0));
+    assert_eq!(metrics["turn_itl_p99_ms_prefill_collision"], json!(7.0));
+    assert_eq!(wf.primary_bottleneck_stage, "balanced_prefill_and_decode");
+
+    // Falsy agent_ttft_p90_ms (0) → Python `if ... and ag_bd.get(...)` skips.
+    cfg.agent_breakdown = Some(json!({ "agent_ttft_p90_ms": 0 }));
+    let wf = measure_stage_waterfall(&m, &cfg);
+    assert!(wf.primary_objective.is_none());
+    assert!(wf.agent_session_metrics.is_none());
+    assert_eq!(wf.primary_bottleneck_stage, "prefill");
+}
+
+// ---------------------------------------------------------------------------
+// Stage trace attribution (profiling.py:273-299)
+// ---------------------------------------------------------------------------
+
+fn stage_doc(events: Vec<Value>) -> Value {
+    json!({ "traceEvents": events })
+}
+
+fn x_event(name: &str, cat: &str, dur_us: u64) -> Value {
+    json!({ "ph": "X", "cat": cat, "name": name, "dur": dur_us })
+}
+
+#[test]
+fn stage_hotspots_filter_key_truncate_and_top_selection() {
+    let long_name = "k".repeat(100);
+    let mut prefill_events = vec![
+        x_event("gemm", "kernel", 5000),
+        x_event("gemm", "kernel", 2000),
+        x_event("gemm", "kernel", 1000),
+        x_event("attn", "Kernel", 1000), // case-insensitive category
+        x_event("cpu_op", "python", 999_999), // wrong category → excluded
+        json!({ "ph": "M", "cat": "kernel", "name": "meta", "dur": 0 }), // not X
+        x_event(&long_name, "gpu_memcpy", 4000),
+    ];
+    // 11 filler kernels at 0.5ms each: the [prefill] top-10 cut keeps gemm +
+    // attn + 8 fillers; f8..f10 drop out of the merged hotspots but still
+    // count toward the grand total.
+    for i in 0..11 {
+        prefill_events.push(x_event(&format!("f{i}"), "op", 500));
+    }
+    let decode_events: Vec<Value> = (0..7)
+        .map(|i| x_event(&format!("d{i}"), "npu", 1000))
+        .collect();
+
+    let files = vec![
+        ("prefill".to_string(), stage_doc(prefill_events)),
+        ("decode".to_string(), stage_doc(decode_events)),
+    ];
+    let hotspots = attribute_stage_hotspots(&files);
+
+    assert!(!hotspots.is_empty() && hotspots.len() <= 16);
+    let gemm = hotspots
+        .iter()
+        .find(|h| h.kernel == "[prefill] gemm")
+        .expect("gemm hotspot");
+    assert_eq!(gemm.calls, 3);
+    assert_eq!(gemm.self_ms, 8.0);
+    // grand = 8 (gemm) + 4 (long) + 1 (attn) + 11*0.5 (fillers) + 7 (decode)
+    // = 25.5 → 8/25.5*100 = 31.372... → 31.37
+    assert_eq!(gemm.share_pct, 31.37);
+
+    // Name truncated to 90 chars inside the "[stage] " key.
+    let trunc = hotspots
+        .iter()
+        .find(|h| h.kernel.starts_with("[prefill] kkk"))
+        .expect("truncated-name hotspot");
+    assert_eq!(
+        trunc.kernel.chars().count(),
+        "[prefill] ".chars().count() + 90
+    );
+
+    // Excluded categories / phases never appear.
+    assert!(hotspots.iter().all(|h| !h.kernel.contains("cpu_op")));
+    assert!(hotspots.iter().all(|h| !h.kernel.contains("meta")));
+
+    // decode top-6 cut: stable tie order keeps d0..d5, drops d6.
+    assert!(hotspots.iter().any(|h| h.kernel == "[decode] d0"));
+    assert!(hotspots.iter().all(|h| h.kernel != "[decode] d6"));
+
+    // Ordering: hottest first.
+    let ms: Vec<f64> = hotspots.iter().map(|h| h.self_ms).collect();
+    let mut sorted = ms.clone();
+    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    assert_eq!(ms, sorted);
+}
+
+#[test]
+fn stage_hotspots_zero_duration_events_floor_the_grand_total() {
+    // All durations zero → grand = max(0.001, 0) floor; calls still count.
+    let files = vec![(
+        "prefill".to_string(),
+        stage_doc(vec![x_event("z", "kernel", 0), x_event("z", "kernel", 0)]),
+    )];
+    let hotspots = attribute_stage_hotspots(&files);
+    assert_eq!(hotspots.len(), 1);
+    assert_eq!(hotspots[0].calls, 2);
+    assert_eq!(hotspots[0].self_ms, 0.0);
+    assert_eq!(hotspots[0].share_pct, 0.0);
+}
+
+// ---------------------------------------------------------------------------
+// Python frame parsing (profiling.py:205 regex, hand-rolled — no regex dep)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn py_frame_parser_extracts_file_line_symbol() {
+    let f = parse_py_frame("/opt/x/sglang/srt/scheduler.py(42): run_batch").expect("frame parses");
+    assert_eq!(f.file, "/opt/x/sglang/srt/scheduler.py");
+    assert_eq!(f.line, 42);
+    assert_eq!(f.symbol, "run_batch");
+
+    // Symbol char class: letters, digits, _, <, >, dots.
+    let f = parse_py_frame("a.py(1): _Private.fn<Impl>").expect("parses");
+    assert_eq!(f.symbol, "_Private.fn<Impl>");
+
+    // \s* between the colon and the symbol.
+    let f = parse_py_frame("x.py(7):   spaced_sym").expect("parses");
+    assert_eq!(f.symbol, "spaced_sym");
+
+    // Leftmost occurrence wins (re.search semantics).
+    let f = parse_py_frame("a.py(1): f b.py(2): g").expect("parses");
+    assert_eq!(
+        (f.file.as_str(), f.line, f.symbol.as_str()),
+        ("a.py", 1, "f")
+    );
+}
+
+#[test]
+fn py_frame_parser_rejects_malformed_names() {
+    assert!(parse_py_frame("scheduler.py: run_batch").is_none()); // no parens
+    assert!(parse_py_frame("scheduler.py(abc): f").is_none()); // non-digit line
+    assert!(parse_py_frame("scheduler.py(1) run_batch").is_none()); // no colon
+    assert!(parse_py_frame("scheduler.py(1): 9bad").is_none()); // symbol start
+    assert!(parse_py_frame("mod.pyx(1): f").is_none()); // .pyx is not .py
+    assert!(parse_py_frame("no-extension(1): f").is_none());
+    assert!(parse_py_frame("").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Engine-relative mapping (profiling.py:207-220)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn engine_rel_mapping_prefix_anchor_and_backslashes() {
+    let dir = tempfile_dir("engine-rel");
+    let engine = dir.join("engine");
+    std::fs::create_dir_all(engine.join("srt")).unwrap();
+    std::fs::write(engine.join("srt/sched.py"), "x").unwrap();
+    std::fs::create_dir_all(engine.join("python/sglang/srt")).unwrap();
+    std::fs::write(engine.join("python/sglang/srt/anchor.py"), "x").unwrap();
+
+    let resolver = EngineRelResolver {
+        engine_dir: &engine,
+    };
+    // Direct engine-dir prefix.
+    assert_eq!(
+        resolver.map_to_engine_rel(&format!("{}/srt/sched.py", engine.display())),
+        Some("srt/sched.py".to_string())
+    );
+    // Windows-style separators normalize.
+    let win = format!("{}\\srt\\sched.py", engine.display());
+    assert_eq!(
+        resolver.map_to_engine_rel(&win),
+        Some("srt/sched.py".to_string())
+    );
+    // Package anchor branch: "sglang/" found in a non-engine path; the
+    // python/-prefixed candidate exists in the engine tree → that mapping.
+    let anchored = "site-packages/sglang/srt/anchor.py";
+    let raw_anchor = format!("{}/python/sglang/srt/anchor.py", engine.display());
+    assert_eq!(
+        resolver.map_to_engine_rel(&raw_anchor),
+        Some("python/sglang/srt/anchor.py".to_string()),
+        "prefix branch hit"
+    );
+    assert_eq!(
+        resolver.map_to_engine_rel(anchored),
+        Some("python/sglang/srt/anchor.py".to_string()),
+        "anchor branch prefers the python/ candidate"
+    );
+    // Anchor branch, bare candidate (no python/ twin on disk).
+    std::fs::create_dir_all(engine.join("vllm")).unwrap();
+    std::fs::write(engine.join("vllm/x.py"), "x").unwrap();
+    assert_eq!(
+        resolver.map_to_engine_rel("site/vllm/x.py"),
+        Some("vllm/x.py".to_string())
+    );
+    // Unknown anchor → None.
+    assert_eq!(resolver.map_to_engine_rel("site/rtp/x.py"), None);
+    // Prefix hit but file missing → None (no anchor fallthrough, :210-212).
+    assert_eq!(
+        resolver.map_to_engine_rel(&format!("{}/srt/missing.py", engine.display())),
+        None
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Python stack attribution (profiling.py:324-353)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn python_stack_attribution_filters_caps_and_orders() {
+    let dir = tempfile_dir("stacks");
+    let engine = dir.join("engine");
+    std::fs::create_dir_all(engine.join("srt")).unwrap();
+    std::fs::write(engine.join("srt/sched.py"), "x").unwrap();
+    std::fs::write(engine.join("srt/__init__.py"), "x").unwrap();
+    let resolver = EngineRelResolver {
+        engine_dir: &engine,
+    };
+    let sched = format!("{}/srt/sched.py", engine.display());
+    let init = format!("{}/srt/__init__.py", engine.display());
+
+    let doc = stage_doc(vec![
+        // 5ms + 5ms of the same frame → calls 2, 10ms inclusive.
+        json!({ "ph": "X", "cat": "python", "name": format!("{sched}(10): run_batch"), "dur": 5000 }),
+        json!({ "ph": "X", "cat": "Python", "name": format!("{sched}(10): run_batch"), "dur": 5000 }),
+        // 8ms second frame → sorts first.
+        json!({ "ph": "X", "cat": "python", "name": format!("{sched}(99): decode_loop"), "dur": 8000 }),
+        // Below the 0.01ms floor → skipped.
+        json!({ "ph": "X", "cat": "python", "name": format!("{sched}(1): tiny"), "dur": 5 }),
+        // Missing dur → 0.0 → below floor → skipped.
+        json!({ "ph": "X", "cat": "python", "name": format!("{sched}(2): nodur") }),
+        // __init__.py frames never surface.
+        json!({ "ph": "X", "cat": "python", "name": format!("{init}(1): _init"), "dur": 9000 }),
+        // Non-X phase ignored.
+        json!({ "ph": "C", "cat": "python", "name": format!("{sched}(3): counter"), "dur": 9000 }),
+    ]);
+
+    let rows = attribute_python_stacks(&[("stack_pass".to_string(), doc)], &resolver);
+    assert_eq!(rows.len(), 2);
+    // Sorted by inclusive ms desc: run_batch aggregates 2×5ms = 10ms,
+    // ahead of decode_loop's 8ms.
+    assert_eq!(rows[0].symbol, "run_batch");
+    assert_eq!(rows[0].calls, 2);
+    assert_eq!(rows[0].inclusive_cpu_ms, 10.0);
+    assert_eq!(rows[0].stage, "runtime");
+    assert_eq!(rows[0].file_path, "srt/sched.py");
+    assert_eq!(rows[1].symbol, "decode_loop");
+    assert_eq!(rows[1].calls, 1);
+    assert_eq!(rows[1].inclusive_cpu_ms, 8.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// hardware_hotspots (profile_trace.py:127-202)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hardware_hotspots_device_pids_categories_sync_and_kinds() {
+    let doc1 = json!({ "traceEvents": [
+        { "ph": "M", "name": "process_name", "pid": 7, "args": { "name": "Ascend Hardware" } },
+        { "ph": "M", "name": "process_name", "pid": 8, "args": { "name": "python" } },
+        // cat-less event counted via the ascend-hardware pid track.
+        { "ph": "X", "pid": 7, "name": "aclGemm", "dur": 3000 },
+        // Category route, unrelated pid.
+        { "ph": "X", "pid": 9, "cat": "ai_core", "name": "vec_add", "dur": 1000 },
+        // CPU summary on a non-device track → excluded.
+        { "ph": "X", "pid": 99, "cat": "cpu_op", "name": "overlap", "dur": 99999 },
+        { "ph": "X", "pid": 7, "name": "NOTIFY_WAIT_1", "dur": 2000 },
+        { "ph": "X", "pid": 7, "name": "EVENT_WAIT_X", "dur": 500 },
+        { "ph": "X", "pid": 7, "name": "CUDAGRAPHLAUNCH", "dur": 1500 },
+        // Zero duration skipped; non-X phase skipped.
+        { "ph": "X", "pid": 7, "name": "zero_dur", "dur": 0 },
+        { "ph": "Y", "pid": 7, "name": "phase", "dur": 100 },
+    ]});
+    // torch_npu exports a bare event list.
+    let doc2 = json!([
+        { "ph": "X", "pid": 1, "cat": "kernel", "name": "k", "dur": 1000 },
+    ]);
+    let doc3 = json!({ "foo": 1 }); // not events → unused
+    // dur: null → float(None) TypeError → whole file skipped (upstream parity).
+    let doc4 = json!({ "traceEvents": [
+        { "ph": "X", "pid": 1, "cat": "kernel", "name": "n", "dur": null },
+    ]});
+
+    let files = vec![
+        ("t1.json".to_string(), doc1.clone()),
+        ("t2.json".to_string(), doc2.clone()),
+        ("t3.json".to_string(), doc3.clone()),
+        ("t4.json".to_string(), doc4.clone()),
+    ];
+    let report = hardware_hotspots(&files);
+
+    // totals: aclGemm 3, NOTIFY_WAIT_1 2, CUDAGRAPHLAUNCH 1.5, vec_add 1,
+    // EVENT_WAIT_X 0.5, k 1 → 9.0; sync 2.5; active 6.5.
+    assert_eq!(report.device_event_ms, 9.0);
+    assert_eq!(report.active_compute_comm_ms, 6.5);
+    assert_eq!(
+        report.trace_files,
+        vec!["t1.json".to_string(), "t2.json".to_string()]
+    );
+    assert_eq!(
+        report.scope,
+        "sum of recorded device-event durations; not end-to-end wall-time attribution. \
+active_compute_comm_share_pct normalizes over non-wait kernels/collectives/graph-replays \
+(MODEL_WAIT_COMPLETE / cudaGraphLaunch wraps all ACLGraph/CUDAGraph-captured decode ops)."
+    );
+
+    let by_kernel = |n: &str| {
+        report
+            .hotspots
+            .iter()
+            .find(|h| h.kernel == n)
+            .unwrap_or_else(|| panic!("missing {n}"))
+    };
+    assert_eq!(by_kernel("aclGemm").self_ms, 3.0);
+    assert_eq!(by_kernel("aclGemm").share_pct, 33.333); // 3/9*100 round3
+    assert_eq!(by_kernel("aclGemm").active_compute_comm_share_pct, 46.154); // 3/6.5
+    assert_eq!(by_kernel("aclGemm").event_kind, "device_event");
+    assert_eq!(
+        by_kernel("NOTIFY_WAIT_1").event_kind,
+        "synchronization_wait"
+    );
+    assert_eq!(
+        by_kernel("NOTIFY_WAIT_1").active_compute_comm_share_pct,
+        0.0
+    );
+    assert_eq!(
+        by_kernel("CUDAGRAPHLAUNCH").event_kind,
+        "graph_replay_container"
+    );
+    assert_eq!(by_kernel("vec_add").calls, 1);
+    assert!(report.hotspots.iter().all(|h| h.kernel != "overlap"));
+    assert!(report.hotspots.iter().all(|h| h.kernel != "zero_dur"));
+    // Ordering: non-sync (desc) then sync top, re-sorted by duration desc.
+    let ms: Vec<f64> = report.hotspots.iter().map(|h| h.self_ms).collect();
+    let mut sorted = ms.clone();
+    sorted.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    assert_eq!(ms, sorted);
+
+    // load_trace_events shapes.
+    assert_eq!(load_trace_events(&doc1).len(), 10);
+    assert_eq!(load_trace_events(&doc2).len(), 1);
+    assert!(load_trace_events(&doc3).is_empty());
+    assert!(load_trace_events(&json!("scalar")).is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Bounded trace loading (T1 capped-read pattern; gzip not decoded — no dep)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn trace_loader_is_capped_and_validating() {
+    let dir = tempfile_dir("loader");
+    let ok = dir.join("trace.json");
+    std::fs::write(&ok, r#"{"traceEvents": []}"#).unwrap();
+    let doc = load_trace_document(&ok, 1024 * 1024).expect("loads");
+    assert!(doc["traceEvents"].is_array());
+
+    let big = dir.join("big.json");
+    std::fs::write(&big, r#"{"traceEvents": [1, 2, 3]}"#).unwrap();
+    let err = load_trace_document(&big, 4).expect_err("over cap must refuse");
+    assert!(err.contains("cap"), "error names the cap: {err}");
+
+    let bad = dir.join("bad.json");
+    std::fs::write(&bad, "{not json").unwrap();
+    assert!(load_trace_document(&bad, 1024).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Deferred-pulse argument construction (profiling.py:234-241, 304-311)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn profile_requests_match_upstream_argument_construction() {
+    assert_eq!(profile_activities(false), vec!["CPU", "GPU"]);
+    assert_eq!(profile_activities(true), vec!["CPU", "GPU", "NPU"]);
+
+    assert_eq!(
+        hardware_profile_request("/traces", &profile_activities(false)),
+        json!({
+            "output_dir": "/traces",
+            "num_steps": 4,
+            "activities": ["CPU", "GPU"],
+            "profile_by_stage": true,
+            "with_stack": false,
+            "record_shapes": false,
+        })
+    );
+    assert_eq!(
+        stack_profile_request("/stacks"),
+        json!({
+            "output_dir": "/stacks",
+            "num_steps": 1,
+            "activities": ["CPU"],
+            "profile_by_stage": false,
+            "with_stack": true,
+            "record_shapes": false,
+        })
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fast-profile report assembly (profiling.py:224-227, 355-367)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fast_profile_report_capture_status_and_error_defaults() {
+    let m = WaterfallMeasurement {
+        input_tokens: 16,
+        ttft_ms: Some(1.0),
+        decode_64_ms: Some(1.0),
+    };
+    let wf = measure_stage_waterfall(&m, &base_cfg());
+    let hotspots = json!([{ "kernel": "[prefill] gemm", "self_ms": 8.0 }]);
+
+    let rep = FastProfileReport {
+        trace_dir: "/run/prof_1".to_string(),
+        stage_waterfall: &wf,
+        hotspots: hotspots.clone(),
+        live_python_hotpaths: json!([]),
+        python_stack_capture_requested: false,
+        full_workload_observation: None,
+        profile_error: None,
+        profile_wall_sec: Some(1.5),
+    }
+    .to_json();
+    assert_eq!(rep["capture_status"], json!("device_events_available"));
+    assert!(rep.get("profile_error").is_none());
+    assert_eq!(rep["trace_dir"], json!("/run/prof_1"));
+    assert_eq!(rep["profile_workload_scope"], json!(PROFILE_WORKLOAD_SCOPE));
+    assert_eq!(rep["full_workload_observation"], Value::Null);
+    assert_eq!(rep["stage_waterfall"]["single_req_tpot_ms"], json!(0.02)); // round(1/64,2)
+    assert_eq!(rep["profile_wall_sec"], json!(1.5));
+
+    // No hotspots → no_device_events + the exact setdefault note.
+    let empty = FastProfileReport {
+        hotspots: json!([]),
+        ..FastProfileReport {
+            trace_dir: String::new(),
+            stage_waterfall: &wf,
+            hotspots: json!([]),
+            live_python_hotpaths: json!([]),
+            python_stack_capture_requested: false,
+            full_workload_observation: None,
+            profile_error: None,
+            profile_wall_sec: None,
+        }
+    }
+    .to_json();
+    assert_eq!(empty["capture_status"], json!("no_device_events"));
+    assert_eq!(empty["profile_error"], json!(NO_DEVICE_EVENTS_NOTE));
+
+    // setdefault: a pulse-stage error is preserved, never overwritten.
+    let kept = FastProfileReport {
+        hotspots: json!([]),
+        profile_error: Some("RuntimeError: boom".to_string()),
+        ..FastProfileReport {
+            trace_dir: String::new(),
+            stage_waterfall: &wf,
+            hotspots: json!([]),
+            live_python_hotpaths: json!([]),
+            python_stack_capture_requested: false,
+            full_workload_observation: None,
+            profile_error: None,
+            profile_wall_sec: None,
+        }
+    }
+    .to_json();
+    assert_eq!(kept["profile_error"], json!("RuntimeError: boom"));
+}

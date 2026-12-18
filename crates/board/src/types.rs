@@ -77,6 +77,10 @@ pub struct SharedBoard {
     pub accepted_count: u64,
     #[serde(default)]
     pub rejected_count: u64,
+    /// Accepted-attempt ledger. HARDENED deviation from upstream (which grows
+    /// this unbounded): the persisted window is capped at the last 500
+    /// entries (`ACCEPTED_LEDGER_CAP` in `live.rs`) — `accepted_count` stays
+    /// exact and full history remains in the append-only `journal.jsonl`.
     #[serde(default)]
     pub accepted_ledger: Vec<LedgerEntry>,
     #[serde(default)]

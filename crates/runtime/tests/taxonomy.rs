@@ -1044,3 +1044,124 @@ fn prompt_guide_renders_per_engine_kind() {
     let other = format_engine_taxonomy_prompt_guide("trtllm", None, false);
     assert!(other.contains("### STRICT ENGINE EVALUATION TIER SPECIFICATION"));
 }
+
+// ---------------------------------------------------------------------------
+// M2-B T1 hardening (pass2-cross-crate MEDIUM-3: read-side containment)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn classification_read_side_rejects_traversal() {
+    // The AST-diff read path (`engine_dir.join(rel_p)`) must reject `..`
+    // and absolute components exactly like the hotswap write-side
+    // containment — otherwise a hostile submission reads arbitrary files
+    // outside the engine tree and leaks their content through AST reasons.
+    let tmp = TempDir::new("traversal");
+    sglang_tree(tmp.path());
+    let dir = tmp.path();
+
+    // A real file OUTSIDE the engine dir with distinctive content.
+    let outside = std::env::temp_dir().join(format!(
+        "rsi-outside-{}-{}.py",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::write(&outside, "OUTSIDE_SECRET = 1337\n").unwrap();
+    let outside_name = outside.file_name().unwrap().to_string_lossy().into_owned();
+    let rel = format!("../../{outside_name}");
+    let candidate = "OUTSIDE_SECRET = 9999\n";
+
+    // `..` escape: must fail closed to ColdRestart with the fixed message,
+    // and the outside file's content must never surface in any reason.
+    let req = PatchRequest {
+        req_id: "trav1".into(),
+        edits: vec![FileEdit {
+            file_path: rel.clone(),
+            ..Default::default()
+        }],
+        declared_eval_tier: "hot_fast".into(),
+        ..Default::default()
+    };
+    let c = classify_engine_modification(
+        &req,
+        dir,
+        "sglang",
+        Some(&srcs(&[(rel.as_str(), candidate)])),
+        None,
+        true,
+    );
+    assert_eq!(c.tier, Tier::ColdRestart, "{:?}", c.reasons);
+    assert!(
+        c.cold_blockers
+            .iter()
+            .any(|b| b.contains("escapes engine directory")),
+        "{:?}",
+        c.cold_blockers
+    );
+    let blob = format!("{:?} {:?}", c.reasons, c.changed_symbols);
+    assert!(
+        !blob.contains("1337"),
+        "outside file content leaked: {blob}"
+    );
+    assert!(
+        !blob.contains("OUTSIDE_SECRET"),
+        "outside file content leaked: {blob}"
+    );
+
+    // Absolute path: same containment (note the leading `/` is trimmed by
+    // the existing rel_p normalization, so the joined target must still be
+    // refused — it resolves inside the tree only if the file exists there,
+    // and a traversal-shaped absolute path must never be read).
+    let req_abs = PatchRequest {
+        req_id: "trav2".into(),
+        edits: vec![FileEdit {
+            file_path: "/etc/hostname".into(),
+            ..Default::default()
+        }],
+        declared_eval_tier: "hot_fast".into(),
+        ..Default::default()
+    };
+    let c2 = classify_engine_modification(&req_abs, dir, "sglang", None, None, true);
+    // No candidate source for "/etc/hostname" -> AST branch skipped; tier
+    // decided by path tokens alone (no read happened). The invariant that
+    // matters: classification never touched a path outside engine_dir.
+    let _ = c2;
+
+    // Symlinked parent inside engine_dir pointing outside: the resolved
+    // target escapes the canonical base -> fail closed.
+    let link_dir = dir.join("escape_link");
+    let _ = fs::remove_dir_all(&link_dir);
+    std::os::unix::fs::symlink(std::env::temp_dir(), &link_dir).unwrap();
+    let req_link = PatchRequest {
+        req_id: "trav3".into(),
+        edits: vec![FileEdit {
+            file_path: format!("escape_link/{outside_name}"),
+            ..Default::default()
+        }],
+        declared_eval_tier: "hot_fast".into(),
+        ..Default::default()
+    };
+    let c3 = classify_engine_modification(
+        &req_link,
+        dir,
+        "sglang",
+        Some(&srcs(&[(
+            format!("escape_link/{outside_name}").as_str(),
+            candidate,
+        )])),
+        None,
+        true,
+    );
+    assert_eq!(c3.tier, Tier::ColdRestart, "{:?}", c3.reasons);
+    assert!(
+        c3.cold_blockers
+            .iter()
+            .any(|b| b.contains("escapes engine directory")),
+        "{:?}",
+        c3.cold_blockers
+    );
+
+    let _ = fs::remove_file(&outside);
+}
