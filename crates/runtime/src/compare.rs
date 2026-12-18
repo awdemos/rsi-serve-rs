@@ -37,7 +37,12 @@
 //!   `replicates` in `1..=[`MAX_REPLICATES`]`, positive finite `minutes`
 //!   ≤ 86400, `requests`/`concurrency` in `1..=[`MAX_WORKLOAD`]`, non-empty
 //!   model/engine-src/python-bin/paths. Artifact reads are stat-capped
-//!   ([`MAX_ARTIFACT_READ`], M2-B T1 MEDIUM-1 pattern).
+//!   ([`MAX_ARTIFACT_READ`], M2-B T1 MEDIUM-1 pattern); artifact writes
+//!   (`status.json`, `results.json`, `manifest.json`, `cohort.pid`) go
+//!   through [`write_no_follow`] — symlink-refused `O_EXCL` tmp + fsync +
+//!   rename (M3 adv-review MEDIUM-2; the cohort root is operator-chosen and
+//!   often shared). Serialization is byte-identical to the old plain
+//!   writes.
 //! - `trial_score`'s `accepted` field is fence-checked as a JSON boolean
 //!   (upstream uses Python truthiness); JSONL lines are split on
 //!   `\r\n`/`\n`/`\r` (Python `splitlines` unicode boundaries beyond ASCII
@@ -56,7 +61,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::spawner::ProcessSpawner;
-use crate::workspace::{MAX_ARTIFACT_READ, read_text_capped};
+use crate::workspace::{MAX_ARTIFACT_READ, read_text_capped, write_no_follow};
 
 /// `compare.py:18` — the immutable arm set (order is the Latin-square base).
 pub const ARMS: [&str; 3] = ["serial", "parallel", "direct"];
@@ -569,8 +574,11 @@ fn io_err(path: &Path, e: std::io::Error) -> CompareError {
     }
 }
 
-/// Atomic status write (`compare.py:81-84`): `status.tmp` → rename onto
-/// `status.json`; `{"status", "ts", **extra}`.
+/// Atomic status write (`compare.py:81-84`): publish `status.json` via
+/// [`write_no_follow`] (symlink-refused `O_EXCL` tmp → fsync → rename →
+/// parent fsync; the tmp→rename shape upstream shows at :81-84 is exactly
+/// what the primitive does, minus the fixed, plantable `status.tmp` name).
+/// Content is `{"status", "ts", **extra}`, byte-identical to before.
 fn write_status(root: &Path, status: &str, extra: &Value, ts: f64) -> Result<(), CompareError> {
     let mut obj = serde_json::Map::new();
     obj.insert("status".to_string(), json!(status));
@@ -586,16 +594,15 @@ fn write_status(root: &Path, status: &str, extra: &Value, ts: f64) -> Result<(),
             std::io::Error::other(e.to_string()),
         )
     })?;
-    let tmp = root.join("status.tmp");
-    fs::write(&tmp, text).map_err(|e| io_err(&tmp, e))?;
-    fs::rename(&tmp, root.join("status.json")).map_err(|e| io_err(&tmp, e))
+    let out = root.join("status.json");
+    write_no_follow(&out, text.as_bytes()).map_err(|e| io_err(&out, e))
 }
 
 fn write_results(root: &Path, results: &[Value]) -> Result<(), CompareError> {
     let path = root.join("results.json");
     let text = serde_json::to_string_pretty(&Value::Array(results.to_vec()))
         .map_err(|e| io_err(&path, std::io::Error::other(e.to_string())))?;
-    fs::write(&path, text).map_err(|e| io_err(&path, e))
+    write_no_follow(&path, text.as_bytes()).map_err(|e| io_err(&path, e))
 }
 
 /// Run the whole matched-budget Latin-square cohort — `compare.py:128-232`.
@@ -614,9 +621,10 @@ pub fn run_comparison(
     // mkdir(parents=True); canonicalize-after-create is the same result).
     fs::create_dir_all(&cfg.output).map_err(|e| io_err(&cfg.output, e))?;
     let root = fs::canonicalize(&cfg.output).map_err(|e| io_err(&cfg.output, e))?;
-    // :132 — cohort identity pid.
-    fs::write(root.join("cohort.pid"), std::process::id().to_string())
-        .map_err(|e| io_err(&root.join("cohort.pid"), e))?;
+    // :132 — cohort identity pid (no-follow: M3 adv-review MEDIUM-2).
+    let pid_path = root.join("cohort.pid");
+    let pid_text = std::process::id().to_string();
+    write_no_follow(&pid_path, pid_text.as_bytes()).map_err(|e| io_err(&pid_path, e))?;
     // :134 — baseline launch JSON (outside the try upstream).
     let launch_path = cfg.baseline_launch.clone();
     let launch_text =
@@ -648,12 +656,10 @@ pub fn run_comparison(
         "scope": COMPARISON_SCOPE,
     });
     let manifest_path = root.join("manifest.json");
-    fs::write(
-        &manifest_path,
-        serde_json::to_string_pretty(&manifest)
-            .map_err(|e| io_err(&manifest_path, std::io::Error::other(e.to_string())))?,
-    )
-    .map_err(|e| io_err(&manifest_path, e))?;
+    let manifest_text = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| io_err(&manifest_path, std::io::Error::other(e.to_string())))?;
+    write_no_follow(&manifest_path, manifest_text.as_bytes())
+        .map_err(|e| io_err(&manifest_path, e))?;
     // :154-229 — the try region.
     let mut results: Vec<Value> = Vec::new();
     match run_cohort(cfg, spawner, &root, &launch, &mut reference, &mut results) {

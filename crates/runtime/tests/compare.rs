@@ -782,4 +782,179 @@ fn fake_spawner_exit_codes_flow_into_failed_rows() {
     assert_eq!(spawner.call(0).argv[2], "-m");
     assert_eq!(spawner.call(0).argv[3], "redrsi_serve.run");
     assert!(!spawner.call(0).new_session); // upstream :168-170 has no start_new_session
+} // ---------------------------------------------------------------------------
+// 5. M3 adv-review fixes (live-start-anchoring-compare MEDIUM-2) — symlink
+//    plants in a possibly-shared cohort output root must never redirect a
+//    write. Red before the `write_no_follow` fix, green after.
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn plant_symlink(link: &Path, target: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// `manifest.json` planted as a symlink → the cohort refuses before the
+/// spawn region (write order: cohort.pid :132, launch :134, manifest
+/// :140-152), the victim stays byte-intact, and no status file leaks.
+#[test]
+#[cfg(unix)]
+fn planted_manifest_symlink_refuses_write_and_leaves_victim_intact() {
+    let _serial = serial();
+    let t = TempDir::new("sym-manifest");
+    let out = t.join("cohort");
+    fs::create_dir_all(&out).unwrap();
+    let victim = t.join("victim-manifest.json");
+    fs::write(&victim, b"intact").unwrap();
+    plant_symlink(&out.join("manifest.json"), &victim);
+
+    let c = cfg(out.clone(), PathBuf::from("/usr/bin/python3"), 1);
+    write(&c.baseline_launch, &json!({}).to_string());
+    let spawner = FakeSpawner::new();
+    // Scripted arms so the pre-fix build (which follows the plant) fails
+    // fast instead of hanging on a never-exit default.
+    for _ in 0..3 {
+        spawner.push_script(FakeProcScript {
+            exits_after_polls: Some(1),
+            exit_code: 7,
+            initial_log: Some("fake boom\n".to_string()),
+            ..Default::default()
+        });
+    }
+    let err = run_comparison(&c, spawner.as_ref()).expect_err("symlink plant must refuse");
+    assert!(matches!(err, CompareError::Io { .. }), "{err:?}");
+    assert!(err.to_string().contains("symlink"), "got: {err}");
+    assert_eq!(
+        fs::read(&victim).unwrap(),
+        b"intact",
+        "victim must stay byte-intact"
+    );
+    // cohort.pid (:132) precedes the manifest and is a regular file.
+    assert!(out.join("cohort.pid").is_file());
+    assert!(!out.join("status.json").exists());
+    assert_eq!(
+        spawner.spawn_count(),
+        0,
+        "no arm may be spawned on the refusal path"
+    );
+}
+
+/// `results.json` planted as a symlink → the first checkpoint write after
+/// the failed first trial refuses; the victim stays byte-intact.
+#[test]
+#[cfg(unix)]
+fn planted_results_symlink_refuses_write_and_leaves_victim_intact() {
+    let _serial = serial();
+    let t = TempDir::new("sym-results");
+    let out = t.join("cohort");
+    fs::create_dir_all(&out).unwrap();
+    let victim = t.join("victim-results.json");
+    fs::write(&victim, b"intact").unwrap();
+    plant_symlink(&out.join("results.json"), &victim);
+
+    let c = cfg(out.clone(), PathBuf::from("/usr/bin/python3"), 1);
+    write(&c.baseline_launch, &json!({}).to_string());
+    let spawner = FakeSpawner::new();
+    for _ in 0..3 {
+        spawner.push_script(FakeProcScript {
+            exits_after_polls: Some(1),
+            exit_code: 7,
+            initial_log: Some("fake boom\n".to_string()),
+            ..Default::default()
+        });
+    }
+    let err = run_comparison(&c, spawner.as_ref()).expect_err("symlink plant must refuse");
+    assert!(matches!(err, CompareError::Io { .. }), "{err:?}");
+    assert!(err.to_string().contains("symlink"), "got: {err}");
+    assert_eq!(
+        fs::read(&victim).unwrap(),
+        b"intact",
+        "victim must stay byte-intact"
+    );
+}
+
+/// `status.json` planted as a symlink → the first `write_status` (the
+/// "running" status, before the wait) refuses; the victim — and the
+/// subsequent "failed" status attempt — never touch it.
+#[test]
+#[cfg(unix)]
+fn planted_status_symlink_refuses_write_and_leaves_victim_intact() {
+    let _serial = serial();
+    let t = TempDir::new("sym-status");
+    let out = t.join("cohort");
+    fs::create_dir_all(&out).unwrap();
+    let victim = t.join("victim-status.json");
+    fs::write(&victim, b"intact").unwrap();
+    plant_symlink(&out.join("status.json"), &victim);
+
+    let c = cfg(out.clone(), PathBuf::from("/usr/bin/python3"), 1);
+    write(&c.baseline_launch, &json!({}).to_string());
+    let spawner = FakeSpawner::new();
+    for _ in 0..3 {
+        spawner.push_script(FakeProcScript {
+            exits_after_polls: Some(1),
+            exit_code: 7,
+            initial_log: Some("fake boom\n".to_string()),
+            ..Default::default()
+        });
+    }
+    let err = run_comparison(&c, spawner.as_ref()).expect_err("symlink plant must refuse");
+    assert!(matches!(err, CompareError::Io { .. }), "{err:?}");
+    assert!(err.to_string().contains("symlink"), "got: {err}");
+    assert_eq!(
+        fs::read(&victim).unwrap(),
+        b"intact",
+        "victim must stay byte-intact"
+    );
+    // The symlink itself was never replaced by the write.
+    let md = out.join("status.json").symlink_metadata().unwrap();
+    assert!(
+        md.file_type().is_symlink(),
+        "plant must survive the refusal untouched"
+    );
+}
+
+/// The atomic-write tmp names must not be redirectable either: plant
+/// symlinks at BOTH the legacy `status.tmp` name and the hardened tmp
+/// name; a completed cohort leaves every victim byte-intact and still
+/// publishes a regular `status.json` (the hardened writer unlinks a
+/// colliding tmp — it never follows it).
+#[test]
+#[cfg(unix)]
+fn planted_status_tmp_symlinks_never_redirect_the_write() {
+    let _serial = serial();
+    let t = TempDir::new("sym-tmp");
+    let script = arm_script(&t, "tmp-plant", "");
+    let out = t.join("cohort");
+    fs::create_dir_all(&out).unwrap();
+    let victim1 = t.join("victim-status-tmp");
+    let victim2 = t.join("victim-status-json-tmp");
+    fs::write(&victim1, b"intact-1").unwrap();
+    fs::write(&victim2, b"intact-2").unwrap();
+    plant_symlink(&out.join("status.tmp"), &victim1);
+    plant_symlink(&out.join("status.json.tmp"), &victim2);
+
+    let c = cfg(out.clone(), script, 1);
+    write(&c.baseline_launch, &json!({}).to_string());
+    let outcome =
+        run_comparison(&c, &rsi_runtime::spawner::RealSpawner).expect("cohort ok despite plants");
+    assert_eq!(outcome.final_status, "completed");
+    assert_eq!(
+        fs::read(&victim1).unwrap(),
+        b"intact-1",
+        "legacy tmp plant must not redirect"
+    );
+    assert_eq!(
+        fs::read(&victim2).unwrap(),
+        b"intact-2",
+        "hardened tmp plant must not redirect"
+    );
+    let status = read_json(&out.join("status.json"));
+    assert_eq!(status["status"], "completed");
+    assert!(
+        !out.join("status.json")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 }

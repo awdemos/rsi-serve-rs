@@ -78,16 +78,22 @@
 //!    ensure_ascii=False)` shape and key order); float rendering diverges
 //!    from Python `repr` only outside the ~[-3, 16] decimal-exponent range
 //!    (epoch-scale timestamps and speedups are identical).
-//! 4. Artifact writes are plain writes into the controller's own run dir
-//!    (upstream `write_text`, :125, :159); KB writes stay under T4/T5
-//!    containment.
+//! 4. Artifact writes are symlink-resistant atomic writes
+//!    (`containment::write_no_follow`, M3 adv-review MEDIUM-3) — upstream
+//!    `write_text` (:125, :159) is a plain write, but the CLI audits
+//!    foreign run dirs, so the "controller's own run dir" premise does not
+//!    hold; KB writes stay under T4/T5 containment. Board reads are
+//!    stat-capped + symlink-refused and ledger/agents enumeration is
+//!    capped with loud diagnostics (MEDIUM-2); every board-supplied string
+//!    interpolated into the distilled Markdown is KB-sanitized first
+//!    (MEDIUM-1, mirrored-guard fix).
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use crate::kb::containment;
 use crate::kb::{self, KbClock, KbError, KbStore, RoleContext};
 
 // ---------------------------------------------------------------------------
@@ -123,6 +129,21 @@ pub const AUDITOR_MAX_TOKENS: u32 = 2048;
 /// Artifact file names — outer_evolution.py:124, :157.
 pub const DISTILLED_MD_NAME: &str = "distilled_scoped_expression.md";
 pub const AUDIT_JSON_NAME: &str = "outer_workflow_audit.json";
+
+/// Cap on the `shared_board.json` read (M3 adv-review MEDIUM-2): the same
+/// 8 MiB class the runtime crate applies to board-class artifacts
+/// (`workspace::MAX_ARTIFACT_READ`). A foreign run dir's board is stat-capped
+/// BEFORE buffering, so a multi-GB plant cannot exhaust controller memory.
+pub const MAX_BOARD_READ: u64 = 8 * 1024 * 1024;
+
+/// Cap on how many `accepted_ledger` / `agents` entries the outer loop
+/// consumes (M3 adv-review MEDIUM-2). The board writer caps
+/// `accepted_ledger` at the last 500 entries (`crates/board/src/live.rs`
+/// `ACCEPTED_LEDGER_CAP`), so legitimate boards never approach this; the
+/// value follows the KB `MAX_ENTRIES` precedent (4096) with headroom.
+/// Overflow is a loud diagnostic on the summary (`ledger_cap_reached` /
+/// `agents_cap_reached`), never silent truncation of a small list.
+pub const MAX_BOARD_LIST_ENTRIES: usize = 4096;
 
 // ---------------------------------------------------------------------------
 // typed errors (fail-closed — every missing/corrupt input is loud)
@@ -416,6 +437,13 @@ pub struct TrajectorySummary {
     pub roles: Vec<RoleSummary>,
     /// Accepted-ledger projections (:84-95).
     pub accepted_ledger: Vec<LedgerProjection>,
+    /// `Some(cap)` when `accepted_ledger` hit [`MAX_BOARD_LIST_ENTRIES`] and
+    /// enumeration stopped there (M3 adv-review MEDIUM-2 loud diagnostic);
+    /// `None` when the whole ledger fit.
+    pub ledger_cap_reached: Option<usize>,
+    /// `Some(cap)` when `agents` hit [`MAX_BOARD_LIST_ENTRIES`]; `None`
+    /// otherwise.
+    pub agents_cap_reached: Option<usize>,
 }
 
 /// `float(x or 0.0)` coercion for a board field — outer_evolution.py:57-59,
@@ -517,9 +545,29 @@ pub fn summarize_run_trajectory(run_dir: &Path) -> Result<TrajectorySummary, Evo
     if !board_fp.is_file() {
         return Err(EvolveError::BoardMissing(run_dir.to_path_buf()));
     }
-    let text = fs::read_to_string(&board_fp).map_err(|e| EvolveError::BoardUnreadable {
+    // M3 adv-review MEDIUM-2: capped read (stat cap + `cap+1` growth bound)
+    // and symlink refusal via the KB containment primitive — `is_file()`
+    // above follows symlinks, but the read no longer does.
+    let bytes = containment::read_capped(&board_fp, MAX_BOARD_READ).map_err(|e| {
+        EvolveError::BoardUnreadable {
+            path: board_fp.clone(),
+            source: match e {
+                KbError::StoreTooLarge { len, cap, .. } => std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{len} bytes exceeds {cap}-byte read cap"),
+                ),
+                KbError::SymlinkRefused(p) => std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("refusing to read {}: path is a symlink", p.display()),
+                ),
+                KbError::Io { source, .. } => source,
+                other => std::io::Error::other(format!("board read refused: {other}")),
+            },
+        }
+    })?;
+    let text = String::from_utf8(bytes).map_err(|e| EvolveError::BoardUnreadable {
         path: board_fp.clone(),
-        source: e,
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
     })?;
     let b: Value = serde_json::from_str(&text).map_err(|e| EvolveError::BoardMalformed {
         path: board_fp.clone(),
@@ -555,7 +603,13 @@ pub fn summarize_run_trajectory(run_dir: &Path) -> Result<TrajectorySummary, Evo
     };
     let mut total_tokens: i64 = 0;
     let mut roles: Vec<RoleSummary> = Vec::new();
+    let mut agents_cap_reached = None;
     for a in agent_list {
+        if roles.len() >= MAX_BOARD_LIST_ENTRIES {
+            // M3 adv-review MEDIUM-2: bounded consumption, loud diagnostic.
+            agents_cap_reached = Some(MAX_BOARD_LIST_ENTRIES);
+            break;
+        }
         if !a.is_object() {
             continue;
         }
@@ -588,7 +642,14 @@ pub fn summarize_run_trajectory(run_dir: &Path) -> Result<TrajectorySummary, Evo
         }
         None => &no_ledger,
     };
+    let mut ledger_cap_reached = None;
     for x in ledger_items {
+        if accepted_ledger.len() >= MAX_BOARD_LIST_ENTRIES {
+            // M3 adv-review MEDIUM-2: bounded consumption, loud diagnostic
+            // (the raw list may be arbitrarily large in a foreign run dir).
+            ledger_cap_reached = Some(MAX_BOARD_LIST_ENTRIES);
+            break;
+        }
         if !x.is_object() {
             return Err(EvolveError::BadBoardField {
                 field: "accepted_ledger".to_owned(),
@@ -650,6 +711,8 @@ pub fn summarize_run_trajectory(run_dir: &Path) -> Result<TrajectorySummary, Evo
         gpu_busy_pct,
         roles,
         accepted_ledger,
+        ledger_cap_reached,
+        agents_cap_reached,
     })
 }
 
@@ -752,16 +815,26 @@ impl TrajectorySummary {
 /// `tests/outer.rs`), including the `str()` coercions via
 /// [`kb::pyfmt::py_str`] (`None` → "None", `240.0` → "240.0") and the
 /// falsy-scope prerequisite chain (:117).
+///
+/// M3 adv-review MEDIUM-1 (mirrored guard): every board-supplied string
+/// (hardware, model, and all six ledger fields) rides through the T5 KB
+/// sanitize rules ([`kb::sanitize::sanitize_kb_text`]: ANSI strip, control
+/// fold, whitespace collapse, field cap) BEFORE interpolation — `py_str`
+/// keeps newlines and backticks verbatim, which would let a hostile foreign
+/// board forge `###` rule headers or break code spans in the persisted
+/// artifact. Sanitization is a no-op on well-formed fields, so the
+/// probe-captured golden stays byte-identical.
 pub fn distill_scoped_markdown_rules(summary: &TrajectorySummary) -> String {
+    let clean = |v: &Value| kb::sanitize::sanitize_kb_text(&kb::pyfmt::py_str(v));
     let hw = if kb::pyfmt::is_falsy(&summary.accelerator) {
-        std::borrow::Cow::Borrowed("Generic-Accelerator")
+        "Generic-Accelerator".to_owned()
     } else {
-        std::borrow::Cow::Owned(kb::pyfmt::py_str(&summary.accelerator))
+        clean(&summary.accelerator)
     };
     let model = if kb::pyfmt::is_falsy(&summary.model_name) {
-        std::borrow::Cow::Borrowed("Generic-LLM")
+        "Generic-LLM".to_owned()
     } else {
-        std::borrow::Cow::Owned(kb::pyfmt::py_str(&summary.model_name))
+        clean(&summary.model_name)
     };
     let mut lines = vec![
         format!(
@@ -780,23 +853,25 @@ pub fn distill_scoped_markdown_rules(summary: &TrajectorySummary) -> String {
     let mut prior_scope = "Out-of-the-Box Baseline (1.00x)".to_owned();
     for item in &summary.accepted_ledger {
         // :112-116 — one list element per rule, block-internal newlines;
-        // the join(":118") supplies the blank-line separator.
+        // the join(:118) supplies the blank-line separator. Every
+        // interpolated field is sanitized above (`clean`).
+        let scope = clean(&item.target_scope);
         lines.push(format!(
             "### Rule #{} · `{}` (`+{}%`, `{}`)\n\
              - **Target Scope**: `{}`\n\
              - **Prerequisite**: `{}`\n\
              - **Mechanism**: {}\n",
-            kb::pyfmt::py_str(&item.seq_id),
-            kb::pyfmt::py_str(&item.role),
-            kb::pyfmt::py_str(&item.speedup_pct),
-            kb::pyfmt::py_str(&item.apply_mode),
-            kb::pyfmt::py_str(&item.target_scope),
+            clean(&item.seq_id),
+            clean(&item.role),
+            clean(&item.speedup_pct),
+            clean(&item.apply_mode),
+            scope,
             prior_scope,
-            kb::pyfmt::py_str(&item.hypothesis),
+            clean(&item.hypothesis),
         ));
         // :117 — falsy target_scope keeps the prior scope.
         if !kb::pyfmt::is_falsy(&item.target_scope) {
-            prior_scope = kb::pyfmt::py_str(&item.target_scope);
+            prior_scope = scope;
         }
     }
     lines.join("\n")
@@ -850,6 +925,26 @@ pub struct OuterAuditOutcome {
     pub auditor_proposal: Option<Value>,
 }
 
+/// M3 adv-review MEDIUM-3: artifact writes go through the KB store's own
+/// symlink-resistant primitive (`containment::write_no_follow`: symlink
+/// refusal at the target, unique `O_EXCL` tmp, fsync, rename, parent
+/// fsync) instead of plain `fs::write` — the CLI audits foreign run dirs,
+/// where a planted symlink at either artifact name would otherwise redirect
+/// the write outside the run dir. Same crate, no new dependency.
+fn write_artifact_no_follow(path: &Path, data: &[u8]) -> Result<(), EvolveError> {
+    containment::write_no_follow(path, data).map_err(|e| EvolveError::WriteArtifact {
+        path: path.to_path_buf(),
+        source: match e {
+            KbError::SymlinkRefused(p) => std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("refusing to write {}: path is a symlink", p.display()),
+            ),
+            KbError::Io { source, .. } => source,
+            other => std::io::Error::other(format!("artifact write refused: {other}")),
+        },
+    })
+}
+
 /// Full outer audit — outer_evolution.py:121-160 parity with the T6 KB-fed
 /// extension (module docs). Write order mirrors upstream: Markdown first
 /// (:124-125), then the audit JSON with the self-referential
@@ -878,10 +973,7 @@ pub fn run_outer_audit(
     // :123-125 — distill + write the scoped rules Markdown.
     let md_rules = distill_scoped_markdown_rules(&summary);
     let out_md = run_dir.join(DISTILLED_MD_NAME);
-    fs::write(&out_md, md_rules.as_bytes()).map_err(|e| EvolveError::WriteArtifact {
-        path: out_md.clone(),
-        source: e,
-    })?;
+    write_artifact_no_follow(&out_md, md_rules.as_bytes())?;
 
     // :152 — user prompt: the summary JSON (upstream `json.dumps(summary,
     // ensure_ascii=False, indent=2)`); T6 extension: the KB section is
@@ -938,10 +1030,7 @@ pub fn run_outer_audit(
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, e),
         }
     })?;
-    fs::write(&out_json, body.as_bytes()).map_err(|e| EvolveError::WriteArtifact {
-        path: out_json.clone(),
-        source: e,
-    })?;
+    write_artifact_no_follow(&out_json, body.as_bytes())?;
 
     // :169-170 — the composed prompt is returned for observability (upstream
     // keeps it ephemeral; tests assert KB containment through it).
