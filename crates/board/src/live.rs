@@ -26,7 +26,13 @@
 //!   (design improvement #5: proposal + request + verdict per round).
 //! - `accepted_ledger` is capped at the last 500 entries (HARDENED,
 //!   pass2-cross-crate LOW-3): cumulative counters stay exact; full history
-//!   remains in `journal.jsonl`.
+//!   remains in `journal.jsonl`. Per-row untrusted strings are sanitized +
+//!   capped at the write seam (HARDENED, M4 T20 — §6.5 T4→T9 note):
+//!   engine/LLM-derived `hypothesis`/`target_scope`/`apply_mode`/
+//!   `git_commit`/`reject_reason` ride ANSI-stripped, control-folded,
+//!   bounded rows so every downstream consumer (prompts, web API, TUI)
+//!   reads inert text; `journal.jsonl` stays the verbatim structured audit
+//!   sink.
 //! - Journal lines may carry an additive `lossless_verified` stamp
 //!   ([`LosslessStamp`], M3 prereq carryover): the golden board schema has
 //!   no such field and is NOT changed — the stamp is journal-line-only,
@@ -85,6 +91,136 @@ fn clean_hypothesis_text(text: &str, max_chars: usize) -> String {
         s.push('`');
     }
     s
+}
+
+// -- M4 T20: untrusted ledger/verdict text at the WRITE seam ----------------
+// (§6.5 T4→T9 note, §6.6-12.) Ledger/verdict rows carry engine/LLM-derived
+// strings (hypothesis, target_scope, apply_mode, git_commit, reject_reason)
+// that later reach prompts (team `overview_json`), the web API, and the TUI.
+// Upstream persists them verbatim; the port sanitizes + caps before persist
+// (M3 T5 `0f3382a` sanitize-before-persist precedent), so every downstream
+// consumer reads inert rows. The team read/composition seam re-sanitizes
+// independently (defense in depth — the sink does not trust its caller).
+
+/// Cap for one untrusted ledger/verdict free-text field at the write seam.
+/// The team read-side prompt cap (160 chars) is stricter and binds first in
+/// prompts; this bound stops an unbounded ROW from bloating
+/// `shared_board.json` (rewritten per mutation) — the row-size companion to
+/// the 500-entry window cap.
+const LEDGER_FIELD_CAP: usize = 240;
+
+/// Cap for identity fields (`agent_id`, `role`): truncate WITHOUT folding —
+/// folding two distinct ids onto the same folded string would merge agent
+/// identities. (In practice these ride the roster's sanitized name
+/// components; the cap is the hostile-adapter backstop.)
+const LEDGER_IDENTITY_CAP: usize = 240;
+
+/// Caps for [`LiveBoard::update_agent_status`] free-text fields (the board
+/// JSON the web API + TUI render; both sanitize on their side — this is the
+/// persistence-seam bound).
+const AGENT_DETAIL_CAP: usize = 512;
+const AGENT_TARGET_CAP: usize = 256;
+
+/// Strip ANSI escape sequences (CSI color codes, OSC hyperlinks, stray
+/// ESC/BEL) from `text`, preserving everything else VERBATIM — including
+/// line structure. Kept in sync with `rsi_team::sanitize::
+/// strip_ansi_sequences` (board cannot depend on team; deliberate small
+/// duplication).
+fn strip_ansi_sequences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                Some(']') => {
+                    for n in chars.by_ref() {
+                        if n == '\u{7}' || n == '\u{1b}' {
+                            break;
+                        }
+                    }
+                }
+                Some('[') => {
+                    for n in chars.by_ref() {
+                        if (0x40..=0x7e).contains(&(n as u32)) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\u{7}' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Fold every remaining control character (C0 incl. `\n\r\t`, DEL, C1) to a
+/// single space, ONE-TO-ONE (no whitespace-run collapsing). Applied before
+/// [`clean_hypothesis_text`] so non-whitespace controls (DEL, C1) cannot
+/// ride into a persisted hypothesis.
+fn fold_controls_to_space(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let u = c as u32;
+        if u < 0x20 || u == 0x7f || (0x80..=0x9f).contains(&u) {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Full sanitize of untrusted ledger/verdict text bound for persistence:
+/// strip ANSI escapes, fold every remaining control character and whitespace
+/// to single spaces, collapse runs, trim, and cap at `cap` characters.
+/// Benign single-line text passes through byte-exact. Kept in sync with
+/// `rsi_team::sanitize::sanitize_prompt_text` (same deliberate duplication
+/// note as [`strip_ansi_sequences`]).
+fn sanitize_ledger_text(text: &str, cap: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                Some(']') => {
+                    for n in chars.by_ref() {
+                        if n == '\u{7}' || n == '\u{1b}' {
+                            break;
+                        }
+                    }
+                }
+                Some('[') => {
+                    for n in chars.by_ref() {
+                        if (0x40..=0x7e).contains(&(n as u32)) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\u{7}' => {}
+            c if (c as u32) < 0x20 || c as u32 == 0x7f || c.is_whitespace() => {
+                if !prev_space {
+                    out.push(' ');
+                    prev_space = true;
+                }
+            }
+            c => {
+                out.push(c);
+                prev_space = false;
+            }
+        }
+        // Cheap bound so a multi-MB hostile input cannot inflate the scan
+        // output; the char-safe truncate below enforces the real cap.
+        if out.len() > cap.saturating_mul(2) {
+            break;
+        }
+    }
+    let trimmed = out.trim_end();
+    truncate_chars(trimmed, cap)
 }
 
 /// Version tag for the additive journal lossless stamp (bump when the
@@ -299,13 +435,17 @@ impl LiveBoard {
                 None,
             );
         } else {
+            // M4 T20: the caller-supplied detail/target are engine/LLM-
+            // derived verdict text (reject reasons, claim scopes) — fold +
+            // cap at the persistence seam (web/TUI sanitize on their side;
+            // this is the board-JSON bound).
             update_entry(
                 &mut inner.board.agents,
                 agent_id,
                 role,
                 state,
-                detail,
-                target,
+                &sanitize_ledger_text(detail, AGENT_DETAIL_CAP),
+                &sanitize_ledger_text(target, AGENT_TARGET_CAP),
                 llm_tok_s,
                 think_sec,
                 hot_plugged,
@@ -407,6 +547,21 @@ impl LiveBoard {
         let now = round2(now_unix_ts());
         let fp = req.normalized_fingerprint();
 
+        // M4 T20: sanitize the untrusted engine/LLM-derived strings BEFORE
+        // they persist (see the write-seam block above `clean_hypothesis_text`).
+        // Identity fields truncate only; free text folds + caps. The truncated
+        // identity is used for the agent-entry keys too, so ledger rows and
+        // `agents[]` entries can never diverge.
+        let git_commit = sanitize_ledger_text(&rec.git_commit, LEDGER_FIELD_CAP);
+        let agent_id = truncate_chars(&rec.agent_id, LEDGER_IDENTITY_CAP);
+        let role = truncate_chars(&rec.role, LEDGER_IDENTITY_CAP);
+        let apply_mode = sanitize_ledger_text(&rec.apply_mode, LEDGER_FIELD_CAP);
+        let target_scope = sanitize_ledger_text(&rec.target_scope, LEDGER_FIELD_CAP);
+        let hypothesis = clean_hypothesis_text(
+            &fold_controls_to_space(&strip_ansi_sequences(&rec.hypothesis)),
+            1200,
+        );
+
         let is_transient = !rec.accepted
             && ([
                 "Cold-restart rate gate",
@@ -422,7 +577,7 @@ impl LiveBoard {
                         .any(|tok| rec.reject_reason.contains(tok))));
 
         if !is_transient {
-            ensure_entry(&mut inner.board.agents, &rec.agent_id, &rec.role).submissions += 1;
+            ensure_entry(&mut inner.board.agents, &agent_id, &role).submissions += 1;
         }
 
         // HARDENED vs upstream `board.record_attempt` (adversarial-review
@@ -439,20 +594,20 @@ impl LiveBoard {
             let after_tok = rec.after_tok_s.unwrap_or(0.0);
             inner.board.current_best_ms = round2(after_ms);
             inner.board.current_best_tok_s = round2(after_tok);
-            if !rec.git_commit.is_empty() {
-                inner.board.current_commit = rec.git_commit.clone();
+            if !git_commit.is_empty() {
+                inner.board.current_commit = git_commit.clone();
             }
             inner.board.accepted_ledger.push(LedgerEntry {
                 seq_id: rec.seq_id.max(0) as u64,
-                git_commit: rec.git_commit.clone(),
-                agent_id: rec.agent_id.clone(),
-                role: rec.role.clone(),
-                apply_mode: rec.apply_mode.clone(),
+                git_commit: git_commit.clone(),
+                agent_id: agent_id.clone(),
+                role: role.clone(),
+                apply_mode: apply_mode.clone(),
                 gpu_eval_sec: round2(rec.gpu_eval_sec),
                 after_tok_s: round2(after_tok),
                 speedup_pct: round2(rec.speedup_pct),
-                target_scope: rec.target_scope.clone(),
-                hypothesis: clean_hypothesis_text(&rec.hypothesis, 1200),
+                target_scope: target_scope.clone(),
+                hypothesis: hypothesis.clone(),
                 finished_ts: now,
             });
             // HARDENED vs upstream `board.record_attempt` (pass2-cross-crate
@@ -473,7 +628,7 @@ impl LiveBoard {
                 .seen_fingerprints
                 .insert(fp, format!("already accepted in #{}", rec.seq_id));
             inner.board.consecutive_gpu_no_gain = 0;
-            ensure_entry(&mut inner.board.agents, &rec.agent_id, &rec.role).accepts += 1;
+            ensure_entry(&mut inner.board.agents, &agent_id, &role).accepts += 1;
         } else {
             let reason = if rec.accepted && !parity_ok {
                 "parity flags false"
@@ -482,11 +637,11 @@ impl LiveBoard {
             };
             inner.board.rejected_recent.push(RejectedEntry {
                 seq_id: rec.seq_id.max(0) as u64,
-                agent_id: rec.agent_id.clone(),
-                role: rec.role.clone(),
-                apply_mode: rec.apply_mode.clone(),
+                agent_id,
+                role,
+                apply_mode,
                 gpu_eval_sec: round2(rec.gpu_eval_sec),
-                reject_reason: truncate_chars(reason, 260),
+                reject_reason: sanitize_ledger_text(reason, 260),
             });
             // Upstream keeps every reject but exposes the last 30 (TUI window).
             if inner.board.rejected_recent.len() > 30 {
@@ -500,7 +655,7 @@ impl LiveBoard {
                     format!(
                         "already rejected in #{}: {}",
                         rec.seq_id,
-                        truncate_chars(reason, 80)
+                        sanitize_ledger_text(reason, 80)
                     ),
                 );
                 if rec.apply_mode != "precheck_reject" {
