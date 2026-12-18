@@ -22,7 +22,7 @@ use rsi_runtime::hook_channel::ScriptedHookChannel;
 use rsi_runtime::launch_cfg::LaunchCfg;
 use rsi_runtime::lifecycle::*;
 use rsi_runtime::spawner::{FakeProcScript, FakeSpawner, ProcessSpawner};
-use rsi_runtime::workspace::{CliFlagSchema, CliSchema};
+use rsi_runtime::workspace::{CliFlagSchema, CliSchema, SITECUSTOMIZE_SHIM};
 use rsi_runtime::{KillSignal, owned_processes};
 
 // ---------------------------------------------------------------------------
@@ -440,6 +440,172 @@ fn verify_vllm_workers_identity_matrix() {
     let dup = vec![workers[0].clone(), workers[0].clone()];
     assert!(verify_vllm_workers(&dup, 1, 1, 0, 2, 0, 2, "/run/a", "g1").is_err());
     assert!(verify_vllm_workers(&workers[..1], 2, 1, 0, 1, 0, 2, "/run/a", "g1").is_err());
+}
+
+/// M3 prereq carryover (T9(M2) review LOW-2): upstream computes
+/// `n_nodes = 1 + len(peer_hosts)` (lifecycle.py:231-236) and checks the
+/// worker count by MEMBERSHIP in the expected-count set; the port fed
+/// `len(peer_hosts)` where upstream used `n_nodes` (off-by-one node count),
+/// so a 2-node deployment expected half the workers it should.
+#[test]
+fn verify_vllm_workers_two_node_membership_matches_upstream() {
+    // 2-node deployment: 1 peer host → n_nodes = 2. tp=pp=1, dp_total=0,
+    // gpu_count=8 → eff_dp = max(1, 8/1) * 2 = 16 → expected set {16}.
+    let mk = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                json!({"ok": true, "dp_rank": 0, "rank": i, "run_dir": "/run/a", "generation": "g1"})
+            })
+            .collect()
+    };
+    // Passing membership case: the full 16-rank set verifies (the pre-fix
+    // code expected 8 here and rejected a healthy 2-node deployment).
+    let workers16 = mk(16);
+    assert!(verify_vllm_workers(&workers16, 1, 1, 0, 1, 1, 8, "/run/a", "g1").is_ok());
+    // Failing membership case: 8 workers — exactly the count the buggy
+    // `peer_nodes` (not `1 + peer_nodes`) branch accepted — must reject.
+    assert!(verify_vllm_workers(&workers16[..8], 1, 1, 0, 1, 1, 8, "/run/a", "g1").is_err());
+    // Non-member count between the two: 15 → reject.
+    assert!(verify_vllm_workers(&workers16[..15], 1, 1, 0, 1, 1, 8, "/run/a", "g1").is_err());
+    // Duplicate identities never verify, even at the member count.
+    let dup16 = vec![workers16[0].clone(); 16];
+    assert!(verify_vllm_workers(&dup16, 1, 1, 0, 1, 1, 8, "/run/a", "g1").is_err());
+    // dp_total >= n_nodes branch (2-node): dp_total=4, n_nodes=2 →
+    // eff_dp=4 → expected {4}; membership holds at 4, rejects at 8.
+    let mk4 = |n: usize| -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                json!({"ok": true, "dp_rank": i, "rank": 0, "run_dir": "/run/a", "generation": "g1"})
+            })
+            .collect()
+    };
+    let workers4 = mk4(4);
+    assert!(verify_vllm_workers(&workers4, 1, 1, 4, 4, 1, 8, "/run/a", "g1").is_ok());
+    assert!(verify_vllm_workers(&mk4(8), 1, 1, 4, 4, 1, 8, "/run/a", "g1").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Stale hook-site sweep (M3 prereq carryover — T8-low)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sweep_stale_hook_site_vllm_removes_only_matching_sitecustomize() {
+    let tmp = TempDir::new("sweep-vllm");
+    let sc = tmp.0.join("sitecustomize.py");
+    // A stale SGLang shim left behind by a previous sglang deployment
+    // (workspace.py:413-417: content-identical to the shim → unlink).
+    std::fs::write(&sc, SITECUSTOMIZE_SHIM).unwrap();
+    assert_eq!(sweep_stale_hook_site(&tmp.0, "vllm", false), 1);
+    assert!(!sc.exists(), "stale shim sitecustomize removed");
+    // Different content is NOT the stale sglang shim — untouched.
+    std::fs::write(&sc, "import user_site\n").unwrap();
+    assert_eq!(sweep_stale_hook_site(&tmp.0, "vllm", false), 0);
+    assert!(sc.exists());
+    // Foreign hook files untouched in the vllm branch (upstream removes
+    // only sitecustomize there; sglang_hot_hook.py is a legit vllm copy).
+    let hook = tmp.0.join("sglang_hot_hook.py");
+    std::fs::write(&hook, b"# native vllm hook\n").unwrap();
+    assert_eq!(sweep_stale_hook_site(&tmp.0, "vllm", false), 0);
+    assert!(hook.exists());
+    // sglang branch: upstream REWRITES the shim, never removes — no-op.
+    std::fs::write(&sc, SITECUSTOMIZE_SHIM).unwrap();
+    assert_eq!(sweep_stale_hook_site(&tmp.0, "sglang", false), 0);
+    assert!(sc.exists());
+    // Missing hook dir: no-op, no panic.
+    assert_eq!(sweep_stale_hook_site(&tmp.0.join("nope"), "vllm", false), 0);
+    let _ = std::fs::remove_dir_all(&tmp.0);
+}
+
+#[test]
+fn sweep_stale_hook_site_kill_switch_removes_all_five_stale_names() {
+    let tmp = TempDir::new("sweep-kill");
+    let names = [
+        "sitecustomize.py",
+        "sglang_hot_hook.py",
+        "orsi_operator_probe.py",
+        "orsi_vllm_entrypoint.py",
+        "orsi_vllm_worker.py",
+    ];
+    for n in names {
+        std::fs::write(tmp.0.join(n), b"x\n").unwrap();
+    }
+    // Foreign file untouched.
+    let foreign = tmp.0.join("user_hook.py");
+    std::fs::write(&foreign, b"keep\n").unwrap();
+    assert_eq!(sweep_stale_hook_site(&tmp.0, "sglang", true), 5);
+    for n in names {
+        assert!(!tmp.0.join(n).exists(), "{n} removed");
+    }
+    assert!(foreign.exists(), "foreign file untouched");
+    // Idempotent (unlink(missing_ok=True) parity).
+    assert_eq!(sweep_stale_hook_site(&tmp.0, "sglang", true), 0);
+    let _ = std::fs::remove_dir_all(&tmp.0);
+}
+
+#[test]
+fn sweep_stale_hook_site_refuses_symlinks_and_directories() {
+    let tmp = TempDir::new("sweep-symlink");
+    // Symlinked plant (content-identical to the shim): refused — never
+    // unlinked, never read through; the target stays intact.
+    let victim = tmp.0.join("victim.py");
+    std::fs::write(&victim, SITECUSTOMIZE_SHIM).unwrap();
+    let link = tmp.0.join("sitecustomize.py");
+    symlink(&victim, &link).unwrap();
+    assert_eq!(sweep_stale_hook_site(&tmp.0, "vllm", false), 0);
+    assert!(link.is_symlink(), "symlink plant untouched");
+    assert!(victim.exists(), "symlink target intact");
+    // Kill-switch branch refuses symlinks too.
+    let victim2 = tmp.0.join("victim2.py");
+    std::fs::write(&victim2, b"x").unwrap();
+    symlink(&victim2, tmp.0.join("orsi_vllm_worker.py")).unwrap();
+    assert_eq!(sweep_stale_hook_site(&tmp.0, "vllm", true), 0);
+    assert!(tmp.0.join("orsi_vllm_worker.py").is_symlink());
+    assert!(victim2.exists());
+    // A directory under a stale name is refused (not unlinked, not read).
+    let dir_tmp = TempDir::new("sweep-dir");
+    std::fs::create_dir(dir_tmp.0.join("sitecustomize.py")).unwrap();
+    let inner = dir_tmp.0.join("sitecustomize.py/payload.py");
+    std::fs::write(&inner, SITECUSTOMIZE_SHIM).unwrap();
+    assert_eq!(sweep_stale_hook_site(&dir_tmp.0, "vllm", false), 0);
+    assert!(dir_tmp.0.join("sitecustomize.py").is_dir());
+    assert!(inner.exists());
+    let _ = std::fs::remove_dir_all(&tmp.0);
+    let _ = std::fs::remove_dir_all(&dir_tmp.0);
+}
+
+#[test]
+fn stop_server_sweeps_stale_hook_site() {
+    // Wiring: stop/cleanup runs the sweep (workspace.py:384-389, :411-417
+    // semantics; upstream only sweeps at bootstrap — the sweep is
+    // idempotent, so the stop-time call is safe).
+    let fx = Fixture::new("sweep-stop");
+    let mut spec = fx.spec();
+    spec.engine_kind = "vllm".to_owned();
+    std::fs::write(fx.hook_dir.join("sitecustomize.py"), SITECUSTOMIZE_SHIM).unwrap();
+    let foreign = fx.hook_dir.join("foreign.py");
+    std::fs::write(&foreign, b"keep\n").unwrap();
+    let mut lc = fx.lifecycle(spec);
+    lc.stop_server(false).expect("stop");
+    assert!(
+        !fx.hook_dir.join("sitecustomize.py").exists(),
+        "vllm stop sweeps the stale shim"
+    );
+    assert!(foreign.exists(), "foreign file untouched");
+    // sglang stop keeps a matching sitecustomize (upstream rewrites it).
+    std::fs::write(fx.hook_dir.join("sitecustomize.py"), SITECUSTOMIZE_SHIM).unwrap();
+    let mut lc2 = fx.lifecycle(fx.spec());
+    lc2.stop_server(false).expect("stop");
+    assert!(
+        fx.hook_dir.join("sitecustomize.py").exists(),
+        "sglang stop must not remove the shim"
+    );
+    // Kill-switch spec: stop sweeps all stale names.
+    let mut spec3 = fx.spec();
+    spec3.disable_hot_runtime = true;
+    std::fs::write(fx.hook_dir.join("sitecustomize.py"), SITECUSTOMIZE_SHIM).unwrap();
+    let mut lc3 = fx.lifecycle(spec3);
+    lc3.stop_server(false).expect("stop");
+    assert!(!fx.hook_dir.join("sitecustomize.py").exists());
 }
 
 #[test]

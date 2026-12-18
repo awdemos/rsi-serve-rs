@@ -508,7 +508,8 @@ active_compute_comm_share_pct normalizes over non-wait kernels/collectives/graph
 }
 
 // ---------------------------------------------------------------------------
-// Bounded trace loading (T1 capped-read pattern; gzip not decoded — no dep)
+// Bounded trace loading (T1 capped-read pattern; gzip decoded via flate2 —
+// M3 approved manifest exception, T7a report item 4)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -527,6 +528,96 @@ fn trace_loader_is_capped_and_validating() {
     let bad = dir.join("bad.json");
     std::fs::write(&bad, "{not json").unwrap();
     assert!(load_trace_document(&bad, 1024).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// gzip'd traces (sglang/torch exports land `.gz` — upstream profiling.py:280
+/// `gzip.open(...) if fp.suffix == ".gz"`): decode to the SAME attribution
+/// as the plain export, and refuse corrupt gzip with a typed error.
+#[test]
+fn trace_loader_gzip_decodes_to_same_attribution() {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+
+    let dir = tempfile_dir("gzip");
+    // A trace big enough that a mid-stream truncation lands inside the
+    // deflate stream (not in the tail).
+    let events: Vec<Value> = (0..400)
+        .map(|i| {
+            json!({"ph": "X", "cat": "kernel", "name": "gemm_kernel", "dur": 1000.0 + i as f64, "pid": 1, "tid": 1})
+        })
+        .collect();
+    let doc = json!({"traceEvents": events});
+    let text = serde_json::to_vec(&doc).unwrap();
+
+    let plain = dir.join("trace.json");
+    std::fs::write(&plain, &text).unwrap();
+    let gz = dir.join("trace.json.gz");
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&text).unwrap();
+    std::fs::write(&gz, enc.finish().unwrap()).unwrap();
+
+    let a = load_trace_document(&plain, 64 * 1024 * 1024).expect("plain loads");
+    let b = load_trace_document(&gz, 64 * 1024 * 1024).expect("gzip loads");
+    assert_eq!(a, b, "gzip decodes to the identical document");
+    let ha = hardware_hotspots(&[("prefill".to_string(), a.clone())]);
+    let hb = hardware_hotspots(&[("prefill".to_string(), b)]);
+    assert_eq!(ha, hb, "gzip decodes to the identical attribution");
+    assert_eq!(hb.hotspots.len(), 1);
+    assert_eq!(hb.hotspots[0].calls, 400);
+    // sum(1000.0 + i, i=0..400) µs = 479800 µs = 479.8 ms (py_round 3).
+    assert!(
+        (hb.device_event_ms - 479.8).abs() < 1e-9,
+        "device ms: {}",
+        hb.device_event_ms
+    );
+
+    // Multi-member gzip: Python's gzip.open reads concatenated members as
+    // one stream — two members carrying the two halves of the JSON decode
+    // back to the identical document.
+    let multi = dir.join("multi.json.gz");
+    let split = text.len() / 2;
+    let mut members = Vec::new();
+    for part in [&text[..split], &text[split..]] {
+        let mut e = GzEncoder::new(Vec::new(), Compression::default());
+        e.write_all(part).unwrap();
+        members.extend(e.finish().unwrap());
+    }
+    std::fs::write(&multi, &members).unwrap();
+    let c = load_trace_document(&multi, 64 * 1024 * 1024).expect("multi-member gzip loads");
+    assert_eq!(a, c, "concatenated members decode as one stream");
+
+    // Corrupt gzip: typed error, never a panic.
+    let corrupt = dir.join("corrupt.json.gz");
+    let mut bad_bytes = vec![0x1f, 0x8b, 0x08, 0x00];
+    bad_bytes.extend_from_slice(b"garbage-garbage-garbage-garbage");
+    std::fs::write(&corrupt, &bad_bytes).unwrap();
+    let err = load_trace_document(&corrupt, 64 * 1024 * 1024).expect_err("corrupt gzip errors");
+    assert!(
+        err.contains("gzip"),
+        "error names the corrupt stream: {err}"
+    );
+
+    // Truncated valid gzip (header + partial stream): typed error.
+    let trunc = dir.join("trunc.json.gz");
+    let gz_bytes = std::fs::read(&gz).unwrap();
+    std::fs::write(&trunc, &gz_bytes[..gz_bytes.len() / 2]).unwrap();
+    assert!(load_trace_document(&trunc, 64 * 1024 * 1024).is_err());
+
+    // Valid gzip, invalid JSON inside: JSON error (still typed, no panic).
+    let notjson = dir.join("notjson.json.gz");
+    let mut e = GzEncoder::new(Vec::new(), Compression::default());
+    e.write_all(b"{not json").unwrap();
+    std::fs::write(&notjson, e.finish().unwrap()).unwrap();
+    let err = load_trace_document(&notjson, 64 * 1024 * 1024).expect_err("invalid JSON errors");
+    assert!(err.contains("JSON"), "{err}");
+
+    // Compressed input over the cap is refused before buffering (same cap
+    // semantics as the plain path).
+    let big_gz = dir.join("big.json.gz");
+    std::fs::write(&big_gz, &gz_bytes).unwrap();
+    let err = load_trace_document(&big_gz, 4).expect_err("over cap must refuse");
+    assert!(err.contains("cap"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

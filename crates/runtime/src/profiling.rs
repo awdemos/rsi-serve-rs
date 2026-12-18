@@ -30,10 +30,12 @@
 //! (`FastProfileReport::to_json`).
 //!
 //! Further deviations (documented per plan Global Constraints):
-//! - **gzip traces are not decoded** — no flate2/gzip dependency exists and
-//!   `Cargo.lock` is frozen; plain `.json` exports load via
-//!   [`load_trace_document`] (T1 capped reads, upstream's 200 MiB /
-//!   120 MiB ceilings preserved as the caps).
+//! - **gzip traces ARE decoded** (M3 approved manifest exception, T7a
+//!   report item 4): `.gz` exports inflate via `flate2` in
+//!   [`load_trace_document`] (upstream `gzip.open`, profiling.py:280/:330);
+//!   plain `.json` exports load via the same function (T1 capped reads,
+//!   upstream's 200 MiB / 120 MiB ceilings preserved as the caps — the cap
+//!   bounds the compressed file AND the inflated stream).
 //! - A `dur` field that is present-but-unparseable (upstream `float(None)`
 //!   raises) skips the *event* here instead of aborting the whole
 //!   attribution; missing `dur` still counts as 0.0, exactly upstream.
@@ -594,11 +596,43 @@ pub const MAX_TRACE_BYTES: u64 = 200 * 1024 * 1024;
 pub const MAX_STACK_TRACE_BYTES: u64 = 120 * 1024 * 1024;
 
 /// Capped trace-document read (T1 `read_text_capped` — refuse over-cap
-/// files before buffering, bound the read itself). gzip exports are not
-/// decoded (module notes).
+/// files before buffering, bound the read itself). `.gz` exports decode via
+/// flate2 (M3 approved manifest exception, T7a report item 4; upstream
+/// `gzip.open(fp, "rt") if fp.suffix == ".gz"` — profiling.py:280, :330):
+/// the cap bounds BOTH the compressed file and the inflated stream
+/// (`MultiGzDecoder` reads concatenated members like Python's gzip).
+/// Corrupt/truncated gzip yields a typed error — never a panic.
 pub fn load_trace_document(path: &Path, cap: u64) -> Result<Value, String> {
-    let text = crate::workspace::read_text_capped(path, cap).map_err(|e| e.to_string())?;
+    let bytes = if path.extension().is_some_and(|e| e == "gz") {
+        let compressed = crate::workspace::read_capped(path, cap).map_err(|e| e.to_string())?;
+        inflate_gzip_capped(&compressed, cap)
+            .map_err(|e| format!("{}: invalid gzip trace: {e}", path.display()))?
+    } else {
+        crate::workspace::read_text_capped(path, cap)
+            .map(|t| t.into_bytes())
+            .map_err(|e| e.to_string())?
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|e| format!("{}: trace is not valid UTF-8: {e}", path.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: invalid trace JSON: {e}", path.display()))
+}
+
+/// Inflate a gzip stream with an output cap: decompress at most `cap + 1`
+/// bytes (a decompression bomb degrades to the same typed error as an
+/// over-cap file, matching the plain path's `read_capped` semantics).
+fn inflate_gzip_capped(compressed: &[u8], cap: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut decoder = flate2::read::MultiGzDecoder::new(compressed);
+    let mut buf = Vec::new();
+    decoder
+        .by_ref()
+        .take(cap + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > cap {
+        return Err(format!("inflated trace exceeds {cap}-byte read cap"));
+    }
+    Ok(buf)
 }
 
 /// torch_npu emits a bare event list; torch/CUDA a `traceEvents` object
