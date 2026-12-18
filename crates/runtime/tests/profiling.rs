@@ -735,7 +735,7 @@ fn fast_profile_report_capture_status_and_error_defaults() {
 // ---------------------------------------------------------------------------
 
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rsi_runtime::profiling::{
     DeferredPulseRecovery, PulseClock, PulseConfig, PulseEngine, PulseError, PulseOutcome,
@@ -873,9 +873,11 @@ fn pulse_cfg() -> PulseConfig {
 fn pulse_loop_happy_path_parity() {
     let clock = Arc::new(FakePulseClock::new());
     let engine = FakePulseEngine::new(clock.clone());
-    let recovery = FakeRecovery::new(Ok(None));
+    let recovery = Arc::new(FakeRecovery::new(Ok(None)));
+    let engine = Arc::new(engine);
     let out: PulseOutcome =
-        run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).expect("clean pulse");
+        run_profile_pulse(engine.clone(), recovery.clone(), &*clock, &pulse_cfg())
+            .expect("clean pulse");
 
     // start body == hardware_profile_request exact (profiling.py:234-241).
     let log = engine.log.lock().unwrap();
@@ -917,16 +919,21 @@ fn pulse_loop_happy_path_parity() {
 #[test]
 fn pulse_loop_budget_bounds_duration() {
     // Port-added wall guard: a slow/hung engine seam can never stretch the
-    // profiling window past the budget — sampling stops, stop+quiesce still
-    // run (the engine must never be left mid-export).
+    // profiling window past the budget — sampling stops at the deadline AND
+    // every leg runs under the per-leg deadline guard (M4-delta M4; hostile
+    // never-returns variant pinned by
+    // `pulse_loop_hung_leg_is_folded_within_budget_not_blocking`), so
+    // stop+quiesce still run (the engine must never be left mid-export).
     let clock = Arc::new(FakePulseClock::new());
     let mut engine = FakePulseEngine::new(clock.clone());
     engine.advance_per_infer = 1.0;
-    let recovery = FakeRecovery::new(Ok(None));
+    let recovery = Arc::new(FakeRecovery::new(Ok(None)));
     let mut cfg = pulse_cfg();
     cfg.probes = (0..8).map(|i| vec![i as i64]).collect();
     cfg.budget = Duration::from_secs(3);
-    let out = run_profile_pulse(&engine, &recovery, &*clock, &cfg).expect("bounded pulse");
+    let engine = Arc::new(engine);
+    let out =
+        run_profile_pulse(engine.clone(), recovery.clone(), &*clock, &cfg).expect("bounded pulse");
 
     assert_eq!(out.pulses_completed, 3);
     assert_eq!(out.probes_planned, 3, "deadline checked before planning");
@@ -941,6 +948,90 @@ fn pulse_loop_budget_bounds_duration() {
     );
 }
 
+/// M4-delta M4 hostile: an engine seam leg that never returns (a hung HTTP
+/// call — pre-fix the wall budget was checked BETWEEN probes only) cannot
+/// stretch the profiling window. The per-leg deadline guard abandons the
+/// hung leg, folds the typed failure into `profile_error` (async_benchmark
+/// incomplete-output precedent: an incomplete leg is an error, never a
+/// silent success), and stop/quiesce still run within budget. The watchdog
+/// makes the pre-fix behavior (block forever) a loud failure instead of a
+/// hung suite.
+#[test]
+fn pulse_loop_hung_leg_is_folded_within_budget_not_blocking() {
+    struct HungPulseEngine {
+        infers: Arc<StdMutex<usize>>,
+    }
+    impl PulseEngine for HungPulseEngine {
+        fn endpoint_label(&self) -> String {
+            "hung:1".to_string()
+        }
+        fn start_profile(&self, _request: &Value) -> Result<(), SeamError> {
+            Ok(())
+        }
+        fn pulse_infer(&self, _input_ids: &[i64], _max_new: usize) -> Result<(), SeamError> {
+            *self.infers.lock().unwrap() += 1;
+            // Never returns inside any sane budget — pre-fix the loop
+            // blocks here forever (the watchdog below catches that).
+            std::thread::sleep(Duration::from_secs(60));
+            Ok(())
+        }
+        fn stop_profile(&self) -> Result<(), SeamError> {
+            Ok(())
+        }
+        fn flush_cache(&self) -> Result<Value, SeamError> {
+            Ok(Value::Bool(true))
+        }
+    }
+
+    let infers = Arc::new(StdMutex::new(0usize));
+    let engine = Arc::new(HungPulseEngine {
+        infers: infers.clone(),
+    });
+    let recovery = Arc::new(FakeRecovery::new(Ok(None)));
+    let clock = SystemPulseClock::new(); // real time: the guard binds wall clock
+    let mut cfg = pulse_cfg();
+    cfg.budget = Duration::from_secs(1);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let _ = tx.send(run_profile_pulse(engine, recovery, &clock, &cfg));
+    });
+    let out = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("a hung leg must not block the window (pre-fix: blocks forever)");
+    let elapsed = started.elapsed();
+    let out = out.expect("window quiesces with a folded typed failure");
+
+    // Typed leg failure folded into the existing SeamError path; sampling
+    // stops after the hung leg; cleanup strings are the exact upstream
+    // values (quiesce still ran).
+    let err = out.profile_error.expect("hung leg must be loud");
+    assert!(err.starts_with("SeamError: "), "{err}");
+    assert!(err.contains("leg deadline"), "typed fold, got: {err}");
+    assert_eq!(out.pulses_completed, 0);
+    assert_eq!(
+        out.probes_planned, 1,
+        "the hung leg was planned, not skipped"
+    );
+    assert_eq!(
+        out.profile_cleanup.as_deref(),
+        Some("all_endpoints_quiescent")
+    );
+    assert_eq!(out.profile_cleanup_error, None);
+    assert_eq!(
+        *infers.lock().unwrap(),
+        1,
+        "sampling breaks after the hung leg"
+    );
+    // Bounded: budget (1s) + settle (0.8s) + margin — nowhere near the 60s
+    // the hung leg sleeps, and far inside the 20s watchdog.
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "window must finalize within budget+grace, took {elapsed:?}"
+    );
+}
+
 #[test]
 fn pulse_loop_barrier_refusal_routes_to_recovery() {
     // profiling.py:148 — success=false refuses the barrier; recovery
@@ -948,8 +1039,10 @@ fn pulse_loop_barrier_refusal_routes_to_recovery() {
     let clock = Arc::new(FakePulseClock::new());
     let mut engine = FakePulseEngine::new(clock.clone());
     engine.flush = Ok(json!({ "success": false }));
-    let recovery = FakeRecovery::new(Ok(None));
-    let out = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).expect("regated");
+    let recovery = Arc::new(FakeRecovery::new(Ok(None)));
+    let engine = Arc::new(engine);
+    let out = run_profile_pulse(engine.clone(), recovery.clone(), &*clock, &pulse_cfg())
+        .expect("regated");
 
     assert_eq!(*recovery.calls.lock().unwrap(), 1);
     assert!(out.restarted_and_regated);
@@ -972,8 +1065,12 @@ fn pulse_loop_regate_failure_is_the_exact_upstream_error() {
     let clock = Arc::new(FakePulseClock::new());
     let mut engine = FakePulseEngine::new(clock.clone());
     engine.flush = Ok(Value::Bool(false)); // `result is False` parity (:148)
-    let recovery = FakeRecovery::new(Ok(Some("accuracy regressed 3%".to_string())));
-    let err = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).unwrap_err();
+    let recovery = Arc::new(FakeRecovery::new(Ok(Some(
+        "accuracy regressed 3%".to_string(),
+    ))));
+    let engine = Arc::new(engine);
+    let err =
+        run_profile_pulse(engine.clone(), recovery.clone(), &*clock, &pulse_cfg()).unwrap_err();
     assert_eq!(
         err.to_string(),
         "Post-profile service recovery failed numerical gate: accuracy regressed 3%"
@@ -996,8 +1093,10 @@ fn pulse_loop_barrier_acceptance_is_strict_python_identity() {
         let clock = Arc::new(FakePulseClock::new());
         let mut engine = FakePulseEngine::new(clock.clone());
         engine.flush = flush.clone();
-        let recovery = FakeRecovery::new(Ok(None));
-        let out = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).unwrap();
+        let recovery = Arc::new(FakeRecovery::new(Ok(None)));
+        let engine = Arc::new(engine);
+        let out =
+            run_profile_pulse(engine.clone(), recovery.clone(), &*clock, &pulse_cfg()).unwrap();
         if expect_refusal {
             assert_eq!(*recovery.calls.lock().unwrap(), 1, "flush={flush:?}");
             assert!(out.restarted_and_regated);
@@ -1019,8 +1118,10 @@ fn pulse_loop_start_error_records_and_still_stops_and_quiesces() {
     let clock = Arc::new(FakePulseClock::new());
     let mut engine = FakePulseEngine::new(clock.clone());
     engine.start_err = Some("start refused".to_string());
-    let recovery = FakeRecovery::new(Ok(None));
-    let out = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).expect("quiesced");
+    let recovery = Arc::new(FakeRecovery::new(Ok(None)));
+    let engine = Arc::new(engine);
+    let out = run_profile_pulse(engine.clone(), recovery.clone(), &*clock, &pulse_cfg())
+        .expect("quiesced");
 
     let log = engine.log.lock().unwrap();
     assert!(log.infers.is_empty(), "no sampling after a failed start");
@@ -1045,8 +1146,10 @@ fn pulse_loop_infer_error_records_and_quiesces() {
     let clock = Arc::new(FakePulseClock::new());
     let mut engine = FakePulseEngine::new(clock.clone());
     engine.infer_err_at = Some(2);
-    let recovery = FakeRecovery::new(Ok(None));
-    let out = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).expect("quiesced");
+    let recovery = Arc::new(FakeRecovery::new(Ok(None)));
+    let engine = Arc::new(engine);
+    let out = run_profile_pulse(engine.clone(), recovery.clone(), &*clock, &pulse_cfg())
+        .expect("quiesced");
 
     assert_eq!(out.pulses_completed, 1);
     assert_eq!(
@@ -1070,8 +1173,10 @@ fn pulse_loop_stop_error_is_suppressed_like_upstream() {
     let clock = Arc::new(FakePulseClock::new());
     let mut engine = FakePulseEngine::new(clock.clone());
     engine.stop_err = Some("stop refused".to_string());
-    let recovery = FakeRecovery::new(Ok(None));
-    let out = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).expect("quiesced");
+    let recovery = Arc::new(FakeRecovery::new(Ok(None)));
+    let engine = Arc::new(engine);
+    let out = run_profile_pulse(engine.clone(), recovery.clone(), &*clock, &pulse_cfg())
+        .expect("quiesced");
     assert_eq!(
         out.profile_cleanup.as_deref(),
         Some("all_endpoints_quiescent")
@@ -1085,8 +1190,10 @@ fn pulse_loop_flush_transport_error_routes_to_recovery() {
     let clock = Arc::new(FakePulseClock::new());
     let mut engine = FakePulseEngine::new(clock.clone());
     engine.flush = Err("flush down".to_string());
-    let recovery = FakeRecovery::new(Ok(None));
-    let out = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).expect("regated");
+    let recovery = Arc::new(FakeRecovery::new(Ok(None)));
+    let engine = Arc::new(engine);
+    let out = run_profile_pulse(engine.clone(), recovery.clone(), &*clock, &pulse_cfg())
+        .expect("regated");
     assert_eq!(*recovery.calls.lock().unwrap(), 1);
     assert_eq!(
         out.profile_cleanup_error.as_deref(),
@@ -1102,8 +1209,10 @@ fn pulse_loop_recovery_seam_failure_propagates() {
     let clock = Arc::new(FakePulseClock::new());
     let mut engine = FakePulseEngine::new(clock.clone());
     engine.flush = Ok(json!({ "ok": false }));
-    let recovery = FakeRecovery::new(Err("restart crashed".to_string()));
-    let err = run_profile_pulse(&engine, &recovery, &*clock, &pulse_cfg()).unwrap_err();
+    let recovery = Arc::new(FakeRecovery::new(Err("restart crashed".to_string())));
+    let engine = Arc::new(engine);
+    let err =
+        run_profile_pulse(engine.clone(), recovery.clone(), &*clock, &pulse_cfg()).unwrap_err();
     assert!(
         matches!(err, PulseError::RecoveryFailed(_)),
         "recovery seam failure must be typed, got: {err:?}"
@@ -1119,8 +1228,13 @@ fn deferred_pulse_recovery_is_loud_not_silent() {
     let clock = Arc::new(FakePulseClock::new());
     let mut engine = FakePulseEngine::new(clock.clone());
     engine.flush = Ok(Value::Bool(false));
-    let err =
-        run_profile_pulse(&engine, &DeferredPulseRecovery, &*clock, &pulse_cfg()).unwrap_err();
+    let err = run_profile_pulse(
+        Arc::new(engine),
+        Arc::new(DeferredPulseRecovery),
+        &*clock,
+        &pulse_cfg(),
+    )
+    .unwrap_err();
     assert!(matches!(err, PulseError::RecoveryFailed(_)), "got: {err:?}");
     assert!(err.to_string().contains("not wired"), "got: {err}");
 }
