@@ -55,7 +55,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
-use crate::hook_channel::{HookChannel, HookCmd};
+use crate::hook_channel::{
+    HookChannel, HookCmd, VllmControlChannel, VllmControlChannelConfig,
+    real_hook_channel_for_lifecycle, real_vllm_control_channel_for_lifecycle,
+};
 use crate::launch_cfg::LaunchCfg;
 use crate::ownership::{KillSignal, os_kill, owned_processes, terminate_owned};
 use crate::spawner::{ProcHandle, ProcessSpawner, SpawnError};
@@ -2030,57 +2033,67 @@ impl EngineLifecycle {
                         None => identity_ok = false,
                     }
                 } else if self.spec.vllm_control_enabled {
-                    match hooks {
-                        Some(hooks) => match hooks
-                            .send(&HookCmd::new("ping"), self.timing.hook_ping_timeout)
-                        {
-                            Ok(reply) => {
-                                let workers: Vec<Value> = reply
-                                    .info
-                                    .get("results")
-                                    .and_then(Value::as_array)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let tp = cfg_i64(&self.spec.launch_cfg, "tensor_parallel_size", 1)
-                                    .max(1);
-                                let pp =
-                                    cfg_i64(&self.spec.launch_cfg, "pipeline_parallel_size", 1)
-                                        .max(1);
-                                let dp_total =
-                                    cfg_i64(&self.spec.launch_cfg, "data_parallel_size", 0);
-                                let dp_local = cfg_i64(
-                                    &self.spec.launch_cfg,
-                                    "data_parallel_size_local",
-                                    if dp_total > 0 { dp_total } else { 1 },
-                                );
-                                let run_dir = self.spec.run_dir.to_string_lossy().into_owned();
-                                match verify_vllm_workers(
-                                    &workers,
-                                    tp,
-                                    pp,
-                                    dp_total,
-                                    dp_local,
-                                    self.spec.peer_hosts.len(),
-                                    self.spec.gpu_count,
-                                    &run_dir,
-                                    &self.generation_id.clone(),
-                                ) {
-                                    Ok(()) => {
-                                        // M2-B T1 (MEDIUM-2): symlink-resistant write (shared run dir).
-                                        let _ = write_no_follow(
-                                            &self.spec.run_dir.join("worker_identity.json"),
-                                            serde_json::to_string_pretty(&workers)
-                                                .unwrap_or_default()
-                                                .as_bytes(),
-                                        );
-                                        self.hook_supported = true;
-                                    }
-                                    Err(_) => identity_ok = false,
+                    // M4 T6 (§6.6-3): the boot builds its OWN control
+                    // channel from the generation state minted above
+                    // (fail-closed ordering — the bearer exists from the
+                    // token rotation on, before any spawn). The injected
+                    // `hooks` channel is sglang-shaped (`/set_internal_
+                    // state`) and must NOT answer here: upstream's
+                    // `_vllm_control` is constructed from the engine
+                    // object itself (lifecycle.py:164-167).
+                    if self.control_token.is_empty() {
+                        return Err(LifecycleError::Startup(
+                            "vllm control boot has no generation control token".to_owned(),
+                        ));
+                    }
+                    let control = VllmControlChannel::new(VllmControlChannelConfig {
+                        port: self.spec.port,
+                        control_token: self.control_token.clone(),
+                    });
+                    match control.send(&HookCmd::new("ping"), self.timing.hook_ping_timeout) {
+                        Ok(reply) => {
+                            let workers: Vec<Value> = reply
+                                .info
+                                .get("results")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let tp =
+                                cfg_i64(&self.spec.launch_cfg, "tensor_parallel_size", 1).max(1);
+                            let pp =
+                                cfg_i64(&self.spec.launch_cfg, "pipeline_parallel_size", 1).max(1);
+                            let dp_total = cfg_i64(&self.spec.launch_cfg, "data_parallel_size", 0);
+                            let dp_local = cfg_i64(
+                                &self.spec.launch_cfg,
+                                "data_parallel_size_local",
+                                if dp_total > 0 { dp_total } else { 1 },
+                            );
+                            let run_dir = self.spec.run_dir.to_string_lossy().into_owned();
+                            match verify_vllm_workers(
+                                &workers,
+                                tp,
+                                pp,
+                                dp_total,
+                                dp_local,
+                                self.spec.peer_hosts.len(),
+                                self.spec.gpu_count,
+                                &run_dir,
+                                &self.generation_id.clone(),
+                            ) {
+                                Ok(()) => {
+                                    // M2-B T1 (MEDIUM-2): symlink-resistant write (shared run dir).
+                                    let _ = write_no_follow(
+                                        &self.spec.run_dir.join("worker_identity.json"),
+                                        serde_json::to_string_pretty(&workers)
+                                            .unwrap_or_default()
+                                            .as_bytes(),
+                                    );
+                                    self.hook_supported = true;
                                 }
+                                Err(_) => identity_ok = false,
                             }
-                            Err(_) => identity_ok = false,
-                        },
-                        None => identity_ok = false,
+                        }
+                        Err(_) => identity_ok = false,
                     }
                 }
                 if identity_ok {
@@ -2289,5 +2302,60 @@ impl EngineLifecycle {
             "resources": resources,
             "diagnostic_files": diag,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M4 T6 (§6.6-3) — boot-time hook-channel injection
+// ---------------------------------------------------------------------------
+
+/// The one boot construction point for the controller's [`HookChannel`]:
+/// selects the wire-correct channel for the lifecycle's engine kind.
+///
+/// - `sglang` — BYTE-UNCHANGED: the same [`real_hook_channel_for_lifecycle`]
+///   construction every caller has used (nonce-file + `/set_internal_state`).
+/// - `vllm` / `vllm-ascend` — the dedicated `_vllm_control` channel
+///   ([`real_vllm_control_channel_for_lifecycle`], fa3a29c): flat body,
+///   generation bearer, 65s cap. FAIL-CLOSED when the config is absent:
+///   - `vllm_control_enabled == false` → error. Upstream has NO vLLM hook
+///     surface without the control extension (the entrypoint's
+///     `/set_internal_state` does not exist), so passing an sglang-shaped
+///     channel would 404/timeout every transaction;
+///   - control token empty (pre-boot / never booted) → error: the bearer
+///     is minted per generation inside `start_or_restart_server`, and the
+///     entrypoint 401s an empty-token call (vllm_entrypoint.py:35-42).
+///     Construct AFTER a successful boot.
+/// - unknown engine kind → error (the kind is never echoed — sanitized).
+///
+/// `start_inner`'s boot-time identity ping builds its control channel from
+/// the lifecycle's own generation state (the bearer does not exist until
+/// boot starts); this selector is the POST-boot injection point for
+/// transactions and equals what the boot ping used once booted.
+pub fn boot_hook_channel_for_lifecycle(
+    lifecycle: &EngineLifecycle,
+) -> Result<Arc<dyn HookChannel>, LifecycleError> {
+    let spec = &lifecycle.spec;
+    match spec.engine_kind.as_str() {
+        "sglang" => Ok(Arc::new(real_hook_channel_for_lifecycle(lifecycle))),
+        "vllm" | "vllm-ascend" | "vllm_ascend" => {
+            if !spec.vllm_control_enabled {
+                return Err(LifecycleError::Startup(
+                    "vllm boot without vllm_control_enabled has no hook channel; refusing \
+                     instead of passing an sglang-shaped channel"
+                        .to_owned(),
+                ));
+            }
+            if lifecycle.control_token().is_empty() {
+                return Err(LifecycleError::Startup(
+                    "vllm control channel requires a booted generation (control token absent \
+                     — construct after start_or_restart_server)"
+                        .to_owned(),
+                ));
+            }
+            Ok(Arc::new(real_vllm_control_channel_for_lifecycle(lifecycle)))
+        }
+        _ => Err(LifecycleError::Startup(
+            "unknown engine kind for hook-channel boot".to_owned(),
+        )),
     }
 }

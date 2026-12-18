@@ -231,6 +231,10 @@ pub struct RealHookChannelConfig {
 /// counterpart of the single-host branch of `_send_hook_cmd`
 /// (hotswap.py:106-140). `Send + Sync` by value (no shared mutable state);
 /// concurrent sends mint distinct nonces from the microsecond clock.
+/// `Debug` is safe: run_dir + port + generation only (the generation is
+/// echoed engine-side and logged by design; the vLLM control bearer lives
+/// in [`VllmControlChannel`], which redacts it).
+#[derive(Debug)]
 pub struct RealHookChannel {
     run_dir: PathBuf,
     port: u16,

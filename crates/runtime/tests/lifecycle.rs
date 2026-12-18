@@ -2029,3 +2029,292 @@ fn log_reads_are_bounded_and_tail_scans_parity() {
     let summary = summarize_log(&log);
     assert!(summary.len() <= 26_000 + 1800, "{}", summary.len());
 }
+
+// ---------------------------------------------------------------------------
+// M4 T6 (§6.6-3) — vLLM control-channel boot wiring
+// ---------------------------------------------------------------------------
+
+/// Loopback fake `/orsi/control` responder: records (path, authorization,
+/// body) per request and answers with a `results` payload whose identity
+/// NEVER matches the lifecycle's random generation (the boot must then
+/// fail identity and time out — which is exactly what these tests pin:
+/// the boot ping rides the CONTROL endpoint with the generation bearer).
+struct ControlProbe {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    requests: Arc<Mutex<Vec<(String, String, Value)>>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ControlProbe {
+    fn start() -> Self {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let requests: Arc<Mutex<Vec<(String, String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let (stop2, req2) = (stop.clone(), requests.clone());
+        let handle = thread::spawn(move || {
+            while !stop2.load(Ordering::Relaxed) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 1024];
+                let head_end = loop {
+                    // Bounded head read (cap precedent): request lines are tiny.
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                        let clen: usize = head
+                            .lines()
+                            .find(|l| l.starts_with("content-length:"))
+                            .and_then(|l| l.split(':').nth(1))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + clen {
+                            break pos;
+                        }
+                    }
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break raw.len(),
+                        Ok(n) => {
+                            raw.extend_from_slice(&buf[..n]);
+                            if raw.len() > 64 * 1024 {
+                                break raw.len();
+                            }
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw[..head_end.min(raw.len())]).to_string();
+                let mut lines = head.lines();
+                let path = lines
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                let auth = lines
+                    .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                    .unwrap_or("")
+                    .to_string();
+                let body: Value = if head_end + 4 <= raw.len() {
+                    serde_json::from_slice(&raw[head_end + 4..]).unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
+                req2.lock()
+                    .expect("probe poisoned")
+                    .push((path, auth, body));
+                let reply = br#"{"results":[{"ok":true,"run_dir":"/wrong","generation":"0000"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(reply);
+                let _ = stream.flush();
+            }
+        });
+        Self {
+            port,
+            stop,
+            requests,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for ControlProbe {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[test]
+fn boot_hook_channel_sglang_is_the_unchanged_real_channel() {
+    // Byte-unchanged sglang path: the selector delegates to
+    // `real_hook_channel_for_lifecycle` — proven END-TO-END here: the
+    // returned channel runs the nonce-file + `/set_internal_state` wire
+    // against a loopback fake engine and gets `(ok, info)` back.
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let fx = Fixture::new("boot-chan-sglang");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    listener.set_nonblocking(true).expect("nonblocking");
+    let stop = Arc::new(AtomicBool::new(false));
+    let (stop2, rd) = (stop.clone(), fx.run_dir.clone());
+    let handle = thread::spawn(move || {
+        while !stop2.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 512];
+            loop {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                    let clen: usize = head
+                        .lines()
+                        .find(|l| l.starts_with("content-length:"))
+                        .and_then(|l| l.split(':').nth(1))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if raw.len() >= pos + 4 + clen {
+                        break;
+                    }
+                }
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if raw.len() > 64 * 1024 {
+                            break;
+                        }
+                    }
+                }
+            }
+            let body_start = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4)
+                .unwrap_or(raw.len());
+            let req: Value = serde_json::from_slice(&raw[body_start..]).unwrap_or(Value::Null);
+            let nonce = req
+                .pointer("/server_args/__orsi_cmd_nonce__")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            // The channel staged orsi_cmd_{nonce}.json (generation + cmd)
+            // BEFORE the POST; answer with the status file the readback
+            // expects (hotswap.py:118-121 wire).
+            let cmd_p = rd.join(format!("orsi_cmd_{nonce}.json"));
+            let gen_id = std::fs::read_to_string(&cmd_p)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| {
+                    v.get("generation")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            let status = json!({"ok": true, "generation": gen_id, "run_dir": rd.to_string_lossy()});
+            let _ = std::fs::write(
+                rd.join(format!("hook_status_{nonce}.json")),
+                status.to_string(),
+            );
+            let resp = b"{\"updated\": true}";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                resp.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(resp);
+            let _ = stream.flush();
+        }
+    });
+
+    let mut s = fx.spec();
+    s.port = port;
+    let lc = fx.lifecycle(s);
+    let channel = boot_hook_channel_for_lifecycle(&lc).expect("sglang ok");
+    let reply = channel
+        .send(
+            &rsi_runtime::hook_channel::HookCmd::new("ping"),
+            Duration::from_secs(5),
+        )
+        .expect("wire roundtrip");
+    assert!(reply.ok, "{:?}", reply.info);
+    assert_eq!(reply.info.get("ok"), Some(&json!(true)));
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn boot_hook_channel_vllm_fails_closed_without_control_extension() {
+    let fx = Fixture::new("boot-chan-vllm-off");
+    let mut s = fx.spec();
+    s.engine_kind = "vllm".to_owned();
+    s.vllm_control_enabled = false;
+    let lc = fx.lifecycle(s);
+    let err = boot_hook_channel_for_lifecycle(&lc)
+        .err()
+        .expect("fail closed");
+    assert!(err.to_string().contains("no hook channel"), "{err}");
+}
+
+#[test]
+fn boot_hook_channel_vllm_fails_closed_without_booted_generation() {
+    // Pre-boot: the generation bearer does not exist yet (minted inside
+    // start_or_restart_server). The entrypoint 401s an empty-token call
+    // (vllm_entrypoint.py:35-42) — wiring must refuse, never construct.
+    for kind in ["vllm", "vllm-ascend", "vllm_ascend"] {
+        let fx = Fixture::new(&format!("boot-chan-vllm-preboot-{kind}"));
+        let mut s = fx.spec();
+        s.engine_kind = kind.to_owned();
+        s.vllm_control_enabled = true;
+        let lc = fx.lifecycle(s);
+        let err = boot_hook_channel_for_lifecycle(&lc)
+            .err()
+            .expect("fail closed pre-boot");
+        assert!(
+            err.to_string().contains("booted generation"),
+            "{kind}: {err}"
+        );
+    }
+}
+
+#[test]
+fn boot_hook_channel_unknown_engine_kind_refused() {
+    let fx = Fixture::new("boot-chan-unknown");
+    let mut s = fx.spec();
+    s.engine_kind = "tensorrt".to_owned();
+    let lc = fx.lifecycle(s);
+    let err = boot_hook_channel_for_lifecycle(&lc).err().expect("refused");
+    assert!(err.to_string().contains("unknown engine kind"), "{err}");
+    // Sanitized: the kind string is never echoed.
+    assert!(!err.to_string().contains("tensorrt"));
+}
+
+#[test]
+fn vllm_control_boot_pings_control_endpoint_with_generation_bearer() {
+    let fx = Fixture::new("boot-chan-vllm-boot");
+    let probe = ControlProbe::start();
+    let mut s = fx.spec();
+    s.engine_kind = "vllm".to_owned();
+    s.vllm_control_enabled = true;
+    s.port = probe.port;
+    s.prefill_port = probe.port;
+    fx.spawner.push_script(FakeProcScript::default());
+    let mut lc = fx.lifecycle(s);
+    lc.timing.boot_timeout_override = Some(0.25);
+    fx.health_ok(60);
+    // Identity can never pass (the fake's generation is random-per-boot),
+    // so the boot times out — but ONLY after riding the control endpoint.
+    let err = lc
+        .start_or_restart_server(&*fx.spawner, &*fx.health, None)
+        .expect_err("identity fails by construction");
+    assert!(err.to_string().contains("timed out"), "{err}");
+    let reqs = probe.requests.lock().expect("probe poisoned").clone();
+    assert!(!reqs.is_empty(), "boot never pinged the control endpoint");
+    for (path, auth, body) in &reqs {
+        assert_eq!(path, "/orsi/control", "wrong endpoint: {path}");
+        let token = auth
+            .split_once("Bearer ")
+            .map(|(_, t)| t.trim())
+            .unwrap_or("");
+        // token_hex(32) = 64 hex chars, per-generation secret.
+        assert_eq!(token.len(), 64, "bearer shape: {auth:?}");
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(body, &json!({"action": "ping"}), "flat body: {body}");
+    }
+    // Post-boot injection point: the token now exists, the selector builds
+    // the control channel (the bearer itself is redacted in Debug by the
+    // VllmControlChannel contract — pinned in the hook_channel suites).
+    assert!(boot_hook_channel_for_lifecycle(&lc).is_ok());
+}
