@@ -147,7 +147,10 @@ fn argv_matches_upstream_argv_exactly() {
         ]
     );
 
-    // compare mode with golden present -> --compare-golden (:216-217)
+    // compare mode with golden present -> --compare-golden (:216-217).
+    // Deepened (T11 low): the FULL argv must equal the upstream construction
+    // run_3way_ablation.py:204-212 (base) + :216-217 (branch) — not just
+    // flag presence.
     let out2 = t.join("metrics2.json");
     write(&golden, r#"{"records": [], "anchor_score": 1.0}"#);
     let o = opts(
@@ -156,12 +159,29 @@ fn argv_matches_upstream_argv_exactly() {
         Some(GoldenMode::Compare(golden.clone())),
     );
     run_verify_lossless("http://127.0.0.1:30001", &o, PY).expect("stub pass");
-    let argv = read_argv_sidecar(&out2);
-    assert!(argv.contains(&"--compare-golden".to_string()));
-    assert!(argv.contains(&golden.display().to_string()));
-    assert!(!argv.iter().any(|a| a == "--save-golden"));
+    assert_eq!(
+        read_argv_sidecar(&out2),
+        vec![
+            STUB.to_string(),
+            "--endpoint".to_string(),
+            "http://127.0.0.1:30001".to_string(),
+            "--requests".to_string(),
+            "48".to_string(),
+            "--concurrency".to_string(),
+            "48".to_string(),
+            "--input-tokens".to_string(),
+            "3840".to_string(),
+            "--output-tokens".to_string(),
+            "192".to_string(),
+            "--output-json".to_string(),
+            out2.display().to_string(),
+            "--compare-golden".to_string(),
+            golden.display().to_string(),
+        ]
+    );
 
-    // compare mode with golden ABSENT -> neither flag (:216 is_file guard)
+    // compare mode with golden ABSENT -> neither flag (:216 is_file guard);
+    // full base argv (:204-212) and nothing appended.
     let out3 = t.join("metrics3.json");
     let missing = t.join("no-such-golden.json");
     let o = opts(
@@ -170,9 +190,24 @@ fn argv_matches_upstream_argv_exactly() {
         Some(GoldenMode::Compare(missing.clone())),
     );
     run_verify_lossless("http://127.0.0.1:30002", &o, PY).expect("stub pass");
-    let argv = read_argv_sidecar(&out3);
-    assert!(!argv.iter().any(|a| a == "--compare-golden"));
-    assert!(!argv.iter().any(|a| a == "--save-golden"));
+    assert_eq!(
+        read_argv_sidecar(&out3),
+        vec![
+            STUB.to_string(),
+            "--endpoint".to_string(),
+            "http://127.0.0.1:30002".to_string(),
+            "--requests".to_string(),
+            "48".to_string(),
+            "--concurrency".to_string(),
+            "48".to_string(),
+            "--input-tokens".to_string(),
+            "3840".to_string(),
+            "--output-tokens".to_string(),
+            "192".to_string(),
+            "--output-json".to_string(),
+            out3.display().to_string(),
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -557,6 +592,33 @@ fn timeout_path_leaves_no_capture_residue() {
         before, after,
         "timeout path must clean up its stdout/stderr capture files"
     );
+}
+
+#[test]
+fn retry_after_timeout_succeeds_and_leaves_no_residue() {
+    // T11 low acceptance: the timeout path must not merely clean up — it
+    // must not poison the seam either. Same options retried against the
+    // fast stub succeed, and neither attempt leaves a capture file behind
+    // (the O_EXCL drop guard in `run_verify_lossless` covers every exit).
+    let _serial = serial();
+    let t = TempDir::new("retry-after-timeout");
+    let out = t.join("metrics.json");
+    let mut o = opts("full", out, None);
+    o.timeout = Duration::from_millis(300);
+    let before = capture_residue();
+    let err = run_verify_lossless("http://stub-slow", &o, PY).unwrap_err();
+    assert!(matches!(err, AblationError::Timeout { .. }), "got {err:?}");
+    assert_eq!(
+        before,
+        capture_residue(),
+        "timeout path leaked capture files"
+    );
+    // Retry with the identical options (only the budget and endpoint
+    // change): the fast stub must pass end to end.
+    o.timeout = Duration::from_secs(30);
+    let r = run_verify_lossless("http://stub-ok", &o, PY).expect("retry succeeds");
+    assert!(r.gate.passed);
+    assert_eq!(before, capture_residue(), "retry path leaked capture files");
 }
 
 #[test]
