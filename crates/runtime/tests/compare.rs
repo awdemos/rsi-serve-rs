@@ -572,7 +572,15 @@ fn cohort_runs_latin_square_and_scores_every_arm() {
         fs::read_to_string(out.join("cohort.pid")).unwrap(),
         std::process::id().to_string()
     );
-    assert_eq!(read_json(&out.join("results.json")), json!(outcome.results));
+    // Byte-exact text comparison, not re-parsed Values: serde_json's default
+    // f64 parser is not correctly rounded, so wall_sec round-trips 1 ulp off
+    // (same class as the M2-B deliverable flake fix, 97896c7).
+    let results_text = fs::read_to_string(out.join("results.json")).unwrap();
+    assert_eq!(
+        results_text,
+        serde_json::to_string_pretty(&json!(outcome.results)).unwrap(),
+        "results.json must be byte-exact serialization of the returned outcome"
+    );
     let status = read_json(&out.join("status.json"));
     assert_eq!(status["status"], "completed");
     assert_eq!(status["failed_trials"], 0);
