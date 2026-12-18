@@ -6,8 +6,8 @@
 //! `/api/state`. The Rust port hardens that surface: loopback-only bind
 //! (typed refusal otherwise), bearer-token auth with constant-time compare,
 //! loopback-only Host/Origin (DNS-rebinding defense), capped bodies, and
-//! fixed-string error bodies. Board API lands in T2; the vendored
-//! observatory template in T3.
+//! fixed-string error bodies. The read-only board JSON API (`/api/board`)
+//! lands in T2 (see `board.rs`); the vendored observatory template in T3.
 
 use std::future::Future;
 use std::net::TcpListener;
@@ -27,16 +27,16 @@ use crate::config::WebConfig;
 /// handlers read no bodies at all; the cap is the guard for T2+.
 pub const MAX_REQUEST_BODY: u64 = 1 << 20;
 
-/// Cap on a single served response body. The T2 board API must refuse to
-/// serve anything larger than this (board-class reads are capped at 8 MiB
-/// upstream-side in `runtime::workspace::read_capped`).
-#[allow(dead_code)] // consumed by the T2 board API; pinned here so the cap ships with the skeleton
+/// Cap on a single served response body. The T2 board API reads the board
+/// through this cap (board-class reads are capped at 8 MiB upstream-side in
+/// `runtime::workspace::read_capped`) and refuses to serve a serialized
+/// board larger than it.
 pub const MAX_SERVED_BODY: u64 = 8 << 20;
 
 /// Minimal CSP baseline. T3 serves the vendored observatory template and
 /// tightens this to whatever that template actually needs (`script-src`
 /// etc.) — nothing looser than this lands before then.
-const CSP: &str = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+pub(crate) const CSP: &str = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
 
 const BODY_UNAUTHORIZED: &str = r#"{"error":"unauthorized"}"#;
 const BODY_FORBIDDEN: &str = r#"{"error":"forbidden"}"#;
@@ -165,8 +165,8 @@ fn origin_allowed(origin: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct AppState {
-    token: Arc<str>,
+pub(crate) struct AppState {
+    pub(crate) token: Arc<str>,
 }
 
 /// `Authorization: Bearer <token>` — scheme case-insensitive per RFC 9110,
@@ -192,7 +192,7 @@ fn authorized(req: &Request, state: &AppState) -> bool {
 // Responses
 // ---------------------------------------------------------------------------
 
-fn json(status: StatusCode, body: &'static str) -> Response {
+pub(crate) fn json(status: StatusCode, body: &'static str) -> Response {
     (
         status,
         [
@@ -301,8 +301,21 @@ where
     let state = AppState {
         token: Arc::from(config.token.as_str()),
     };
+    // T2 board API: GET only; every other method is a fixed 405 (no write
+    // endpoints exist — upstream's dashboard is read-only too). The board
+    // path is captured per-request (axum 0.8 serves `Router<()>` only; see
+    // `board::board` docs).
+    let board_path = config.board_path.clone();
     let app = Router::new()
         .route("/healthz", get(health))
+        .route(
+            "/api/board",
+            get(move || {
+                let board_path = board_path.clone();
+                async move { crate::board::board(board_path).await }
+            })
+            .fallback(crate::board::method_not_allowed),
+        )
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state, guard_impl));
 

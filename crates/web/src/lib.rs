@@ -4,8 +4,10 @@
 //! binds `127.0.0.1:8899` by default and serves the vendored observatory
 //! HTML plus `/api/status` / `/api/state`). This crate is the M3 T1
 //! skeleton: loopback-only bind, bearer-token auth, Origin/Host allowlist,
-//! a no-auth health endpoint, and fail-closed config. The board JSON API is
-//! T2; the vendored template + sandboxed rendering is T3.
+//! a no-auth health endpoint, and fail-closed config. The read-only board
+//! JSON API is T2 ([`MAX_SERVED_BODY`]-capped `GET /api/board`, typed
+//! [`rsi_board::SharedBoard`] view, no write endpoints); the vendored
+//! template + sandboxed rendering is T3.
 //!
 //! Hardening (M3 pass-2 checklist — bind/auth/origin items):
 //! - **Loopback-only bind**: [`bind_listener`] refuses every non-loopback
@@ -21,12 +23,17 @@
 //!   declaring more than [`MAX_REQUEST_BODY`] are cut off with 413 before
 //!   buffering; error bodies are fixed strings (no paths, no panics, no
 //!   stack traces).
+//! - **Served-body cap (T2)**: [`MAX_SERVED_BODY`] (8 MiB) bounds every
+//!   served response; the board file is read stat+take-capped (M2-B T1
+//!   `111e059` pattern) and refused — never truncated — past the cap.
 
+mod board;
 mod config;
 mod server;
 
+pub use board::{BoardError, read_board_capped};
 pub use config::{ConfigError, WebConfig};
-pub use server::{MAX_REQUEST_BODY, bind_listener, constant_time_eq, serve};
+pub use server::{MAX_REQUEST_BODY, MAX_SERVED_BODY, bind_listener, constant_time_eq, serve};
 
 /// Typed failures of the web server. `Display` never includes the bearer
 /// token, the board path, or any OS-provided text that could carry them.
