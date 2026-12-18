@@ -20,8 +20,10 @@ pub mod quality_retest;
 pub mod retest;
 pub mod seam;
 pub mod spawner;
+pub mod stagnation_doctor;
 pub mod taxonomy;
 pub mod taxonomy_tables;
+pub mod workload_observation;
 pub mod workspace;
 
 pub use ablation::{
@@ -120,6 +122,17 @@ pub use seam::{
 };
 pub use spawner::{
     FakeProcScript, FakeProcState, FakeSpawner, ProcessSpawner, RealSpawner, SpawnCall, SpawnError,
+};
+pub use stagnation_doctor::{
+    DOCTOR_PROMPT_CAP, DOCTOR_STEP, DiagnosisSeam, DoctorError, DoctorUsage,
+    HeuristicCoarseToFineAgent, StagnationDoctorInput, detect_systematic_baseline_drift,
+    run_stagnation_doctor, stagnation_doctor_schema,
+};
+pub use workload_observation::{
+    EngineLogSource, FsLogSource, LocalWallTime, LogTail, OBSERVATION_SCOPE, ObserveOptions,
+    STATUS_NO_MATCHING_LOG_SAMPLES, STATUS_SAMPLED_NATIVE_LOGS, TAIL_SCAN_BYTES, WorkerStats,
+    WorkloadObservation, epoch_from_wall_time, local_utc_offset_secs, observe_sglang_workers,
+    wall_clock_from_epoch,
 };
 pub use workspace::{
     CliFlagSchema, CliSchema, WorkspaceSpec, bootstrap_engine_from_installed_packages,
