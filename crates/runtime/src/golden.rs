@@ -23,8 +23,9 @@
 //! - `GoldenState` carries the engine attributes the gate reads/touches
 //!   (`golden_acc_*`, `golden_tf_lps`, tolerances, speed/probe inputs for
 //!   the pack) instead of `self`.
-//! - `_tokenize_golden_texts_via_server` (:231-305) is deferred (needs a
-//!   live tokenizer/engine); callers pre-fill `GoldenState::inputs`.
+//! - `_tokenize_golden_texts_via_server` (:231-305) landed in M4 T8 as
+//!   [`crate::golden_tokenize`]; fresh-lock callers pre-fill
+//!   `GoldenState::inputs` from its result (boot wiring: cli `live.rs`).
 //! - `py_json_compact`/`py_repr` reproduce CPython `json.dumps` rendering
 //!   for the pack digest (sort_keys, `(',',':')`, ensure_ascii=False);
 //!   pack files are self-consistent within this port.
@@ -1451,8 +1452,9 @@ fn lock_inner(
         return Ok((sha, weak));
     }
 
-    // Fresh lock. `_tokenize_golden_texts_via_server` (:367) is deferred —
-    // callers pre-fill `state.inputs` (plan §Task 6, 0-GPU stub level).
+    // Fresh lock. `_tokenize_golden_texts_via_server` (:367) landed in M4
+    // T8 (`crate::golden_tokenize`) — callers pre-fill `state.inputs` from
+    // its result (boot wiring: cli `live.rs`).
     let p1 = run_golden_accuracy(state, true, true, seam)?;
     if !p1.ok {
         return Err(GoldenError::new(format!(

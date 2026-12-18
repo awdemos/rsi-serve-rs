@@ -15,8 +15,9 @@
 //!   `127.0.0.1` target. Chunked and Content-Length bodies are both handled.
 //! - `InferenceSeam::infer` takes a prompt slice + `max_new` (plan §Task 6)
 //!   and always requests logprobs — every in-scope upstream call site passes
-//!   `return_logprob=True`. The text-prompt branch of `_infer_one` (used only
-//!   by the deferred server-side tokenization override) is not ported.
+//!   `return_logprob=True`. The text-prompt branch of `_infer_one` was
+//!   deferred with server-side tokenization and landed in M4 T8 as
+//!   [`InferenceSeam::infer_text`] (default refusal + [`HttpSeam`] impl).
 //! - Timeouts are per-seam (`with_timeout`, default 120s = upstream's
 //!   `_infer_one` default) because the trait carries no per-call timeout;
 //!   upstream passes 90s at the gate call sites.
@@ -91,6 +92,21 @@ pub trait InferenceSeam: Send + Sync {
         prompts: &[Vec<i64>],
         tokens: &[Vec<i64>],
     ) -> Result<Vec<Vec<f64>>, SeamError>;
+
+    /// Upstream `_infer_one(text=..., max_new_tokens=...,
+    /// return_logprob=True, logprob_start_len=0, timeout=60)`
+    /// (evaluation.py:294-305) — the TEXT-prompt leg the golden
+    /// tokenization fallback uses to recover the engine's real prompt token
+    /// ids without a local `AutoTokenizer`. `InferResult::input_ids` must
+    /// carry the echoed prompt ids. The default refuses: a seam that never
+    /// opted in must not silently claim text capability (the tokenization
+    /// fallback then fails that text exactly like an HTTP error, upstream
+    /// `:302-303`).
+    fn infer_text(&self, _text: &str, _max_new: usize) -> Result<InferResult, SeamError> {
+        Err(SeamError::new(
+            "text-prompt inference unavailable on this seam",
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -131,6 +147,54 @@ pub fn build_vllm_payload(
     let mut payload = serde_json::Map::new();
     payload.insert("model".into(), json!(model));
     payload.insert("prompt".into(), json!(input_ids));
+    payload.insert("max_tokens".into(), json!(max_new));
+    payload.insert("temperature".into(), json!(0.0));
+    payload.insert("ignore_eos".into(), json!(true));
+    if return_logprob {
+        payload.insert("logprobs".into(), json!(1));
+        payload.insert("return_tokens_as_token_ids".into(), json!(true));
+    }
+    if logprob_start_len.is_some() {
+        payload.insert("echo".into(), json!(true));
+    }
+    Value::Object(payload)
+}
+
+/// sglang `/generate` TEXT body (evaluation.py:91-104 text branch): the
+/// ids builder's shape with `text` in place of `input_ids`. M4 T8 — the
+/// server-side tokenization fallback leg (:294-305).
+pub fn build_sglang_text_payload(
+    text: &str,
+    max_new: usize,
+    return_logprob: bool,
+    logprob_start_len: Option<usize>,
+) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "sampling_params".into(),
+        json!({ "temperature": 0.0, "max_new_tokens": max_new, "ignore_eos": true }),
+    );
+    payload.insert("return_logprob".into(), json!(return_logprob));
+    payload.insert("text".into(), json!(text));
+    if let Some(lsl) = logprob_start_len {
+        payload.insert("logprob_start_len".into(), json!(lsl));
+    }
+    Value::Object(payload)
+}
+
+/// vLLM `/v1/completions` TEXT body (evaluation.py:124-135 text branch):
+/// `prompt` carries the raw string; `echo` + `return_tokens_as_token_ids`
+/// make the server return the REAL prompt token ids (:131-135, :152-163).
+pub fn build_vllm_text_payload(
+    model: &str,
+    text: &str,
+    max_new: usize,
+    return_logprob: bool,
+    logprob_start_len: Option<usize>,
+) -> Value {
+    let mut payload = serde_json::Map::new();
+    payload.insert("model".into(), json!(model));
+    payload.insert("prompt".into(), json!(text));
     payload.insert("max_tokens".into(), json!(max_new));
     payload.insert("temperature".into(), json!(0.0));
     payload.insert("ignore_eos".into(), json!(true));
@@ -544,6 +608,31 @@ impl InferenceSeam for HttpSeam {
             });
         }
         Ok(out)
+    }
+
+    fn infer_text(&self, text: &str, max_new: usize) -> Result<InferResult, SeamError> {
+        // Upstream fallback leg (evaluation.py:294-305): text prompt,
+        // max_new_tokens=1, logprobs + echo so the REAL prompt ids come
+        // back. Per-call 60s upstream → this port's seam timeout (the trait
+        // carries no per-call timeout; same deviation class as the gate's
+        // 90s call sites, seam.rs module doc).
+        let (payload, path) = if self.is_sglang() {
+            (
+                build_sglang_text_payload(text, max_new, true, Some(0)),
+                "/generate",
+            )
+        } else {
+            (
+                build_vllm_text_payload(&self.model_id, text, max_new, true, Some(0)),
+                "/v1/completions",
+            )
+        };
+        let resp = self.post(&payload, path)?;
+        if self.is_sglang() {
+            parse_sglang_response(&resp)
+        } else {
+            parse_vllm_response(&resp, Some(0))
+        }
     }
 
     fn teacher_forced(
