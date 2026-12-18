@@ -1186,7 +1186,8 @@ fn pack_anchor_write_refuses_planted_symlink() {
 // ---------------------------------------------------------------------------
 
 use rsi_runtime::golden::{
-    PackAnchorStrength, anchor_pin_path, load_reference_pack_anchored, repo_anchor_dir,
+    ANCHOR_DIR_ENV, AnchorDirSource, PackAnchorStrength, anchor_pin_path,
+    load_reference_pack_anchored, repo_anchor_dir, resolve_anchor_dir, resolve_anchor_dir_with,
     save_reference_pack_anchored,
 };
 
@@ -1594,5 +1595,267 @@ fn hostile_pack_json_and_tolerance_literals_are_typed_rejects() {
     let mut st3 = GoldenState::default();
     let err = load_reference_pack(&ctx(&model, "reference"), &mut st3, &pack).unwrap_err();
     assert_eq!(err.message, "Reference pack tolerances out of bounds");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+// ---------------------------------------------------------------------------
+// M4 — anchor-root hardening (§6.6 open-item close-out). The anchor root no
+// longer implicitly trusts the boot cwd: `REDSRSI_ANCHOR_DIR` is the explicit
+// override (absolute path, zero `..` traversal — typed refusals); without it
+// the boot-cwd layout remains but is LOUDLY labelled with its residual
+// plantable-in-clone risk. Anchor-path resolution refuses symlinked
+// components and pins (write_no_follow discipline on the read side): a
+// planted symlink would aim the "out-of-band" pin at attacker-writable
+// storage and forge an OutOfBand verdict.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn env_override_makes_boot_cwd_planted_pin_irrelevant() {
+    // Hostile repo-write actor plants a pin at the OLD boot-cwd location
+    // (<repo_root>/.redrsi/anchors) plus a tampered pack + sidecar in the
+    // run dir. With the env override pointing at a controller-owned trusted
+    // root, the planted pin must be IGNORED in both directions: it cannot
+    // forge acceptance (tamper still hard-rejects via the trusted pin) and
+    // cannot block a legitimate load (garbage pin still yields OutOfBand).
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let repo_root = td.join("repo");
+    let run = td.join("run");
+    let trusted = td.join("trusted-anchors");
+    for d in [&repo_root, &run, &trusted] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let pack = run.join("reference_pack.json");
+    let state = state_one();
+    let sha =
+        save_reference_pack_anchored(&ctx(&model, "reference"), &state, &pack, &trusted).unwrap();
+
+    // Attacker plant at the old location: garbage pin for the very pack.
+    let old = repo_anchor_dir(&repo_root);
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(anchor_pin_path(&old, &pack), "0".repeat(64)).unwrap();
+
+    // 1) Planted pin ignored: the trusted root decides → OutOfBand.
+    let root = resolve_anchor_dir_with(&repo_root, Some(trusted.to_str().unwrap())).unwrap();
+    assert_eq!(root.dir, trusted);
+    assert_eq!(root.source, AnchorDirSource::EnvOverride);
+    assert_eq!(root.diagnostic, None);
+    let mut st = GoldenState::default();
+    let out = load_reference_pack_anchored(&ctx(&model, "reference"), &mut st, &pack, &root.dir)
+        .expect("garbage plant at the old location must not block a good load");
+    assert_eq!(out.sha, sha);
+    assert_eq!(out.strength, PackAnchorStrength::OutOfBand);
+
+    // 2) Run-dir tamper (pack + sidecar rewritten, attacker owns the run
+    // dir) still hard-rejects: the trusted pin is authoritative and the
+    // old location plays no part.
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pack).unwrap()).unwrap();
+    doc["payload"]["golden_acc_tokens"] = serde_json::json!([[4, 6]]);
+    let payload = doc["payload"].clone();
+    doc["sha256"] = serde_json::json!(pack_payload_digest(&payload));
+    std::fs::write(&pack, serde_json::to_string(&doc).unwrap()).unwrap();
+    std::fs::write(anchor_path(&pack), pack_payload_digest(&payload)).unwrap();
+    let mut st2 = GoldenState::default();
+    let err = load_reference_pack_anchored(&ctx(&model, "reference"), &mut st2, &pack, &root.dir)
+        .unwrap_err();
+    assert_eq!(err.message, "Reference pack out-of-band anchor mismatch");
+
+    // 3) Losing the trusted pin degrades LOUDLY naming the trusted root —
+    // never silently back to the boot-cwd layout.
+    std::fs::remove_file(anchor_pin_path(&trusted, &pack)).unwrap();
+    let mut st3 = GoldenState::default();
+    let out3 = load_reference_pack_anchored(&ctx(&model, "reference"), &mut st3, &pack, &root.dir)
+        .expect("weak fallback still verifies the sidecar");
+    assert_eq!(out3.strength, PackAnchorStrength::WeakSidecar);
+    let diag = out3
+        .diagnostic
+        .expect("weak anchor must carry a diagnostic");
+    assert!(diag.contains(trusted.to_str().unwrap()), "{diag}");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn env_override_validation_typed_refusals() {
+    let td = tempfile_dir();
+    let repo_root = td.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+
+    // Relative path → typed refusal (boot-cwd-relative trust is the hole).
+    let err = resolve_anchor_dir_with(&repo_root, Some("relative/anchors")).unwrap_err();
+    assert!(err.message.contains(ANCHOR_DIR_ENV), "{}", err.message);
+    assert!(err.message.contains("absolute"), "{}", err.message);
+
+    // Empty / whitespace-only → typed refusal (never silently fall back).
+    for value in ["", "   "] {
+        let err = resolve_anchor_dir_with(&repo_root, Some(value)).unwrap_err();
+        assert!(err.message.contains(ANCHOR_DIR_ENV), "{}", err.message);
+        assert!(err.message.contains("empty"), "{}", err.message);
+    }
+
+    // Any `..` traversal → typed refusal (zero traversal, stricter than
+    // one level: the override must not be able to escape its root).
+    for value in ["/tmp/a/../b", "../escape", "/tmp/../../etc/anchors"] {
+        let err = resolve_anchor_dir_with(&repo_root, Some(value)).unwrap_err();
+        assert!(err.message.contains(ANCHOR_DIR_ENV), "{}", err.message);
+        assert!(err.message.contains(".."), "{}", err.message);
+    }
+
+    // Clean absolute path → accepted, provenance EnvOverride, no diagnostic.
+    let root = resolve_anchor_dir_with(&repo_root, Some("/var/lib/redrsi-anchors")).unwrap();
+    assert_eq!(root.dir, PathBuf::from("/var/lib/redrsi-anchors"));
+    assert_eq!(root.source, AnchorDirSource::EnvOverride);
+    assert_eq!(root.diagnostic, None);
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn boot_cwd_implicit_root_is_loud_and_names_where_anchors_are_read() {
+    // Env unset → the boot-cwd layout still resolves (back-compat), but it
+    // is NEVER silently trusted: labelled BootCwdImplicit + a diagnostic
+    // naming the exact directory anchors are read from and the override.
+    let td = tempfile_dir();
+    let repo_root = td.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    let root = resolve_anchor_dir_with(&repo_root, None).unwrap();
+    assert_eq!(root.dir, repo_anchor_dir(&repo_root));
+    assert_eq!(root.source, AnchorDirSource::BootCwdImplicit);
+    let diag = root
+        .diagnostic
+        .expect("implicit boot-cwd root must be loud");
+    assert!(diag.contains(".redrsi"), "{diag}");
+    assert!(diag.contains("anchors"), "{diag}");
+    assert!(diag.contains(ANCHOR_DIR_ENV), "{diag}");
+    assert!(diag.contains("plantable"), "{diag}");
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn resolve_anchor_dir_honours_process_env() {
+    // End-to-end through std::env (edition 2024 set/remove are unsafe;
+    // only this test touches the var, so the read is deterministic).
+    let td = tempfile_dir();
+    let repo_root = td.join("repo");
+    let trusted = td.join("trusted-anchors");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    std::fs::create_dir_all(&trusted).unwrap();
+
+    unsafe { std::env::remove_var(ANCHOR_DIR_ENV) };
+    let root = resolve_anchor_dir(&repo_root).unwrap();
+    assert_eq!(root.source, AnchorDirSource::BootCwdImplicit);
+
+    unsafe { std::env::set_var(ANCHOR_DIR_ENV, trusted.to_str().unwrap()) };
+    let root = resolve_anchor_dir(&repo_root).unwrap();
+    assert_eq!(root.dir, trusted);
+    assert_eq!(root.source, AnchorDirSource::EnvOverride);
+
+    unsafe { std::env::set_var(ANCHOR_DIR_ENV, "not-absolute") };
+    let err = resolve_anchor_dir(&repo_root).unwrap_err();
+    assert!(err.message.contains("absolute"), "{}", err.message);
+    unsafe { std::env::remove_var(ANCHOR_DIR_ENV) };
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn symlinked_anchor_root_refused_on_anchored_load() {
+    // Attacker swaps the anchor root for a symlink to their own dir and
+    // plants a pin matching the TAMPERED pack there. If the read followed
+    // the symlink, the tamper would pass as OutOfBand — the resolution
+    // must refuse the symlinked root instead (typed, never followed).
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let real = td.join("real-anchors");
+    let evil = td.join("evil-anchors");
+    let run = td.join("run");
+    for d in [&real, &evil, &run] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let pack = run.join("reference_pack.json");
+    let state = state_one();
+    save_reference_pack_anchored(&ctx(&model, "reference"), &state, &pack, &real).unwrap();
+
+    // Tamper run-dir pack + sidecar, then swap the anchor root to a symlink
+    // whose target carries the matching (hostile) pin.
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pack).unwrap()).unwrap();
+    doc["payload"]["golden_acc_tokens"] = serde_json::json!([[4, 6]]);
+    let payload = doc["payload"].clone();
+    doc["sha256"] = serde_json::json!(pack_payload_digest(&payload));
+    std::fs::write(&pack, serde_json::to_string(&doc).unwrap()).unwrap();
+    std::fs::write(anchor_path(&pack), pack_payload_digest(&payload)).unwrap();
+    std::fs::remove_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&evil, &real).unwrap();
+    std::fs::write(anchor_pin_path(&evil, &pack), pack_payload_digest(&payload)).unwrap();
+
+    let mut st = GoldenState::default();
+    let err =
+        load_reference_pack_anchored(&ctx(&model, "reference"), &mut st, &pack, &real).unwrap_err();
+    assert!(err.message.contains("symlink"), "{}", err.message);
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn symlinked_pin_file_refused_on_anchored_load() {
+    // Real anchor dir, but the PIN itself is a symlink to attacker storage
+    // carrying the matching tampered digest: following it would accept the
+    // tamper. The read side must refuse the symlinked pin (O_NOFOLLOW
+    // discipline mirrored from write_no_follow).
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let real = td.join("real-anchors");
+    let run = td.join("run");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let pack = run.join("reference_pack.json");
+    let state = state_one();
+    save_reference_pack_anchored(&ctx(&model, "reference"), &state, &pack, &real).unwrap();
+
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pack).unwrap()).unwrap();
+    doc["payload"]["golden_acc_tokens"] = serde_json::json!([[4, 6]]);
+    let payload = doc["payload"].clone();
+    doc["sha256"] = serde_json::json!(pack_payload_digest(&payload));
+    std::fs::write(&pack, serde_json::to_string(&doc).unwrap()).unwrap();
+    std::fs::write(anchor_path(&pack), pack_payload_digest(&payload)).unwrap();
+    let pin = anchor_pin_path(&real, &pack);
+    std::fs::remove_file(&pin).unwrap();
+    let evil_pin = td.join("evil-pin.txt");
+    std::fs::write(&evil_pin, pack_payload_digest(&payload)).unwrap();
+    std::os::unix::fs::symlink(&evil_pin, &pin).unwrap();
+
+    let mut st = GoldenState::default();
+    let err =
+        load_reference_pack_anchored(&ctx(&model, "reference"), &mut st, &pack, &real).unwrap_err();
+    assert!(err.message.contains("symlink"), "{}", err.message);
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn symlinked_anchor_root_refused_on_anchored_save() {
+    // Save must also refuse to write through a symlinked anchor root:
+    // create_dir_all + write_no_follow alone would happily land the pin in
+    // the attacker's directory.
+    let td = tempfile_dir();
+    let model = model_dir(&td);
+    let evil = td.join("evil-anchors");
+    let run = td.join("run");
+    std::fs::create_dir_all(&evil).unwrap();
+    std::fs::create_dir_all(&run).unwrap();
+    let root = td.join("anchors");
+    std::os::unix::fs::symlink(&evil, &root).unwrap();
+    let pack = run.join("reference_pack.json");
+
+    let err = save_reference_pack_anchored(&ctx(&model, "reference"), &state_one(), &pack, &root)
+        .unwrap_err();
+    assert!(err.message.contains("symlink"), "{}", err.message);
+    assert!(
+        !pack.exists(),
+        "save must fail closed before writing the pack"
+    );
+    assert_eq!(
+        std::fs::read_dir(&evil).unwrap().count(),
+        0,
+        "nothing may land in the symlink target"
+    );
     drop(std::fs::remove_dir_all(&td));
 }
