@@ -55,9 +55,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
-use crate::hook_channel::{HookChannel, HookCmd};
+use crate::hook_channel::{
+    HookChannel, HookCmd, VllmControlChannel, VllmControlChannelConfig, http_post_to,
+    real_hook_channel_for_lifecycle, real_vllm_control_channel_for_lifecycle,
+};
 use crate::launch_cfg::LaunchCfg;
 use crate::ownership::{KillSignal, os_kill, owned_processes, terminate_owned};
+use crate::profiling::{PulseEngine, PulseRecovery};
+use crate::seam::{HttpSeamConfig, SeamError};
 use crate::spawner::{ProcHandle, ProcessSpawner, SpawnError};
 use crate::workspace::{
     CliSchema, MAX_ARTIFACT_READ, MAX_LOG_READ, SITECUSTOMIZE_SHIM, launch_module_args,
@@ -2040,57 +2045,67 @@ impl EngineLifecycle {
                         None => identity_ok = false,
                     }
                 } else if self.spec.vllm_control_enabled {
-                    match hooks {
-                        Some(hooks) => match hooks
-                            .send(&HookCmd::new("ping"), self.timing.hook_ping_timeout)
-                        {
-                            Ok(reply) => {
-                                let workers: Vec<Value> = reply
-                                    .info
-                                    .get("results")
-                                    .and_then(Value::as_array)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                let tp = cfg_i64(&self.spec.launch_cfg, "tensor_parallel_size", 1)
-                                    .max(1);
-                                let pp =
-                                    cfg_i64(&self.spec.launch_cfg, "pipeline_parallel_size", 1)
-                                        .max(1);
-                                let dp_total =
-                                    cfg_i64(&self.spec.launch_cfg, "data_parallel_size", 0);
-                                let dp_local = cfg_i64(
-                                    &self.spec.launch_cfg,
-                                    "data_parallel_size_local",
-                                    if dp_total > 0 { dp_total } else { 1 },
-                                );
-                                let run_dir = self.spec.run_dir.to_string_lossy().into_owned();
-                                match verify_vllm_workers(
-                                    &workers,
-                                    tp,
-                                    pp,
-                                    dp_total,
-                                    dp_local,
-                                    self.spec.peer_hosts.len(),
-                                    self.spec.gpu_count,
-                                    &run_dir,
-                                    &self.generation_id.clone(),
-                                ) {
-                                    Ok(()) => {
-                                        // M2-B T1 (MEDIUM-2): symlink-resistant write (shared run dir).
-                                        let _ = write_no_follow(
-                                            &self.spec.run_dir.join("worker_identity.json"),
-                                            serde_json::to_string_pretty(&workers)
-                                                .unwrap_or_default()
-                                                .as_bytes(),
-                                        );
-                                        self.hook_supported = true;
-                                    }
-                                    Err(_) => identity_ok = false,
+                    // M4 T6 (§6.6-3): the boot builds its OWN control
+                    // channel from the generation state minted above
+                    // (fail-closed ordering — the bearer exists from the
+                    // token rotation on, before any spawn). The injected
+                    // `hooks` channel is sglang-shaped (`/set_internal_
+                    // state`) and must NOT answer here: upstream's
+                    // `_vllm_control` is constructed from the engine
+                    // object itself (lifecycle.py:164-167).
+                    if self.control_token.is_empty() {
+                        return Err(LifecycleError::Startup(
+                            "vllm control boot has no generation control token".to_owned(),
+                        ));
+                    }
+                    let control = VllmControlChannel::new(VllmControlChannelConfig {
+                        port: self.spec.port,
+                        control_token: self.control_token.clone(),
+                    });
+                    match control.send(&HookCmd::new("ping"), self.timing.hook_ping_timeout) {
+                        Ok(reply) => {
+                            let workers: Vec<Value> = reply
+                                .info
+                                .get("results")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let tp =
+                                cfg_i64(&self.spec.launch_cfg, "tensor_parallel_size", 1).max(1);
+                            let pp =
+                                cfg_i64(&self.spec.launch_cfg, "pipeline_parallel_size", 1).max(1);
+                            let dp_total = cfg_i64(&self.spec.launch_cfg, "data_parallel_size", 0);
+                            let dp_local = cfg_i64(
+                                &self.spec.launch_cfg,
+                                "data_parallel_size_local",
+                                if dp_total > 0 { dp_total } else { 1 },
+                            );
+                            let run_dir = self.spec.run_dir.to_string_lossy().into_owned();
+                            match verify_vllm_workers(
+                                &workers,
+                                tp,
+                                pp,
+                                dp_total,
+                                dp_local,
+                                self.spec.peer_hosts.len(),
+                                self.spec.gpu_count,
+                                &run_dir,
+                                &self.generation_id.clone(),
+                            ) {
+                                Ok(()) => {
+                                    // M2-B T1 (MEDIUM-2): symlink-resistant write (shared run dir).
+                                    let _ = write_no_follow(
+                                        &self.spec.run_dir.join("worker_identity.json"),
+                                        serde_json::to_string_pretty(&workers)
+                                            .unwrap_or_default()
+                                            .as_bytes(),
+                                    );
+                                    self.hook_supported = true;
                                 }
+                                Err(_) => identity_ok = false,
                             }
-                            Err(_) => identity_ok = false,
-                        },
-                        None => identity_ok = false,
+                        }
+                        Err(_) => identity_ok = false,
                     }
                 }
                 if identity_ok {
@@ -2299,5 +2314,251 @@ impl EngineLifecycle {
             "resources": resources,
             "diagnostic_files": diag,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M4 T6 (§6.6-3) — boot-time hook-channel injection
+// ---------------------------------------------------------------------------
+
+/// The one boot construction point for the controller's [`HookChannel`]:
+/// selects the wire-correct channel for the lifecycle's engine kind.
+///
+/// - `sglang` — BYTE-UNCHANGED: the same [`real_hook_channel_for_lifecycle`]
+///   construction every caller has used (nonce-file + `/set_internal_state`).
+/// - `vllm` / `vllm-ascend` — the dedicated `_vllm_control` channel
+///   ([`real_vllm_control_channel_for_lifecycle`], fa3a29c): flat body,
+///   generation bearer, 65s cap. FAIL-CLOSED when the config is absent:
+///   - `vllm_control_enabled == false` → error. Upstream has NO vLLM hook
+///     surface without the control extension (the entrypoint's
+///     `/set_internal_state` does not exist), so passing an sglang-shaped
+///     channel would 404/timeout every transaction;
+///   - control token empty (pre-boot / never booted) → error: the bearer
+///     is minted per generation inside `start_or_restart_server`, and the
+///     entrypoint 401s an empty-token call (vllm_entrypoint.py:35-42).
+///     Construct AFTER a successful boot.
+/// - unknown engine kind → error (the kind is never echoed — sanitized).
+///
+/// `start_inner`'s boot-time identity ping builds its control channel from
+/// the lifecycle's own generation state (the bearer does not exist until
+/// boot starts); this selector is the POST-boot injection point for
+/// transactions and equals what the boot ping used once booted.
+pub fn boot_hook_channel_for_lifecycle(
+    lifecycle: &EngineLifecycle,
+) -> Result<Arc<dyn HookChannel>, LifecycleError> {
+    let spec = &lifecycle.spec;
+    match spec.engine_kind.as_str() {
+        "sglang" => Ok(Arc::new(real_hook_channel_for_lifecycle(lifecycle))),
+        "vllm" | "vllm-ascend" | "vllm_ascend" => {
+            if !spec.vllm_control_enabled {
+                return Err(LifecycleError::Startup(
+                    "vllm boot without vllm_control_enabled has no hook channel; refusing \
+                     instead of passing an sglang-shaped channel"
+                        .to_owned(),
+                ));
+            }
+            if lifecycle.control_token().is_empty() {
+                return Err(LifecycleError::Startup(
+                    "vllm control channel requires a booted generation (control token absent \
+                     — construct after start_or_restart_server)"
+                        .to_owned(),
+                ));
+            }
+            Ok(Arc::new(real_vllm_control_channel_for_lifecycle(lifecycle)))
+        }
+        _ => Err(LifecycleError::Startup(
+            "unknown engine kind for hook-channel boot".to_owned(),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M4 group C — pulse/quality seam wiring (profiling.rs + seam.rs adapters)
+// ---------------------------------------------------------------------------
+
+/// Live pulse-engine configuration. Timeouts pin the upstream leg budgets
+/// (profiling.py:248 start 20s, evaluation.py:87 infer 60s, :259 stop 30s,
+/// :147 flush 90s); the admin bearer defaults to the lifecycle's
+/// [`ADMIN_KEY`] (hardware.py:100-103 `admin=True` header).
+#[derive(Clone)]
+pub struct LifecyclePulseEngineConfig {
+    pub host: String,
+    pub port: u16,
+    pub admin_token: String,
+    pub start_timeout: Duration,
+    pub infer_timeout: Duration,
+    pub stop_timeout: Duration,
+    pub flush_timeout: Duration,
+}
+
+impl Default for LifecyclePulseEngineConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_owned(),
+            port: 0,
+            admin_token: ADMIN_KEY.to_owned(),
+            start_timeout: Duration::from_secs(20),
+            infer_timeout: Duration::from_secs(60),
+            stop_timeout: Duration::from_secs(30),
+            flush_timeout: Duration::from_secs(90),
+        }
+    }
+}
+
+/// The live [`PulseEngine`] adapter: the admin-HTTP legs of
+/// profiling.py:246-269 / :147 over the shared capped client
+/// (`hook_channel::http_post_to` — one wire implementation for the whole
+/// crate). Errors are the fixed sanitized vocabulary — the transport's
+/// HookError (itself sanitized) folds into `"pulse engine request failed"`;
+/// a non-JSON body is `"pulse engine response is not JSON"`. The runner
+/// (`run_profile_pulse`) suppresses stop-profile errors exactly as
+/// upstream's `contextlib.suppress` does.
+pub struct LifecyclePulseEngine {
+    cfg: LifecyclePulseEngineConfig,
+}
+
+impl LifecyclePulseEngine {
+    #[must_use]
+    pub fn new(cfg: LifecyclePulseEngineConfig) -> Self {
+        Self { cfg }
+    }
+
+    /// Boot construction: the lifecycle's own serving endpoint
+    /// (`spec.port`), loopback host, admin bearer default. The 1P1D caller
+    /// builds one adapter per barrier target (prefill + decode) — the seam
+    /// trait is single-endpoint by design (`endpoint_label` singular).
+    #[must_use]
+    pub fn from_lifecycle(lifecycle: &EngineLifecycle) -> Self {
+        Self::new(LifecyclePulseEngineConfig {
+            port: lifecycle.spec.port,
+            ..Default::default()
+        })
+    }
+
+    fn post(
+        &self,
+        path: &str,
+        payload: &Value,
+        admin: bool,
+        timeout: Duration,
+    ) -> Result<Value, SeamError> {
+        let auth = if admin {
+            Some(self.cfg.admin_token.as_str())
+        } else {
+            None
+        };
+        let raw = http_post_to(&self.cfg.host, self.cfg.port, path, payload, auth, timeout)
+            .map_err(|_| SeamError::new("pulse engine request failed"))?;
+        serde_json::from_slice(&raw)
+            .map_err(|_| SeamError::new("pulse engine response is not JSON"))
+    }
+}
+
+impl PulseEngine for LifecyclePulseEngine {
+    fn endpoint_label(&self) -> String {
+        // profiling.py:149 barrier-refusal label `{host}:{port}`.
+        format!("{}:{}", self.cfg.host, self.cfg.port)
+    }
+
+    fn start_profile(&self, request: &Value) -> Result<(), SeamError> {
+        self.post("/start_profile", request, true, self.cfg.start_timeout)
+            .map(|_| ())
+    }
+
+    fn pulse_infer(&self, input_ids: &[i64], max_new_tokens: usize) -> Result<(), SeamError> {
+        // evaluation.py:85-95 `_infer_one` sglang body: temperature 0.0,
+        // ignore_eos TRUE (pulse sampling ignores EOS), logprobs off.
+        // NOT the quality-seam body (that one pins ignore_eos false).
+        let payload = json!({
+            "sampling_params": {
+                "temperature": 0.0,
+                "max_new_tokens": max_new_tokens,
+                "ignore_eos": true,
+            },
+            "return_logprob": false,
+            "input_ids": input_ids,
+        });
+        self.post("/generate", &payload, false, self.cfg.infer_timeout)
+            .map(|_| ())
+    }
+
+    fn stop_profile(&self) -> Result<(), SeamError> {
+        self.post("/stop_profile", &json!({}), true, self.cfg.stop_timeout)
+            .map(|_| ())
+    }
+
+    fn flush_cache(&self) -> Result<Value, SeamError> {
+        self.post("/flush_cache", &json!({}), true, self.cfg.flush_timeout)
+    }
+}
+
+/// Server-restart leg of post-profile recovery — injected because
+/// `start_or_restart_server` needs the boot's spawner/health/hooks trio
+/// (the profile runner cannot own them). `Err` propagates exactly as
+/// upstream's uncaught restart branch does (profiling.py:154-158).
+pub trait PulseRestart: Send + Sync {
+    fn restart_server(&self) -> Result<(), SeamError>;
+}
+
+/// Golden re-gate leg: `Ok(None)` = gate passed, `Ok(Some(reason))` = gate
+/// failed with `reason` (the runner raises the exact
+/// `Post-profile service recovery failed numerical gate: {reason}`).
+pub trait GoldenRegate: Send + Sync {
+    fn regate(&self) -> Result<Option<String>, SeamError>;
+}
+
+/// The recovery composition the pulse runner needs
+/// (`PulseRecovery::restart_and_regate`, profiling.py:151-159): restart,
+/// then re-gate — verdict mapping left to the legs.
+pub struct LifecyclePulseRecovery<R, G> {
+    restart: R,
+    regate: G,
+}
+
+impl<R, G> LifecyclePulseRecovery<R, G> {
+    #[must_use]
+    pub fn new(restart: R, regate: G) -> Self {
+        Self { restart, regate }
+    }
+}
+
+impl<R: PulseRestart, G: GoldenRegate> PulseRecovery for LifecyclePulseRecovery<R, G> {
+    fn restart_and_regate(&self) -> Result<Option<String>, SeamError> {
+        self.restart.restart_server()?;
+        self.regate.regate()
+    }
+}
+
+/// Unwired re-gate installer (the `DeferredPulseRecovery` precedent one
+/// level down): refuses loudly — a refused barrier can never masquerade
+/// as a passing numerical gate. The retest owner's runner is the future
+/// injection point.
+pub struct DeferredGoldenRegate;
+
+impl GoldenRegate for DeferredGoldenRegate {
+    fn regate(&self) -> Result<Option<String>, SeamError> {
+        Err(SeamError::new(
+            "golden re-gate not wired: boot must inject the retest runner \
+             (profiling.py:154-158)",
+        ))
+    }
+}
+
+/// Boot construction point for the quality seam
+/// ([`QualityHttpSeam`](crate::seam::QualityHttpSeam) via
+/// `HttpSeam::from_config`): loopback base from the lifecycle's serving
+/// port, engine kind rides through (the seam picks the body builder),
+/// no bearer (the quality legs are unauthenticated — quality_retest.py),
+/// and the timeout pins the 300s upstream parity (quality_retest.py:133 —
+/// the port's `HttpSeam::new` default of 120s would cut quality runs
+/// short).
+#[must_use]
+pub fn quality_seam_config_for(lifecycle: &EngineLifecycle) -> HttpSeamConfig {
+    HttpSeamConfig {
+        engine_kind: lifecycle.spec.engine_kind.clone(),
+        base_url: format!("http://127.0.0.1:{}", lifecycle.spec.port),
+        token: None,
+        model: String::new(),
+        timeout: Duration::from_secs(300),
     }
 }

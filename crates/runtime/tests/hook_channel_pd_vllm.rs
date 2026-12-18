@@ -11,8 +11,9 @@
 //!    cleanup. The SSH legs (tar-over-ssh staging, remote status
 //!    `cat; rm -f`) sit behind the [`HookPeerTransport`] seam:
 //!    [`LoopbackPeerTransport`] (per-peer dirs, fully tested here) and
-//!    [`SshTransport`] (typed not-available stub, workspace.rs deferred-seam
-//!    precedent).
+//!    [`SshTransport`] (M4 T5: real ControlMaster legs — tested through the
+//!    [`SshLegBackend`] seam in tests/hook_channel_ssh.rs; live legs are
+//!    env-gated pod tests).
 //! 2. **vLLM `_vllm_control` channel** — upstream
 //!    `lifecycle.py:164-167` + `hotswap.py:86-105`: `POST /orsi/control`
 //!    with the generation-specific bearer token, flat `{"action", ...}`
@@ -41,8 +42,8 @@ use serde_json::{Value, json};
 
 use rsi_runtime::hook_channel::{
     HookChannel, HookCmd, HookPeerTransport, LoopbackPeerTransport, PdHookChannel,
-    PdHookChannelConfig, RealHookChannel, RealHookChannelConfig, SshTransport, VllmControlChannel,
-    VllmControlChannelConfig, vllm_control_timeout,
+    PdHookChannelConfig, RealHookChannel, RealHookChannelConfig, SshTransport, SshTransportConfig,
+    VllmControlChannel, VllmControlChannelConfig, vllm_control_timeout,
 };
 
 const GENERATION: &str = "deadbeefcafebabe0123456789abcdef";
@@ -875,24 +876,25 @@ fn pd_remote_status_garbage_is_typed_and_peer_cleaned() {
 }
 
 #[test]
-fn pd_ssh_transport_stub_is_typed_not_available() {
-    // workspace.rs deferred-seam precedent: the SSH legs are typed
-    // not-available until M3+ wires real ControlMaster transport.
-    let dir = TempDir::new("pd-ssh-stub");
+fn pd_ssh_transport_rejects_hostile_peers_before_any_spawn() {
+    // M4 T5: SshTransport is real now, but the peer fence still runs FIRST
+    // — a hostile hostname never reaches the (real) subprocess backend, so
+    // this stays hermetic (no ssh spawned).
+    let dir = TempDir::new("pd-ssh-fence");
     let cmd_p = dir.path().join("orsi_cmd_1.json");
     let status_p = dir.path().join("hook_status_1.json");
     fs::write(&cmd_p, b"{}").expect("seed cmd file");
 
-    let t = SshTransport;
+    let t = SshTransport::new(SshTransportConfig::default());
     let err = t
-        .stage_file("decode-host-1", &cmd_p)
-        .expect_err("SSH staging deferred");
-    assert_eq!(err.message, "hook peer transport not available");
+        .stage_file("-oProxyCommand=***", &cmd_p)
+        .expect_err("hostile peer refused");
+    assert_eq!(err.message, "hook peer host rejected");
     let err = t
-        .fetch_remove("decode-host-1", &status_p, &cmd_p)
-        .expect_err("SSH fetch deferred");
-    assert_eq!(err.message, "hook peer transport not available");
-    // Stub touches nothing.
+        .fetch_remove("foo; rm -rf /", &status_p, &cmd_p)
+        .expect_err("hostile peer refused");
+    assert_eq!(err.message, "hook peer host rejected");
+    // Nothing touched.
     assert!(cmd_p.is_file());
     assert!(!status_p.exists());
 }
