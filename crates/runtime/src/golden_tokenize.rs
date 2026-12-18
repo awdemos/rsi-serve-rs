@@ -299,6 +299,25 @@ pub fn tokenize_golden_texts_via_server(
 // Leg 1 — AutoTokenizer subprocess (:232-292)
 // ---------------------------------------------------------------------------
 
+/// Spawn the tokenizer subprocess with the fenced env (nothing inherited —
+/// no PYTHONPATH/LD_PRELOAD/HF_TOKEN...; four controlled vars only — see
+/// adv-review-m4-t8). Split out so the ETXTBSY retry can re-spawn identically.
+fn spawn_tokenizer_child(
+    python_bin: &str,
+    script: &str,
+    env: &[(String, OsString)],
+) -> std::io::Result<std::process::Child> {
+    Command::new(python_bin)
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_os_str())))
+        .spawn()
+}
+
 fn tokenizer_leg(
     cfg: &ServerTokenizeConfig<'_>,
     texts: &[(String, usize)],
@@ -313,17 +332,23 @@ fn tokenizer_leg(
         serde_json::to_string(&texts.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>())
             .map_err(|e| TokenizeError::Spawn(format!("stdin payload encoding: {e}")))?;
 
-    let mut child = Command::new(cfg.python_bin)
-        .arg("-c")
-        .arg(&script)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // Fence: nothing inherited (no PYTHONPATH/LD_PRELOAD/HF_TOKEN...),
-        // four controlled vars only — see adv-review-m4-t8.
-        .env_clear()
-        .envs(fenced_env())
-        .spawn()
+    // HARDENED vs upstream: a single 25ms retry on ETXTBSY ("Text file
+    // busy"). The fake/self tokenizer script can be freshly written and
+    // executed back-to-back; under heavy parallel load the exec can race the
+    // writer's close and return ETXTBSY transiently (observed in
+    // golden_tokenize validity_filter under full-workspace check.sh).
+    // Upstream's subprocess.run has no retry; on success the behavior is
+    // identical, and a second failure surfaces the typed Spawn error as before.
+    let mut child = spawn_tokenizer_child(cfg.python_bin, &script, &fenced_env())
+        .or_else(|e| {
+            // ETXTBSY (errno 26) — no stable ErrorKind variant for it.
+            if e.raw_os_error() == Some(26) {
+                std::thread::sleep(Duration::from_millis(25));
+                spawn_tokenizer_child(cfg.python_bin, &script, &fenced_env())
+            } else {
+                Err(e)
+            }
+        })
         .map_err(|e| TokenizeError::Spawn(e.to_string()))?;
 
     // stdin write + close (the script reads stdin to EOF before encoding).
