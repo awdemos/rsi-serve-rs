@@ -625,3 +625,82 @@ fn quality_prompt_and_instruction_are_exact_upstream_text() {
     );
     assert_eq!(quality_prompt("q"), format!("q\n\n{INSTRUCTION}"));
 }
+
+// ---------------------------------------------------------------------------
+// M4 follow-up (M3 residue): validator.pid publishes via write_no_follow —
+// a symlink plant in the (operator-chosen, possibly shared) output dir must
+// be refused, never redirected. Pattern: compare.rs 78f4b62.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn quality_validator_pid_symlink_plant_is_refused_victim_intact() {
+    let dir = tempfile_dir("pid-plant");
+    let victim = dir.join("victim");
+    std::fs::write(&victim, b"intact\n").unwrap();
+    std::os::unix::fs::symlink(&victim, dir.join("validator.pid")).unwrap();
+
+    let state = Arc::new(Mutex::new(EngineState::default()));
+    let mut factory = FakeFactory {
+        state: state.clone(),
+    };
+    let infer = ScriptedInfer::new(vec![]);
+    // The pid write precedes run_inner's preconditions
+    // (quality_retest.py:99-100), so even a rejected run reaches the sink.
+    let mut src = source();
+    src.accepted.clear();
+    let err = run_quality_retest(
+        &src,
+        &config(),
+        DATASET.as_bytes(),
+        &FakeEncoder,
+        &mut factory,
+        &infer,
+        &dir,
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("symlink"),
+        "typed no-follow refusal expected, got: {msg}"
+    );
+    assert_eq!(
+        std::fs::read(&victim).unwrap(),
+        b"intact\n",
+        "planted symlink must never redirect the pid write"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quality_validator_pid_bytes_are_exact_after_hardening() {
+    // 3bbd6f9 text-comparison precedent: hardening must not change artifact
+    // bytes — validator.pid stays "{pid}\n" (quality_retest.py:100).
+    let dir = tempfile_dir("pid-exact");
+    let state = Arc::new(Mutex::new(EngineState::default()));
+    let mut factory = FakeFactory {
+        state: state.clone(),
+    };
+    let infer = ScriptedInfer::new(vec![
+        Ok(resp("#### 4", stop())),
+        Ok(resp("#### 1,200.00", stop())),
+        Ok(resp("#### 4", stop())),
+        Ok(resp("#### 1,200.00", stop())),
+    ]);
+    run_quality_retest(
+        &source(),
+        &config(),
+        DATASET.as_bytes(),
+        &FakeEncoder,
+        &mut factory,
+        &infer,
+        &dir,
+    )
+    .unwrap();
+    let pid_bytes = std::fs::read(dir.join("validator.pid")).unwrap();
+    assert_eq!(
+        pid_bytes,
+        format!("{}\n", std::process::id()).into_bytes(),
+        "validator.pid content must be byte-identical to the plain-write era"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

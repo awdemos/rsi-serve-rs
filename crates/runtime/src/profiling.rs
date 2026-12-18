@@ -20,13 +20,16 @@
 //!   aggregation with sync/graph classification and active-compute shares.
 //!
 //! What stays deferred (needs a live engine; pattern: `workspace.rs`
-//! deferred seams): the pulse orchestration itself — `/start_profile` /
-//! `/stop_profile` HTTP, the inference pulse, SSH trace retrieval, the
-//! post-profile quiesce barrier with restart-and-regate recovery
-//! (profiling.py:133-161, :231-272), and `export_ascend_traces`'s
-//! subprocess analysis leg. Their *argument construction* is ported and
-//! tested here (`hardware_profile_request`, `stack_profile_request`,
-//! `profile_activities`) plus the report assembly
+//! deferred seams): the SSH trace retrieval leg and `export_ascend_traces`'s
+//! subprocess analysis leg, plus the live wiring of the pulse engine control
+//! and recovery seams. The pulse orchestration itself — `/start_profile` →
+//! bounded probe sampling → `/stop_profile` → post-profile quiesce barrier
+//! with restart-and-regate recovery (profiling.py:133-161, :231-272) — is
+//! ported REAL behind [`run_profile_pulse`]'s injected seams (M4 follow-up;
+//! the engine HTTP legs, the wall clock, and the server restart/re-gate are
+//! wiring points the lifecycle boot layer supplies). Their *argument
+//! construction* was ported earlier (`hardware_profile_request`,
+//! `stack_profile_request`, `profile_activities`) plus the report assembly
 //! (`FastProfileReport::to_json`).
 //!
 //! Further deviations (documented per plan Global Constraints):
@@ -47,8 +50,11 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+use crate::seam::SeamError;
 
 /// CPython `round(x, places)` parity — format-and-reparse rounds
 /// half-to-even on the exact binary value (same pattern as `ablation.rs`'s
@@ -916,4 +922,287 @@ impl FastProfileReport<'_> {
         }
         v
     }
+}
+
+// ---------------------------------------------------------------------------
+// Live pulse loop (M4 follow-up; M3 open item) — profiling.py:231-272
+// (start_profile → golden probe pulse → stop_profile → settle) and
+// :133-161 (`_quiesce_after_sglang_profile`: /flush_cache barrier, refusal →
+// restart + numerical re-gate). The orchestration is REAL; the engine HTTP
+// legs, the wall clock, and the restart/re-gate recovery are injected seams
+// (deferred-seam precedent: workspace.rs `DeferredHookShimInstaller`). The
+// lifecycle boot layer owns the live wiring: an HTTP `PulseEngine` adapter
+// over the engine endpoints and a `PulseRecovery` over server restart +
+// `run_golden_accuracy(record_reference=False)` — SSH trace retrieval and
+// the `export_ascend_traces` subprocess leg remain deferred (documented).
+// ---------------------------------------------------------------------------
+
+/// Upstream pulse constants (profiling.py:252-253): probe inputs capped at
+/// 1024 tokens, 16 new tokens each, at most 8 golden probes per window.
+pub const PULSE_PROBE_INPUT_CAP: usize = 1024;
+pub const PULSE_MAX_NEW_TOKENS: usize = 16;
+pub const PULSE_MAX_PROBES: usize = 8;
+/// Post-stop trace-flush settle (profiling.py:261, :272 — `time.sleep(0.8)`).
+pub const PULSE_SETTLE: Duration = Duration::from_millis(800);
+/// Port-added wall guard: a hung engine seam can never stretch the
+/// profiling window past this budget (upstream bounds only via num_steps +
+/// per-request timeouts; the bound is defense in depth for the seam).
+pub const PULSE_BUDGET: Duration = Duration::from_secs(300);
+
+/// Wall-clock + sleep seam for the pulse loop (pattern:
+/// `async_benchmark::BenchClock`, extended with `sleep` so the settle is
+/// testable without wall-clock waits).
+pub trait PulseClock: Send + Sync {
+    fn now_secs(&self) -> f64;
+    fn sleep(&self, d: Duration);
+}
+
+/// Real clock: monotonic anchor + `thread::sleep`.
+pub struct SystemPulseClock {
+    start: Instant,
+}
+
+impl SystemPulseClock {
+    pub fn new() -> Self {
+        Self {
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Default for SystemPulseClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PulseClock for SystemPulseClock {
+    fn now_secs(&self) -> f64 {
+        self.start.elapsed().as_secs_f64()
+    }
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+/// Engine control surface a pulse window drives (profiling.py:246-269
+/// /start_profile + /stop_profile, :253 pulse inference, :147 /flush_cache).
+/// The live impl posts the admin HTTP legs; tests drive fakes.
+pub trait PulseEngine: Send + Sync {
+    /// `{host}:{port}` label for the barrier-refusal message (:149).
+    fn endpoint_label(&self) -> String;
+    /// `/start_profile` with the hardware pulse body (:234-241).
+    fn start_profile(&self, request: &Value) -> Result<(), SeamError>;
+    /// One probe inference during the profiling window (:252-253).
+    fn pulse_infer(&self, input_ids: &[i64], max_new_tokens: usize) -> Result<(), SeamError>;
+    /// `/stop_profile` (:257-269); errors are suppressed by the runner
+    /// (upstream `contextlib.suppress`).
+    fn stop_profile(&self) -> Result<(), SeamError>;
+    /// `/flush_cache` barrier probe (:147-149).
+    fn flush_cache(&self) -> Result<Value, SeamError>;
+}
+
+/// Post-barrier recovery (:151-159): server restart + numerical re-gate.
+/// Needs lifecycle server control + the golden gate — state unreachable
+/// from this crate, so it is a seam. `Ok(None)` = gate passed;
+/// `Ok(Some(reason))` = gate failed with `reason`; `Err` = recovery itself
+/// failed (propagates, exactly as upstream's uncaught branch does).
+pub trait PulseRecovery: Send + Sync {
+    fn restart_and_regate(&self) -> Result<Option<String>, SeamError>;
+}
+
+/// Unwired recovery installer (deferred-seam precedent): refuses loudly —
+/// a refused barrier can never masquerade as a clean quiesce.
+pub struct DeferredPulseRecovery;
+
+impl PulseRecovery for DeferredPulseRecovery {
+    fn restart_and_regate(&self) -> Result<Option<String>, SeamError> {
+        Err(SeamError::new(
+            "post-profile recovery not wired: lifecycle boot must inject \
+             server restart + golden re-gate (profiling.py:154-158)",
+        ))
+    }
+}
+
+/// Pulse window configuration. Defaults pin the upstream pulse constants;
+/// `probes` are the golden probe token sequences the caller supplies.
+#[derive(Clone)]
+pub struct PulseConfig {
+    pub trace_dir: String,
+    pub activities: Vec<String>,
+    pub probes: Vec<Vec<i64>>,
+    pub probe_input_cap: usize,
+    pub max_new_tokens: usize,
+    pub max_probes: usize,
+    pub budget: Duration,
+    pub settle: Duration,
+}
+
+impl Default for PulseConfig {
+    fn default() -> Self {
+        Self {
+            trace_dir: String::new(),
+            activities: vec!["CPU".to_string(), "GPU".to_string()],
+            probes: Vec::new(),
+            probe_input_cap: PULSE_PROBE_INPUT_CAP,
+            max_new_tokens: PULSE_MAX_NEW_TOKENS,
+            max_probes: PULSE_MAX_PROBES,
+            budget: PULSE_BUDGET,
+            settle: PULSE_SETTLE,
+        }
+    }
+}
+
+/// Pulse window result — the report fields the caller folds into
+/// `FastProfileReport` (`profile_error` → setdefault, cleanup strings are
+/// the exact upstream values).
+#[derive(Debug, Clone, Default)]
+pub struct PulseOutcome {
+    /// Probes that completed a successful inference.
+    pub pulses_completed: usize,
+    /// Probes the window planned to run (deadline-checked before planning).
+    pub probes_planned: usize,
+    /// `'{Type}: {msg}'` fold of the first pulse-stage failure
+    /// (profiling.py:357-358; `SeamError` across the seam).
+    pub profile_error: Option<String>,
+    /// `'all_endpoints_quiescent'` or `'restarted_and_numerically_checked'`
+    /// (:150, :159); `None` only when the run raised before the barrier.
+    pub profile_cleanup: Option<String>,
+    /// `profile_cleanup_error` (:152) — barrier refusal detail.
+    pub profile_cleanup_error: Option<String>,
+    /// True when the barrier refused and recovery re-gated the service.
+    pub restarted_and_regated: bool,
+    /// `profile_cleanup_sec` — `round(now - start, 3)` off the clock seam (:161).
+    pub wall_sec: f64,
+}
+
+/// Pulse-loop failures. The pulse itself never fails the run on engine
+/// errors (they fold into `profile_error`, upstream :357-358); only the
+/// recovery branch raises (:158).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PulseError {
+    /// `'Post-profile service recovery failed numerical gate: {reason}'` (:158).
+    RegateFailed(String),
+    /// The recovery seam itself failed (:154 — upstream does not catch it),
+    /// including the unwired deferred installer's loud refusal.
+    RecoveryFailed(String),
+}
+
+impl std::fmt::Display for PulseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PulseError::RegateFailed(r) => {
+                write!(
+                    f,
+                    "Post-profile service recovery failed numerical gate: {r}"
+                )
+            }
+            PulseError::RecoveryFailed(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for PulseError {}
+
+/// `result is False or (dict and (success is False or ok is False))`
+/// (profiling.py:148) — strict identity, ported exactly: only JSON `false`
+/// and dict `success`/`ok` fields literally `false` refuse the barrier.
+fn barrier_refused(result: &Value) -> bool {
+    match result {
+        Value::Bool(false) => true,
+        Value::Object(map) => {
+            matches!(map.get("success"), Some(Value::Bool(false)))
+                || matches!(map.get("ok"), Some(Value::Bool(false)))
+        }
+        _ => false,
+    }
+}
+
+/// Run one live profiling pulse window: start → bounded probe sampling →
+/// stop → settle → quiesce barrier (with restart/re-gate recovery on
+/// refusal). Engine-stage failures fold into [`PulseOutcome::profile_error`]
+/// and the window always quiesces (upstream `finally`, :281-299); the run
+/// raises only when recovery cannot certify the service (:158).
+pub fn run_profile_pulse(
+    engine: &dyn PulseEngine,
+    recovery: &dyn PulseRecovery,
+    clock: &dyn PulseClock,
+    cfg: &PulseConfig,
+) -> Result<PulseOutcome, PulseError> {
+    let started = clock.now_secs();
+    let mut outcome = PulseOutcome::default();
+
+    // :242 — profile_active is set BEFORE start, so a failed start still
+    // reaches the stop+quiesce finally block.
+    let activities: Vec<&str> = cfg.activities.iter().map(String::as_str).collect();
+    let request = hardware_profile_request(&cfg.trace_dir, &activities);
+    match engine.start_profile(&request) {
+        Ok(()) => {
+            // :252-253 — golden probe pulse, bounded by the wall budget
+            // (checked before each probe is planned) and max_probes.
+            let deadline = started + cfg.budget.as_secs_f64();
+            for ids in cfg.probes.iter().take(cfg.max_probes) {
+                if clock.now_secs() >= deadline {
+                    outcome.profile_error = Some(format!(
+                        "SeamError: pulse budget exceeded after {} probes",
+                        outcome.pulses_completed
+                    ));
+                    break;
+                }
+                outcome.probes_planned += 1;
+                let capped = if ids.len() > cfg.probe_input_cap {
+                    &ids[..cfg.probe_input_cap]
+                } else {
+                    ids.as_slice()
+                };
+                match engine.pulse_infer(capped, cfg.max_new_tokens) {
+                    Ok(()) => outcome.pulses_completed += 1,
+                    // :357-358 — first failure folds into profile_error;
+                    // remaining probes are skipped.
+                    Err(e) => {
+                        outcome.profile_error = Some(format!("SeamError: {}", e.message));
+                        break;
+                    }
+                }
+            }
+        }
+        Err(e) => outcome.profile_error = Some(format!("SeamError: {}", e.message)),
+    }
+
+    // :255-270 — stop (errors suppressed, `contextlib.suppress` parity),
+    // then the trace-flush settle (:261).
+    let _ = engine.stop_profile();
+    clock.sleep(cfg.settle);
+
+    // :133-161 — quiesce barrier. Refusal (or an unreachable endpoint)
+    // routes to restart + numerical re-gate; the gate verdict decides
+    // between the two cleanup strings — or a raised run (:158).
+    let barrier = engine.flush_cache();
+    let refused = match &barrier {
+        Ok(v) => barrier_refused(v),
+        Err(_) => true,
+    };
+    if !refused {
+        outcome.profile_cleanup = Some("all_endpoints_quiescent".to_string());
+    } else {
+        outcome.profile_cleanup_error = Some(match &barrier {
+            Ok(_) => format!(
+                "RuntimeError: Post-profile barrier refused by {}",
+                engine.endpoint_label()
+            ),
+            Err(e) => format!("SeamError: {}", e.message),
+        });
+        match recovery.restart_and_regate() {
+            Ok(None) => {
+                outcome.profile_cleanup = Some("restarted_and_numerically_checked".to_string());
+                outcome.restarted_and_regated = true;
+            }
+            Ok(Some(reason)) => return Err(PulseError::RegateFailed(reason)),
+            Err(e) => return Err(PulseError::RecoveryFailed(e.message)),
+        }
+    }
+
+    // :161 — profile_cleanup_sec = round(elapsed, 3).
+    outcome.wall_sec = py_round(clock.now_secs() - started, 3);
+    Ok(outcome)
 }
