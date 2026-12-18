@@ -2,6 +2,7 @@
 
 pub mod ablation;
 pub mod async_benchmark;
+pub mod compare;
 pub mod deliverable;
 pub mod device_observer;
 mod envfile;
@@ -32,6 +33,12 @@ pub use async_benchmark::{
     BenchClock, BenchItem, BenchOutput, BenchRow, BenchTelemetry, MonotonicClock, SpeedBenchmark,
     WARMUP_LABEL, WarmupPlan, build_inference_request, run_requests, run_speed_benchmark,
     speed_sample_from_rows,
+};
+pub use compare::{
+    ARMS, AttemptRow, COMPARISON_SCOPE, CompareConfig, CompareError, ComparisonOutcome,
+    DEFAULT_CONCURRENCY, DEFAULT_MINUTES, DEFAULT_REPLICATES, DEFAULT_REQUESTS,
+    GAIN_THRESHOLDS_PCT, MAX_REPLICATES, MAX_WORKLOAD, QUALITY_SCOPE, TrialScore, arm_order,
+    build_arm_command, run_comparison, run_dir_name, score_from, trial_score,
 };
 pub use deliverable::{
     AcceptedOptimization, DeliverableBoard, DeliverableEngine, DeliverableError, GitDiffSeam,
