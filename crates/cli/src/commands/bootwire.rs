@@ -380,7 +380,26 @@ mod tests {
         for bad in ["", "   ", "relative/path", "/trav/../etc", "/a/.."] {
             let e = resolve_boot_anchor_with(root, Some(bad)).unwrap_err();
             assert!(e.contains(ANCHOR_DIR_ENV), "refusal must name the key: {e}");
+            // M3 (bootwire adv-review L1): the value is NEVER echoed — an
+            // env value may carry operator data; the refusal names the KEY
+            // (the actual anchor-resolver precedent, finally true).
+            if !bad.is_empty() {
+                assert!(!e.contains(bad), "refusal must not echo the value: {e}");
+            }
         }
+        // M2 (bootwire adv-review M2): an override lexically INSIDE the
+        // repo is plantable-in-clone — the exact case BootCwdImplicit
+        // exists to warn about; loud, never silent.
+        let e_diag = resolve_boot_anchor_with(root, Some("/repo-root-xyz/.redrsi/evil"))
+            .expect("shape-valid override resolves");
+        assert_eq!(e_diag.source, AnchorDirSource::EnvOverride);
+        let diag = e_diag
+            .diagnostic
+            .as_deref()
+            .expect("in-repo override must be loud");
+        assert!(diag.contains("plantable"), "{diag}");
+        assert!(diag.contains(ANCHOR_DIR_ENV), "{diag}");
+        assert!(diag.contains("/repo-root-xyz/.redrsi/evil"), "{diag}");
     }
 
     /// The process-env path end-to-end (the exact call `execute_live`
@@ -397,17 +416,31 @@ mod tests {
         let a = resolve_boot_anchor(tmp.path()).expect("implicit fallback");
         assert_eq!(a.source, AnchorDirSource::BootCwdImplicit);
         assert!(a.diagnostic.is_some(), "unset must stay loud");
-        // (b) override → honored end-to-end (dir + provenance + silence).
-        let trusted = tmp.path().join("trusted-anchors");
+        // (b) override OUTSIDE the repo → honored (dir + provenance +
+        // silence: an operator-chosen trusted root is the close-out).
+        let outside = TempDir::new("anchor-outside");
+        let trusted = outside.path().join("trusted-anchors");
         unsafe { std::env::set_var(ANCHOR_DIR_ENV, &trusted) };
         let a = resolve_boot_anchor(tmp.path()).expect("override accepted");
         assert_eq!(a.source, AnchorDirSource::EnvOverride);
         assert_eq!(a.dir, trusted);
         assert!(a.diagnostic.is_none());
+        // (b2) override lexically INSIDE the repo root → still honored
+        // but LOUD (M2: plantable-in-clone, never silent).
+        let in_repo = tmp.path().join("in-repo-anchors");
+        unsafe { std::env::set_var(ANCHOR_DIR_ENV, &in_repo) };
+        let a = resolve_boot_anchor(tmp.path()).expect("override accepted");
+        assert_eq!(a.dir, in_repo);
+        assert!(
+            a.diagnostic.is_some(),
+            "in-repo override must carry the residual-risk diagnostic"
+        );
         // (c) malformed override → typed refusal through the env path.
         unsafe { std::env::set_var(ANCHOR_DIR_ENV, "not-absolute") };
         let e = resolve_boot_anchor(tmp.path()).unwrap_err();
         assert!(e.contains(ANCHOR_DIR_ENV), "{e}");
+        // M3: the refusal never echoes the supplied value.
+        assert!(!e.contains("not-absolute"), "{e}");
         unsafe { std::env::remove_var(ANCHOR_DIR_ENV) };
     }
 
