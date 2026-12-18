@@ -1209,6 +1209,9 @@ dependencies = [
 [[package]]
 name = "rsi-evolution"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "rsi-governance"
