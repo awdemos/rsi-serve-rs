@@ -6,3 +6,7 @@ edition = "2024"
 
 [dependencies]
 serde_json = { workspace = true, features = ["preserve_order"] }
+# M4 adv-review F-1 (kb board-read TOCTOU): `libc::O_NOFOLLOW` for the atomic
+# no-follow open in `kb::containment::read_capped` (same workspace edge the
+# `rsi-web` board fix 83e3ed6 carries).
+libc = { workspace = true }
