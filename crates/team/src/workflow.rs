@@ -895,6 +895,19 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
         )
     }
 
+    /// Turbo-fused step-3 user prompt. Section order and the instruction
+    /// block mirror upstream `fused_user` (nested_workflow.py:714-737):
+    /// guardrails → (investigation decision) → task notes (6-item window,
+    /// :719) → runtime context → instruction block (:724-732). M4 T15
+    /// (§6.3-6) closed the instruction-block gap; two upstream sections
+    /// stay deferred until their producers land (T15 report):
+    /// `## Investigation Decision` (:718, needs the step-2 investigate
+    /// loop — T14's `NativeReActInvestigator` wiring point) and
+    /// `## Exact Verbatim Current Source Windows` (:721-722, needs the
+    /// unported `workflow_helpers.inspect_source_spans`). The conditional
+    /// 1P1D/coordinator hints (:728) follow the same fleet-layer wiring.
+    /// `scenario_ctx`/`warns_txt`/`tier_guide` (:715-720) remain M1
+    /// reconstructions pending policy/taxonomy ports.
     fn build_fused_user(
         &self,
         wf: &AgentWorkflowConfig,
@@ -915,20 +928,18 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
             &serde_json::to_string_pretty(&self.overview_json(wf, snap, seeds)).unwrap_or_default(),
         );
         s.push_str("\n```\n\n");
-        s.push_str(&format!(
-            "Synthesize ONE highest-ROI lossless optimization strictly inside your ACL fence \
-             (avoid `in_flight_claims_by_peers`, `harmful_and_tested_ledger`, and `banned_dead_symbols`) \
-             and emit the executable patch directly.\n\
-             Declare `\"eval_mode\"` (`hot_fast` | `hot_graph` | `cold_restart`); put delta launch flags \
-             in `launch_overrides` and env in `env_overrides`.\n\
-             Output strictly one JSON object:\n\
-             {{\"summary\": str, \"mechanism\": str, \"target_scope\": str, \"eval_mode\": str, \
-             \"launch_overrides\": {{}}, \"env_overrides\": {{}}, \
-             \"search_replace_blocks\": [{{\"file\": str, \"symbol\": str, \"search\": str, \"replace\": str}}], \
-             \"test_content\": str}}\n\
-             Your mission: {}\n",
-            self.mission
-        ));
+        // Upstream instruction block, verbatim (nested_workflow.py:724-732;
+        // the M1 reconstruction compressed it and dropped the
+        // prefill/decode launch-update keys from the output template).
+        s.push_str("Synthesize ONE highest-ROI lossless optimization strictly inside `your_allowed_acl` (avoid `in_flight_claims_by_peers`, `harmful_and_tested_ledger`, and `banned_dead_symbols`) and emit the executable patch directly:\n");
+        s.push_str("- Explicitly declare `\"eval_mode\"`: `\"hot_fast\"` (<0.2s apply, 0s graph recapture), `\"hot_graph\"` (~4s graph recapture), or `\"cold_restart\"`.\n");
+        s.push_str("- Put delta launch flags in `launch_overrides` (only keys from `allowed_launch_keys`), delta env vars in `env_overrides`, and exact verbatim source edits in `search_replace_blocks` (`[{\"file\": \"...\", \"symbol\": \"...\", \"search\": \"...\", \"replace\": \"...\"}]`).\n");
+        s.push_str("Output strictly one JSON object:\n");
+        s.push_str("{\"summary\": \"...\", \"mechanism\": \"...\", \"target_scope\": \"...\", \"eval_mode\": \"hot_fast\", \"launch_overrides\": {}, \"env_overrides\": {}, \"prefill_launch_updates\": {}, \"decode_launch_updates\": {}, \"search_replace_blocks\": [], \"test_content\": \"\"}\n");
+        // M1 deviation kept: upstream carries the mission via `role_mission`
+        // in the investigation snapshot (nested_workflow.py:512), not this
+        // prompt; the port's mock lifecycle has no other mission channel.
+        s.push_str(&format!("Your mission: {}\n", self.mission));
         s
     }
 

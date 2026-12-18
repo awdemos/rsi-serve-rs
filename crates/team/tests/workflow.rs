@@ -2424,3 +2424,64 @@ async fn hostile_verdict_fields_render_inert_in_feedback_notes_and_board() {
         "agent detail must be inert + capped: {detail:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// M4 T15 §6.3-6 — the turbo-fused step-3 prompt mirrors the upstream
+// instruction block (nested_workflow.py:724-732) verbatim, and the notes
+// window is 6 items (upstream `task_notes.render_markdown(max_items=6)`,
+// :719). The `## Investigation Decision` (:718) and source-window
+// (:721-722) sections stay deferred until the investigate step + engine
+// span inspection land (wiring points in the T15 task report).
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn fused_prompt_mirrors_upstream_instruction_block_and_notes_window() {
+    let mut h = Harness::new("fusedparity", true);
+    // Seed 8 confirmed facts: the fused prompt must render only the last 6
+    // (the max_items=6 window, nested_workflow.py:719).
+    for i in 1..=8 {
+        h.notes.add_fact(&format!("fact-{i}"), 0);
+    }
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let llm = llm_with(vec![plan.proposal.clone()]);
+    let runner = h.runner(llm.clone(), &plan, vec![]);
+    runner.run_round().await.expect("round succeeds");
+    let calls = llm.calls();
+    assert_eq!(calls.len(), 1, "turbo_fused must issue a single call");
+    let user = &calls[0].user;
+
+    // Upstream :724-726 — verbatim Synthesize line + eval_mode bullet.
+    assert!(
+        user.contains("Synthesize ONE highest-ROI lossless optimization strictly inside `your_allowed_acl` (avoid `in_flight_claims_by_peers`, `harmful_and_tested_ledger`, and `banned_dead_symbols`) and emit the executable patch directly:"),
+        "missing the verbatim Synthesize line"
+    );
+    assert!(
+        user.contains("- Explicitly declare `\"eval_mode\"`: `\"hot_fast\"` (<0.2s apply, 0s graph recapture), `\"hot_graph\"` (~4s graph recapture), or `\"cold_restart\"`."),
+        "missing the eval_mode bullet"
+    );
+    // Upstream :727-729 — launch/env/search_replace bullet.
+    assert!(
+        user.contains("- Put delta launch flags in `launch_overrides` (only keys from `allowed_launch_keys`), delta env vars in `env_overrides`, and exact verbatim source edits in `search_replace_blocks` (`[{\"file\": \"...\", \"symbol\": \"...\", \"search\": \"...\", \"replace\": \"...\"}]`)."),
+        "missing the overrides bullet"
+    );
+    // Upstream :731-732 — exact output template incl. prefill/decode launch
+    // updates (the M1 reconstruction omitted them).
+    assert!(
+        user.contains("{\"summary\": \"...\", \"mechanism\": \"...\", \"target_scope\": \"...\", \"eval_mode\": \"hot_fast\", \"launch_overrides\": {}, \"env_overrides\": {}, \"prefill_launch_updates\": {}, \"decode_launch_updates\": {}, \"search_replace_blocks\": [], \"test_content\": \"\"}"),
+        "missing the verbatim output template"
+    );
+
+    // Section order: guardrails → notes → runtime context → instructions.
+    let pos = |needle: &str| {
+        user.find(needle)
+            .unwrap_or_else(|| panic!("missing section {needle:?}"))
+    };
+    assert!(pos("## Coarse-to-Fine & Evolved Guardrails") < pos("## Shared Persistent Task Notes"));
+    assert!(pos("## Shared Persistent Task Notes") < pos("## Runtime & Profiler Context"));
+    assert!(pos("## Runtime & Profiler Context") < pos("Synthesize ONE highest-ROI"));
+
+    // Notes window: last 6 of 8 facts (:719) — the oldest two drop out.
+    assert!(user.contains("- fact-3") && user.contains("- fact-8"));
+    assert!(!user.contains("- fact-1") && !user.contains("- fact-2"));
+}
