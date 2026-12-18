@@ -346,17 +346,19 @@ fn demo_idempotent() {
     assert_eq!(non_latest[0].as_str(), "demo-8xH800-sglang");
 }
 
-/// The remaining M0 stubs exit 2 + "not implemented". (`start` left this
-/// list in M3 prereq item 2: it is now the live-engine flow — covered by
-/// live_start_e2e.rs; the mock path by start_e2e.rs.)
+/// The only remaining stub is `replay` — and it is deliberately NOT an
+/// upstream subcommand (`_COMMAND_DISPATCH`, run.py:609-620, has no
+/// `replay`; M4 plan T17 pins the status in a doc comment). `prepare-engine`
+/// and `add-agent` became real in M4 (T17) and are covered by
+/// `engine_tools_e2e.rs`.
 #[test]
 fn stub_exits_2() {
     let dir = TempDir::new("stub");
     let out = rsi_serve()
         .current_dir(&dir.0)
-        .arg("prepare-engine")
+        .arg("replay")
         .output()
-        .expect("spawn rsi-serve prepare-engine");
+        .expect("spawn rsi-serve replay");
     assert_eq!(out.status.code(), Some(2), "stubs exit 2");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
