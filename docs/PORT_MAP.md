@@ -67,7 +67,7 @@ left out of `m1-inner-loop` per the Task 7 brief.
 | `stagnation_doctor.py` | `rsi-team` | M1 *(candidate — deferred; pin in M2)* | LLM stagnation diagnosis on no-gain rounds; the adapter seam waits for the M2 profiler (`workflow.rs` module doc) |
 | `vllm_entrypoint.py` | — | stays Python | Vendored under `py-hooks/`; controller-side `_vllm_control` channel landed M3 (`fa3a29c`: flat body, generation bearer, `min(timeout, 65s)`, first-bad-worker fold); lifecycle boot wiring (`real_vllm_control_channel_for_lifecycle`) still open (§6.6) |
 | `vllm_worker_extension.py` | — | stays Python | Vendored under `py-hooks/`; controller-side `_vllm_control` channel landed M3 (`fa3a29c`); lifecycle boot wiring still open (§6.6; see `sglang_hot_hook.py` row) |
-| `web_dashboard.py` | `rsi-web` | **M3 done** | Loopback-only axum skeleton + constant-time token auth + Host/Origin gate (T1 `05f85d3`, +15 hostile tests), read-only board JSON API `/api/board` (+ `/api/status` alias) behind T1 gates with 8 MiB in/out caps + fixed 503s (T2 `1f8c9ef`, +17), vendored `observatory.html` served byte-verbatim (sha256-pinned) + hash-only page CSP (T3 `0c14d47`, +14). Open: CLI `web` wiring (command still exit-2) + `_normalize_cluster_payload` fidelity + bearer-carrying fetch (§6.6) |
+| `web_dashboard.py` | `rsi-web` | **M3 done** | Loopback-only axum skeleton + constant-time token auth + Host/Origin gate (T1 `05f85d3`, +15 hostile tests), read-only board JSON API `/api/board` (+ `/api/status` alias) behind T1 gates with 8 MiB in/out caps + fixed 503s (T2 `1f8c9ef`, +17), vendored `observatory.html` served byte-verbatim (sha256-pinned) + hash-only page CSP (T3 `0c14d47`, +14). Open: `_normalize_cluster_payload` fidelity + bearer-carrying fetch (§6.6). CLI `web` wiring LANDED (`a6c52cd`: `--port`/`--run-dir`, fail-closed `REDRSI_WEB_TOKEN`, `web.pid` + `stop` reap, 6 hermetic e2e) |
 | `workflow_evolution.py` | `rsi-team::autoscale` | **M1 done** | Inner-loop fleet co-evolution (+Add/−Prune) (T5; `get_agent_workflow_config` verbatim, dead-symbol last-20 insertion-order window fixed in T6); outer-loop counterpart is `outer_evolution.py` → `rsi-evolution` M3 |
 | `workload_observation.py` | `rsi-runtime::profiling` | open (M4 candidate; unplaned) | Passive sampled worker evidence from engine logs — not taken by M3 (§6.6) |
 
@@ -377,10 +377,10 @@ Open items after M3 (honest list — none is claimed done):
 11. **1P1D sequential-vs-concurrent-legs note** — see item 2; keep visible until a
     live multi-host pod can exercise it.
 12. Minor/unplanned residue: `accepted_ledger` untrusted-input treatment (§6.5 T4→T9
-    note); `current_launch_map` tp_size projection; CLI `web` subcommand wiring (the
-    `rsi-web` crate is complete + tested, but `rsi-serve web` still exits 2 —
-    `crates/cli` carries no `rsi-web` dep); `SendLifecycle` `unsafe impl Send`
-    adversarial review; `gui.py`/`rsi-tui` kanban re-pinned to M4.
+    note); `current_launch_map` tp_size projection; `SendLifecycle` `unsafe impl Send`
+    adversarial review; `gui.py`/`rsi-tui` kanban re-pinned to M4. (CLI `web` wiring
+    CLOSED at `a6c52cd` — loopback serve, fail-closed token, `web.pid` + `stop` reap,
+    e2e-proven.)
 
 ## 7. Upstream tests (appendix — all 24)
 

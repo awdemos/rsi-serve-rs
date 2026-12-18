@@ -86,8 +86,9 @@ is correct everywhere.
   auth, Host/Origin loopback gate, request/served body caps, and the upstream
   `observatory.html` vendored byte-identical (sha256-pinned) and served with zero
   server-side substitution under a hash-only page CSP (no `unsafe-inline`) as a
-  compensating sandbox. Note: the `rsi-serve web` CLI subcommand is still an exit-2
-  stub — the crate is complete and tested; CLI wiring is deferred.
+  compensating sandbox. The `rsi-serve web` CLI subcommand is wired (`a6c52cd`):
+  `--port`/`--run-dir`, fail-closed `REDRSI_WEB_TOKEN` (env or `.redrsi.env`, never a
+  flag, never logged), `web.pid` + `stop` reap, SIGTERM-clean, 6 hermetic e2e.
 - **Board JSON API** — read-only `GET /api/board` (+ `/api/status` alias) serving the
   typed 35-key `SharedBoard` view; fixed 503 bodies, symlink refusal, GET-only.
 - **KB experience store** — `rsi-evolution::kb` mirroring `skills_kb.py` (JSONL
@@ -119,7 +120,7 @@ is correct everywhere.
 | `stop` | ✅ M2 + M2-B — SIGTERM + pidfile cleanup + flock-release verify; identity-verified pidfile/argv needle |
 | `tui` | ✅ M2 — pure board reader (`--once` / interval) |
 | `evolve` | ✅ M3 — outer-loop distillation over a finished run: `--run-dir` (default `runs/latest`), `--kb-dir`, `--scenario-id`, `--llm-audit` (loud until an `AuditorLlm` client is wired) |
-| `web` | ⏳ stub — exit 2 with `not implemented`; the `rsi-web` server crate is complete + tested (M3 T1–T3), CLI wiring deferred |
+| `web` | ✅ M3 — loopback observatory serve (`--port`/`--run-dir`, token fail-closed via `REDRSI_WEB_TOKEN`/`.redrsi.env`, `web.pid` + `stop` reap, e2e-proven; `a6c52cd`) |
 | `prepare-engine`, `add-agent`, `replay` | ⏳ stubs — exit 2 with `not implemented` |
 
 (`ablation` is a planned M4 subcommand, not yet in the enum; until then `doctor`
@@ -132,13 +133,13 @@ recommends the upstream Python harness for 3-way ablation.)
 | `rsi-board` | ✅ M0 + M1 — typed `SharedBoard` (35 golden keys), atomic writes, `runs/latest`; M1 adds `live.rs` `LiveBoard` (mutex-serialized claims/journal/finalize, proven under 4-agent concurrency) |
 | `rsi-parity` | ✅ M0 — `assert_schema_match` + `load_fixture`; golden fixtures in `fixtures/` |
 | `rsi-runtime` | ✅ M0 + M2 + M2-B + M3 — M0 probes; M2: taxonomy + tables, measurement gate, golden lossless gate + `HttpSeam`, hotswap transaction, workspace + launch_cfg, lifecycle + spawner, ownership, ablation seam; M2-B: golden-gate accept wiring + pack anchoring, real hook channel, retest/quality_retest, async_benchmark/profiling/operator_probe/device_observer/deliverable, IO hardening; M3: out-of-band pack anchoring + gate delegation, `HttpSeam::from_config`, 1P1D/vLLM hook channels, compare port, gzip traces, `verify_vllm_workers` fix + sitecustomize sweep |
-| `rsi-serve` (bin) | ✅ M0–M3 — `doctor` (+`--check-api` probe) + `demo` + `start` (mock `--daemon` + live-engine) + `stop` + `tui` + `evolve`; 4 stubs (`web`, `prepare-engine`, `add-agent`, `replay`) |
+| `rsi-serve` (bin) | ✅ M0–M3 — `doctor` (+`--check-api` probe) + `demo` + `start` (mock `--daemon` + live-engine) + `stop` + `tui` + `evolve` + `web`; 3 stubs (`prepare-engine`, `add-agent`, `replay`) |
 | `rsi-governance` | ✅ M1 — contracts/roofline/sandbox/ast_digest (T1–T2; fingerprints + ACL globs byte-parity vs CPython) |
 | `rsi-scheduler` | ✅ M1 — SJF + aging + CPU precheck (T3; parity fixes in `4e16575`) |
 | `rsi-llm` | ✅ M1 — OpenAI-compatible client + proposal extractor (T4; 30/30 differential parity) |
 | `rsi-team` | ✅ M1 — specialist fleet + autoscaler + 6-step nested workflow runner (T5–T6; 42 golden prompts byte-equal) |
 | `rsi-evolution` | ✅ M3 — `kb` experience store (JSONL + byte-exact context render, injection-contained) + `outer` loop (Pareto gate, monotonic rollback, KB-fed audit); 57 tests |
-| `rsi-web` | ✅ M3 — loopback-only axum observatory: token auth + origin gate, board JSON API, vendored template + hash-only CSP; 46 tests (CLI wiring deferred) |
+| `rsi-web` | ✅ M3 — loopback-only axum observatory: token auth + origin gate, board JSON API, vendored template + hash-only CSP; 46 tests + CLI `web` wiring e2e (`a6c52cd`) |
 | `rsi-tui` | ⏳ stub — ratatui kanban re-pinned to M4 (`rsi-serve tui` board reader already real since M2) |
 
 ## Repository layout
