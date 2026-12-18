@@ -44,8 +44,20 @@ fn now_epoch() -> f64 {
 }
 
 /// Build a log file in a temp dir under the scratchpad; caller owns cleanup.
+/// Dir name is unique per call (pid + atomic counter + nanos): tests run in
+/// parallel inside one binary and share the pid, and a sibling's cleanup
+/// `remove_dir_all` must never race this `create_dir_all`→`write` (ENOENT).
 fn temp_log(name: &str, content: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rsi-workload-obs-{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "rsi-workload-obs-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(name);
     std::fs::write(&path, content).unwrap();
