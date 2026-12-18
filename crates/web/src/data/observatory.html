@@ -1,0 +1,617 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>RedRSI-Serve Observatory · Multi-Agent Serving Optimization</title>
+<style>
+  :root {
+    --bg: #0c1322;
+    --panel: #131d31;
+    --panel-alt: #18253e;
+    --border: #28395c;
+    --text: #e8eefc;
+    --muted: #95a7c9;
+    --teal: #14b8a6;
+    --teal-bg: rgba(20, 184, 166, 0.14);
+    --green: #10b981;
+    --green-bg: rgba(16, 185, 129, 0.14);
+    --amber: #f59e0b;
+    --amber-bg: rgba(245, 158, 11, 0.15);
+    --purple: #8b5cf6;
+    --purple-bg: rgba(139, 92, 246, 0.18);
+    --blue: #3b82f6;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: radial-gradient(circle at top right, #172845 0%, var(--bg) 58%);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Helvetica Neue", "PingFang SC", sans-serif;
+    min-height: 100vh;
+    padding: 20px 26px 48px;
+  }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 14px;
+    padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 18px;
+  }
+  .brand h1 { font-size: 21px; font-weight: 800; letter-spacing: 0.2px; display: flex; align-items: center; gap: 10px; }
+  .live-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); animation: pulse 1.8s infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.88); } }
+  .brand p { color: var(--muted); font-size: 13px; margin-top: 4px; }
+  .refresh-meta { font-size: 12.5px; color: var(--muted); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .lang-btn {
+    background: rgba(20, 184, 166, 0.18); color: #5eead4; border: 1px solid rgba(20, 184, 166, 0.5);
+    padding: 6px 13px; border-radius: 999px; font-size: 12.5px; font-weight: 700; cursor: pointer; transition: all 0.15s;
+  }
+  .lang-btn:hover { background: var(--teal); color: #0b1322; }
+  .tab-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+  .tab-btn {
+    background: var(--panel); color: var(--muted); border: 1px solid var(--border);
+    padding: 8px 15px; border-radius: 8px; font-size: 13px; cursor: pointer; font-weight: 700; transition: all 0.15s;
+  }
+  .tab-btn:hover { color: var(--text); border-color: var(--teal); }
+  .tab-btn.active { background: rgba(20, 184, 166, 0.2); color: #fff; border-color: var(--teal); }
+  .kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .kpi-card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+  .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; font-weight: 600; }
+  .kpi-val { font-size: 24px; font-weight: 800; color: #fff; }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .cluster-pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+  .pill {
+    background: var(--panel); border: 1px solid var(--border); color: var(--text);
+    padding: 6px 13px; border-radius: 999px; font-size: 12.5px; cursor: pointer; display: flex; align-items: center; gap: 7px;
+  }
+  .pill.active { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 700; }
+  .pill .mult-tag { background: rgba(16,185,129,0.2); color: #34d399; padding: 1px 7px; border-radius: 99px; font-weight: 700; font-size: 11.5px; }
+  .cluster-card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 20px; margin-bottom: 22px; box-shadow: 0 10px 28px rgba(0,0,0,0.28); }
+  .c-head { display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--border); margin-bottom: 16px; }
+  .c-title { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .badge { padding: 3px 9px; border-radius: 6px; font-size: 11.5px; font-weight: 700; }
+  .b-run { background: var(--green-bg); color: #34d399; border: 1px solid rgba(16,185,129,0.4); }
+  .b-init { background: var(--amber-bg); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }
+  .b-stop { background: rgba(148,163,184,0.16); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.3); }
+  .b-eng { background: rgba(59,130,246,0.18); color: #93c5fd; border: 1px solid rgba(59,130,246,0.35); }
+  .c-meta { font-size: 12.5px; color: var(--muted); margin-top: 5px; }
+  .metrics-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(235px, 1fr)); gap: 14px; margin-bottom: 18px; }
+  .m-box { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px; padding: 13px 15px; }
+  .m-title { font-size: 12px; color: var(--muted); margin-bottom: 6px; display: flex; justify-content: space-between; font-weight: 600; }
+  .m-big { font-size: 22px; font-weight: 800; display: flex; align-items: baseline; gap: 8px; }
+  .gain-pos { color: #34d399; font-size: 15px; font-weight: 700; }
+  .bar-track { width: 100%; height: 8px; background: #0d1426; border-radius: 99px; overflow: hidden; margin-top: 8px; }
+  .bar-fill { height: 100%; border-radius: 99px; transition: width 0.4s ease; }
+  .gpu-strip { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 8px; }
+  .gpu-chip { font-size: 11px; padding: 2px 6px; border-radius: 4px; background: #0e1629; border: 1px solid var(--border); color: var(--muted); }
+  .gpu-chip.hot { border-color: var(--green); color: #6ee7b7; background: rgba(16,185,129,0.12); }
+  .section-h { font-size: 13.5px; font-weight: 700; color: #cbd5e1; margin: 14px 0 10px; display: flex; justify-content: space-between; align-items: center; }
+  .agents-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(245px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .ag-card { background: #10192e; border: 1px solid var(--border); border-radius: 10px; padding: 11px 13px; }
+  .ag-card.working { border-color: rgba(16,185,129,0.65); background: linear-gradient(180deg, rgba(16,185,129,0.09), #10192e); }
+  .ag-card.queued { border-color: rgba(245,158,11,0.75); background: linear-gradient(180deg, rgba(245,158,11,0.12), #10192e); }
+  .ag-card.gpu_eval { border-color: rgba(139,92,246,0.85); background: linear-gradient(180deg, rgba(139,92,246,0.15), #10192e); }
+  .ag-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }
+  .ag-role { font-weight: 700; font-size: 13px; color: #f1f5f9; }
+  .ag-state { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 99px; }
+  .st-working { background: var(--green-bg); color: #34d399; }
+  .st-queued { background: var(--amber-bg); color: #fbbf24; }
+  .st-gpu_eval { background: var(--purple-bg); color: #c4b5fd; }
+  .st-idle { background: rgba(148,163,184,0.12); color: #94a3b8; }
+  .ag-stage { font-size: 12px; color: #93c5fd; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin-bottom: 4px; }
+  .ag-detail { font-size: 11.5px; color: var(--muted); line-height: 1.35; min-height: 30px; word-break: break-word; }
+  .ag-foot { display: flex; justify-content: space-between; font-size: 11px; color: #7c8db5; margin-top: 7px; padding-top: 6px; border-top: 1px solid rgba(38,52,89,0.6); }
+  .split-2 { display: grid; grid-template-columns: 1.25fr 1fr; gap: 14px; }
+  @media (max-width: 980px) { .split-2 { grid-template-columns: 1fr; } }
+  .table-box { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.2px; }
+  th { text-align: left; color: var(--muted); font-weight: 700; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+  td { padding: 7px 8px; border-bottom: 1px solid rgba(38,52,89,0.5); vertical-align: top; }
+  .log-box {
+    background: #090e1c; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: #9fb0d6;
+    max-height: 150px; overflow-y: auto; line-height: 1.45; margin-top: 10px;
+  }
+  .empty-box {
+    background: var(--panel); border: 1px dashed var(--border); border-radius: 14px; padding: 32px; text-align: center; color: var(--muted);
+  }
+  .empty-box code { background: #090e1c; color: #5eead4; padding: 4px 10px; border-radius: 6px; font-size: 13px; }
+</style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand">
+      <h1><span class="live-dot"></span> <span id="hdr-title">RedRSI-Serve Live Observatory</span></h1>
+      <p id="hdr-sub">Trustworthy, Self-Evolving Multi-Agent RSI System for LLM Inference Serving (SGLang · vLLM · vLLM-Ascend)</p>
+    </div>
+    <div class="refresh-meta">
+      <span id="llm-pill">Solver LLM: Ready</span>
+      <span id="last-sync">Syncing...</span>
+      <button class="lang-btn" id="lang-btn" onclick="toggleLang()">🌐 中文 / EN</button>
+    </div>
+  </div>
+
+  <div class="tab-bar">
+    <button class="tab-btn active" id="tab-live" onclick="switchTab('live')">🟢 Live Optimization Runs</button>
+    <button class="tab-btn" id="tab-hist" onclick="switchTab('hist')">📊 Technical Report Benchmarks</button>
+  </div>
+
+  <div class="kpi-strip" id="kpi-strip"></div>
+
+  <div id="live-section">
+    <div class="cluster-pills" id="cluster-pills"></div>
+    <div id="clusters-container"></div>
+  </div>
+
+  <div id="hist-section" style="display:none;">
+    <div class="cluster-card">
+      <div class="c-head">
+        <div>
+          <div class="c-title" id="rep-title">Verified Multi-Cluster Results from the RedRSI-Serve Technical Report</div>
+          <div class="c-meta" id="rep-sub">100% crash-free execution with end-to-end lossless numerical fidelity across NVIDIA GPUs and Huawei Ascend NPUs</div>
+        </div>
+      </div>
+      <div class="table-box" id="hist-table-wrap"></div>
+    </div>
+  </div>
+
+<script>
+const urlLang = new URLSearchParams(window.location.search).get('lang');
+let lang = urlLang || localStorage.getItem('redrsi_lang') || '__DEFAULT_LANG__';
+if (lang !== 'zh' && lang !== 'en') lang = 'en';
+let currentTab = 'live';
+let selectedCluster = 'all';
+let latestData = null;
+
+const T = {
+  en: {
+    hdrTitle: "RedRSI-Serve Live Observatory",
+    hdrSub: "Trustworthy, Self-Evolving Multi-Agent RSI System for LLM Inference Serving (SGLang · vLLM · vLLM-Ascend)",
+    langBtn: "🌐 切换中文",
+    tabLive: "🟢 Live Optimization Runs",
+    tabHist: "📊 Technical Report Benchmarks",
+    repTitle: "Verified Multi-Cluster Results from the RedRSI-Serve Technical Report",
+    repSub: "100% crash-free execution with end-to-end lossless numerical fidelity across NVIDIA GPUs and Huawei Ascend NPUs",
+    kpiRuns: "Active / Total Runs",
+    kpiDevs: "accelerators",
+    kpiSub1: "Zero-trust sandbox & 3-tier hot-swap",
+    kpiPeak: "Live Peak Lossless Speedup",
+    kpiReportPeak: "Report long-horizon ceiling",
+    kpiAgents: "Active Specialist Agents",
+    kpiSub3: "Concurrent CPU synthesis + SJF dispatch",
+    kpiBusy: "Eval Duty Cycle (Dev. Busy)",
+    kpiInstant: "Live SM/AICore",
+    kpiSub4: "Eliminates sequential waiting bubbles",
+    allRuns: "All Runs",
+    emptyTitle: "No active local run found in ./runs yet.",
+    emptyCmd: "Launch an optimization run or preview with 0-GPU demo: ",
+    hwLbl: "Hardware",
+    modelLbl: "Model",
+    elapsedLbl: "Elapsed",
+    stopLbl: "Stop reason",
+    m1Title: "Lossless Throughput & Speedup",
+    solLbl: "Roofline SOL",
+    baseLbl: "Baseline",
+    ceilLbl: "SOL Ceiling",
+    m2Title: "Accelerator Occupancy & Task Scheduler",
+    memLbl: "Memory",
+    hwUtil: "Device Util",
+    evalDuty: "Eval Duty",
+    lockBusy: "Evaluating",
+    lockIdle: "Idle — ReadyQ depth",
+    m3Title: "RSI-Adapted Engine & Self-Evolution",
+    deadSym: "Dead-Symbol Blacklist",
+    accWord: "Accepted",
+    rejWord: "Filtered / Reverted",
+    medEval: "Median Hot-Eval",
+    noReady: "Queue Bubble",
+    roleEv: "Role Adaptation",
+    m4Title: "Monotonic Speedup Trajectory",
+    m4Sub: "E2E Lossless Gate",
+    calib: "Calibrating baseline...",
+    agSection: "Adaptive Multi-Agent Workflow Pool",
+    activeWord: "active",
+    stGpu: "⚡ GPU EVAL",
+    stQ: "⏳ SJF QUEUED",
+    stWork: "● THINKING",
+    stIdle: "○ STANDBY",
+    accShort: "Accepted",
+    rejShort: "Reverted",
+    accTblTitle: "✅ Accepted Lossless Optimizations (E2E Fidelity Passed)",
+    rejTblTitle: "🛡️ Zero-Trust Blocked / Auto-Reverted Trials & Live Log",
+    thRole: "Specialist",
+    thTier: "Tier / Eval Time",
+    thTps: "Throughput (Gain)",
+    thScope: "Target Engine Scope",
+    thTime: "Time",
+    thReason: "Rollback / Block Reason",
+    noAcc: "No accepted commit yet — searching...",
+    noRej: "No reverted trials.",
+    rCluster: "Cluster",
+    rModel: "Model",
+    rEngine: "Base-Engine",
+    rRegime: "Workload Regime",
+    rBase: "Baseline",
+    rBest: "RedRSI-Serve",
+    rSpeedup: "Lossless Speedup",
+    rEval: "Median Hot-Eval",
+    rBusy: "Dev. Busy",
+    rFid: "E2E Fidelity",
+    stRun: "RUNNING",
+    stDone: "COMPLETED",
+    stConv: "CONVERGED",
+    pollPrefix: "Poll"
+  },
+  zh: {
+    hdrTitle: "RedRSI-Serve 实时多智能体观测台",
+    hdrSub: "面向大模型推理服务的可信、高效率、内外双环自进化多智能体系统 (SGLang · vLLM · vLLM-Ascend)",
+    langBtn: "🌐 Switch to EN",
+    tabLive: "🟢 实时优化任务监控",
+    tabHist: "📊 技术报告基准结果",
+    repTitle: "《RedRSI-Serve》技术报告多集群实测基准总览",
+    repSub: "横跨异构 NVIDIA GPU 与昇腾 NPU 集群，100% 零崩溃完赛并严格满足端到端数值无损门禁",
+    kpiRuns: "活跃 / 总任务数",
+    kpiDevs: "张加速卡",
+    kpiSub1: "引擎内零信任沙箱 + 三层热验证",
+    kpiPeak: "当前实时最高无损加速比",
+    kpiReportPeak: "报告长程从零起优上限",
+    kpiAgents: "活跃专家智能体 / 总在役",
+    kpiSub3: "CPU 并发推理合成 + 验证任务调度",
+    kpiBusy: "设备评测忙占比 (Dev. Busy)",
+    kpiInstant: "实时硬件算力",
+    kpiSub4: "消除串行推理-评测双向等待气泡",
+    allRuns: "全部任务",
+    emptyTitle: "当前 ./runs 目录下暂无正在运行的优化任务。",
+    emptyCmd: "一键启动真实优化，或运行零 GPU 交互演示：",
+    hwLbl: "硬件拓扑",
+    modelLbl: "模型",
+    elapsedLbl: "已运行",
+    stopLbl: "停止原因",
+    m1Title: "无损吞吐与加速比",
+    solLbl: "Roofline 达成率",
+    baseLbl: "初始基线",
+    ceilLbl: "理论上限",
+    m2Title: "加速卡利用率与验证任务调度",
+    memLbl: "显存",
+    hwUtil: "硬件利用率",
+    evalDuty: "评测占卡率",
+    lockBusy: "独占评测中",
+    lockIdle: "空闲待命 — 就绪队列",
+    m3Title: "RSI 定制引擎与自进化状态",
+    deadSym: "死符号黑名单",
+    accWord: "已采纳",
+    rejWord: "拦截 / 回滚",
+    medEval: "热评测中位耗时",
+    noReady: "空等气泡",
+    roleEv: "角色动态增删",
+    m4Title: "严格单调加速跃迁曲线",
+    m4Sub: "端到端无损门控",
+    calib: "正在锁定初始基线...",
+    agSection: "自适应多智能体工作流池",
+    activeWord: "活跃",
+    stGpu: "⚡ 占卡评测",
+    stQ: "⏳ 队列待测",
+    stWork: "● 思考合成中",
+    stIdle: "○ 待命",
+    accShort: "采纳",
+    rejShort: "回滚",
+    accTblTitle: "✅ 已采纳无损优化提交 (端到端数值无损验证通过)",
+    rejTblTitle: "🛡️ 零信任拦截 / 自动回滚记录 & 实时日志",
+    thRole: "专家角色",
+    thTier: "层级 / 耗时",
+    thTps: "吞吐 (净收益)",
+    thScope: "引擎修改范围",
+    thTime: "耗时",
+    thReason: "拦截 / 自动回滚原因",
+    noAcc: "尚无采纳记录，正在并发探索中...",
+    noRej: "暂无拦截或回滚记录",
+    rCluster: "集群硬件",
+    rModel: "评测模型",
+    rEngine: "基础引擎 (Base-Engine)",
+    rRegime: "负载场景",
+    rBase: "初始基线",
+    rBest: "RedRSI-Serve",
+    rSpeedup: "无损加速比",
+    rEval: "热评测中位耗时",
+    rBusy: "设备忙占比",
+    rFid: "端到端精度门禁",
+    stRun: "运行中",
+    stDone: "预算完成",
+    stConv: "搜索收敛",
+    pollPrefix: "轮询"
+  }
+};
+
+function toggleLang() {
+  lang = (lang === 'en') ? 'zh' : 'en';
+  localStorage.setItem('redrsi_lang', lang);
+  applyStaticI18n();
+  if (latestData) renderAll(latestData);
+}
+
+function applyStaticI18n() {
+  const t = T[lang];
+  document.documentElement.lang = (lang === 'zh') ? 'zh-CN' : 'en';
+  document.getElementById('hdr-title').textContent = t.hdrTitle;
+  document.getElementById('hdr-sub').textContent = t.hdrSub;
+  document.getElementById('lang-btn').textContent = t.langBtn;
+  document.getElementById('tab-live').textContent = t.tabLive;
+  document.getElementById('tab-hist').textContent = t.tabHist;
+  document.getElementById('rep-title').textContent = t.repTitle;
+  document.getElementById('rep-sub').textContent = t.repSub;
+}
+
+function switchTab(tab) {
+  currentTab = tab;
+  document.getElementById('tab-live').classList.toggle('active', tab === 'live');
+  document.getElementById('tab-hist').classList.toggle('active', tab === 'hist');
+  document.getElementById('live-section').style.display = tab === 'live' ? 'block' : 'none';
+  document.getElementById('hist-section').style.display = tab === 'hist' ? 'block' : 'none';
+}
+
+function selectCluster(cid) {
+  selectedCluster = cid;
+  if (latestData) renderAll(latestData);
+}
+
+function fmtSec(s) {
+  if (s === null || s === undefined || isNaN(s)) return '—';
+  return s < 60 ? s.toFixed(1) + 's' : (s / 60).toFixed(1) + 'm';
+}
+
+function buildStepSvgChart(traj) {
+  const t = T[lang];
+  if (!traj || traj.length === 0) {
+    return `<div style="color:#64748b;font-size:12px;padding:18px 0;">${t.calib}</div>`;
+  }
+  const w = 360, h = 92, padL = 44, padR = 12, padT = 12, padB = 20;
+  const vals = traj.map(p => p.tok_s);
+  const minV = Math.min(...vals) * 0.94;
+  const maxV = Math.max(...vals) * 1.06;
+  const maxT = Math.max(1.0, ...traj.map(p => p.t_min));
+  const xOf = (tm) => padL + (tm / maxT) * (w - padL - padR);
+  const yOf = (v) => h - padB - ((v - minV) / Math.max(1e-6, maxV - minV)) * (h - padT - padB);
+
+  // Build orthogonal step polyline (strictly monotonically non-decreasing)
+  let stepPts = [];
+  for (let i = 0; i < traj.length; i++) {
+    const x = xOf(traj[i].t_min).toFixed(1);
+    const y = yOf(traj[i].tok_s).toFixed(1);
+    if (i > 0) {
+      stepPts.push(`${x},${yOf(traj[i-1].tok_s).toFixed(1)}`);
+    }
+    stepPts.push(`${x},${y}`);
+  }
+  let circles = traj.map((p, idx) =>
+    `<circle cx="${xOf(p.t_min).toFixed(1)}" cy="${yOf(p.tok_s).toFixed(1)}" r="${idx===traj.length-1?4.3:3.1}" fill="${idx===0?'#94a3b8':'#14b8a6'}"><title>${p.label}: ${p.tok_s} @ ${p.t_min}m</title></circle>`
+  ).join('');
+  return `
+    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:92px;overflow:visible;">
+      <line x1="${padL}" y1="${h-padB}" x2="${w-padR}" y2="${h-padB}" stroke="#28395c" stroke-width="1"/>
+      <text x="2" y="${padT+6}" fill="#95a7c9" font-size="10">${Math.round(maxV)}</text>
+      <text x="2" y="${h-padB}" fill="#95a7c9" font-size="10">${Math.round(minV)}</text>
+      <polyline fill="none" stroke="#14b8a6" stroke-width="2.5" points="${stepPts.join(' ')}"/>
+      ${circles}
+      <text x="${w-padR}" y="${h-4}" fill="#95a7c9" font-size="10" text-anchor="end">${maxT.toFixed(1)} min</text>
+    </svg>`;
+}
+
+function renderAll(data) {
+  latestData = data;
+  const t = T[lang];
+  const s = data.summary || {};
+  const llm = s.llm_backend || {};
+  document.getElementById('llm-pill').textContent =
+    `LLM: ${llm.model || 'OpenAI-Compatible'} (${llm.running_reqs ?? 0} reqs)`;
+  document.getElementById('last-sync').textContent = `${t.pollPrefix} #${data.poll_count}`;
+
+  document.getElementById('kpi-strip').innerHTML = `
+    <div class="kpi-card">
+      <div class="kpi-label">${t.kpiRuns}</div>
+      <div class="kpi-val">${s.active_clusters} / ${s.total_clusters} <span style="font-size:14px;color:#95a7c9;">(${s.total_accelerators || 0} ${t.kpiDevs})</span></div>
+      <div class="kpi-sub">${t.kpiSub1}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">${t.kpiPeak}</div>
+      <div class="kpi-val" style="color:#34d399;">${(s.peak_live_mult || 1).toFixed(2)}× <span style="font-size:14px;">(+${(((s.peak_live_mult||1)-1)*100).toFixed(1)}%)</span></div>
+      <div class="kpi-sub">${t.kpiReportPeak}: ${(s.peak_report_mult || 19.2).toFixed(1)}×</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">${t.kpiAgents}</div>
+      <div class="kpi-val" style="color:#60a5fa;">${s.working_agents} <span style="font-size:15px;color:#95a7c9;">/ ${s.total_agents}</span></div>
+      <div class="kpi-sub">${t.kpiSub3}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">${t.kpiBusy}</div>
+      <div class="kpi-val" style="color:#fbbf24;">${s.avg_sched_util_pct ?? 0}% <span style="font-size:14px;color:#93c5fd;">(${t.kpiInstant} ${s.avg_hw_util_pct}%)</span></div>
+      <div class="kpi-sub">${t.kpiSub4}</div>
+    </div>
+  `;
+
+  if (!data.clusters || data.clusters.length === 0) {
+    document.getElementById('cluster-pills').innerHTML = '';
+    document.getElementById('clusters-container').innerHTML = `
+      <div class="empty-box">
+        <p style="font-size:15px;font-weight:700;color:#e8eefc;margin-bottom:10px;">${t.emptyTitle}</p>
+        <p>${t.emptyCmd} <code>./redrsi-serve demo</code> &nbsp;or&nbsp; <code>./redrsi-serve start --model /path/to/model</code></p>
+      </div>`;
+  } else {
+    const pills = [`<div class="pill ${selectedCluster==='all'?'active':''}" onclick="selectCluster('all')">${t.allRuns} (${data.clusters.length})</div>`];
+    for (const c of data.clusters) {
+      const mStr = c.baseline_tok_s > 0 ? `${c.speedup_mult.toFixed(2)}×` : c.status;
+      pills.push(`<div class="pill ${selectedCluster===c.id?'active':''}" onclick="selectCluster('${c.id}')">${c.label} <span class="mult-tag">${mStr}</span></div>`);
+    }
+    document.getElementById('cluster-pills').innerHTML = pills.join('');
+    const shown = selectedCluster === 'all' ? data.clusters : data.clusters.filter(c => c.id === selectedCluster);
+    document.getElementById('clusters-container').innerHTML = shown.map(renderClusterCard).join('');
+  }
+
+  const hRows = (data.report_benchmarks || []).map(h => `
+    <tr>
+      <td><b>${h.cluster}</b></td>
+      <td>${h.model}</td>
+      <td><span class="badge b-eng">${h.engine}</span></td>
+      <td>${h.regime}</td>
+      <td>${h.base}</td>
+      <td><b>${h.best}</b></td>
+      <td style="color:#34d399;font-weight:800;">${h.mult.toFixed(2)}×</td>
+      <td>${h.eval_s}s</td>
+      <td>${h.busy_pct}%</td>
+      <td style="color:#5eead4;font-weight:600;">${h.fidelity}</td>
+    </tr>
+  `).join('');
+  document.getElementById('hist-table-wrap').innerHTML = `
+    <table>
+      <thead><tr><th>${t.rCluster}</th><th>${t.rModel}</th><th>${t.rEngine}</th><th>${t.rRegime}</th><th>${t.rBase}</th><th>${t.rBest}</th><th>${t.rSpeedup}</th><th>${t.rEval}</th><th>${t.rBusy}</th><th>${t.rFid}</th></tr></thead>
+      <tbody>${hRows}</tbody>
+    </table>`;
+}
+
+function renderClusterCard(c) {
+  const t = T[lang];
+  const isDone = c.status === 'stopped_manual' && (c.stop_reason || '').includes('max_minutes');
+  const isConv = c.status === 'stopped_converged' || c.status === 'stopped_roofline';
+  const stClass = c.status === 'running' ? 'b-run' : ((isDone || isConv) ? 'b-init' : 'b-stop');
+  const stDisplay = c.status === 'running' ? t.stRun : (isDone ? t.stDone : (isConv ? t.stConv : c.status.toUpperCase()));
+  const hw = c.hw || {};
+  const hwPct = hw.avg_util_pct ?? 0;
+  const memStr = hw.mem_total_gb ? `${hw.mem_used_gb} / ${hw.mem_total_gb} GB` : '—';
+  const devChips = (hw.devices || []).map(d =>
+    `<span class="gpu-chip ${d.util >= 25 ? 'hot' : ''}">#${d.id}: ${Math.round(d.util)}% · ${Math.round(d.mem_used_mb/1024)}G</span>`
+  ).join('');
+
+  const lock = c.gpu_lock || {};
+  const lockDesc = lock.locked
+    ? `<span style="color:#c4b5fd;font-weight:700;">⚡ ${t.lockBusy}: ${lock.holder} [${lock.stage}]</span>`
+    : `<span style="color:#94a3b8;">${t.lockIdle}: ${c.ready_q_depth}</span>`;
+
+  const agHtml = (c.agents || []).map(ag => {
+    const stLabel = ag.state === 'gpu_eval' ? t.stGpu : (ag.state === 'queued' ? t.stQ : (ag.state === 'working' ? t.stWork : t.stIdle));
+    return `
+      <div class="ag-card ${ag.state}">
+        <div class="ag-top">
+          <span class="ag-role">${ag.role}</span>
+          <span class="ag-state st-${ag.state}">${stLabel}</span>
+        </div>
+        <div class="ag-stage">[${ag.stage}]</div>
+        <div class="ag-detail">${ag.detail || '—'}</div>
+        <div class="ag-foot">
+          <span>${t.accShort} <b>${ag.accepts}</b> / ${t.rejShort} ${ag.rejects}</span>
+          <span>Tokens: ${((ag.prompt_tokens + ag.completion_tokens)/1000).toFixed(1)}k</span>
+        </div>
+      </div>`;
+  }).join('');
+
+  const accRows = (c.accepted_commits || []).slice().reverse().map(a => `
+    <tr>
+      <td><b>#${a.seq_id}</b></td>
+      <td><span class="badge b-eng">${a.role}</span></td>
+      <td>${a.mode} (${fmtSec(a.gpu_eval_sec)})</td>
+      <td><b>${Number(a.after_tok_s).toFixed(1)}</b> <span style="color:#34d399;">(+${Number(a.speedup_pct).toFixed(2)}%)</span></td>
+      <td style="color:#cbd5e1;">${a.scope}</td>
+    </tr>
+  `).join('') || `<tr><td colspan="5" style="color:#64748b;">${t.noAcc}</td></tr>`;
+
+  const rejRows = (c.recent_rejects || []).slice().reverse().map(r => `
+    <tr>
+      <td>#${r.seq_id ?? '—'}</td>
+      <td>${r.role}</td>
+      <td>${fmtSec(r.gpu_eval_sec)}</td>
+      <td style="color:#fca5a5;">${r.reason}</td>
+    </tr>
+  `).join('') || `<tr><td colspan="4" style="color:#64748b;">${t.noRej}</td></tr>`;
+
+  const wf = c.workflow_evolution || {};
+  const fleetEv = (wf.fleet_events || []).map(e => {
+    if (Array.isArray(e)) return `${e[0]}:${e[1]}`;
+    if (e && typeof e === 'object') return `${e.op || ''}:${e.role || e.agent_id || ''}`;
+    return String(e);
+  }).join(' | ');
+
+  return `
+    <div class="cluster-card">
+      <div class="c-head">
+        <div>
+          <div class="c-title">
+            <span>${c.label}</span>
+            <span class="badge ${stClass}">${stDisplay}</span>
+            <span class="badge b-eng">${c.engine}</span>
+            <span class="badge" style="background:rgba(20,184,166,0.16);color:#5eead4;border:1px solid rgba(20,184,166,0.35);">Gen ${wf.generation} · ${wf.mode}</span>
+          </div>
+          <div class="c-meta">${t.hwLbl}: ${c.card} · ${t.modelLbl}: ${c.model} · ${t.elapsedLbl}: ${fmtSec(c.wall_sec)} · Dir: <span style="font-family:monospace;">${c.run_dir}</span>${c.stop_reason ? ` · <span style="color:#fbbf24;">${t.stopLbl}: ${c.stop_reason}</span>` : ''}</div>
+        </div>
+      </div>
+
+      <div class="metrics-row">
+        <div class="m-box">
+          <div class="m-title"><span>${t.m1Title}</span><span>${t.solLbl} ${c.sol_pct}%</span></div>
+          <div class="m-big">
+            <span>${c.best_tok_s > 0 ? c.best_tok_s.toFixed(1) : '—'} <small style="font-size:12px;color:#95a7c9;">tok/s</small></span>
+            ${c.baseline_tok_s > 0 ? `<span class="gain-pos">${c.speedup_mult.toFixed(2)}× (+${c.gain_pct.toFixed(1)}%)</span>` : ''}
+          </div>
+          <div style="font-size:11.5px;color:#95a7c9;margin-top:4px;">${t.baseLbl}: ${c.baseline_tok_s > 0 ? c.baseline_tok_s.toFixed(1) + ' tok/s' : '—'} · ${t.ceilLbl}: ${c.sol_tok_s || '—'} tok/s</div>
+          <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, c.sol_pct || 10)}%;background:linear-gradient(90deg,#3b82f6,#14b8a6);"></div></div>
+        </div>
+
+        <div class="m-box">
+          <div class="m-title"><span>${t.m2Title}</span><span>${t.memLbl}: ${memStr}</span></div>
+          <div class="m-big">
+            <span style="color:#fbbf24;">${hwPct}% <small style="font-size:12px;color:#95a7c9;">${t.hwUtil}</small></span>
+            <span style="font-size:14px;color:#93c5fd;">${t.evalDuty} ${c.sched_busy_pct}%</span>
+          </div>
+          <div style="font-size:11.5px;margin-top:4px;">${lockDesc}</div>
+          <div class="gpu-strip">${devChips}</div>
+        </div>
+
+        <div class="m-box">
+          <div class="m-title"><span>${t.m3Title}</span><span>${t.deadSym}: ${wf.dead_symbols_count}</span></div>
+          <div class="m-big">
+            <span>${c.accepted_count} <small style="font-size:12px;color:#34d399;">${t.accWord}</small> / ${c.rejected_count} <small style="font-size:12px;color:#95a7c9;">${t.rejWord}</small></span>
+          </div>
+          <div style="font-size:11.5px;color:#95a7c9;margin-top:4px;">${t.medEval}: <b style="color:#fff;">${c.median_hot_eval_s ? c.median_hot_eval_s + 's' : '—'}</b> · ${t.noReady}: ${fmtSec(c.no_ready_sec)}</div>
+          ${fleetEv ? `<div style="font-size:11px;color:#5eead4;margin-top:5px;">${t.roleEv}: ${fleetEv}</div>` : ''}
+        </div>
+
+        <div class="m-box">
+          <div class="m-title"><span>${t.m4Title}</span><span>${t.m4Sub}</span></div>
+          ${buildStepSvgChart(c.trajectory)}
+        </div>
+      </div>
+
+      <div class="section-h">
+        <span>🤖 ${t.agSection} (${c.working_agents} ${t.activeWord} / ${c.total_agents})</span>
+      </div>
+      <div class="agents-grid">${agHtml}</div>
+
+      <div class="split-2">
+        <div class="table-box">
+          <div style="font-weight:700;font-size:12.5px;margin-bottom:6px;color:#34d399;">${t.accTblTitle}</div>
+          <table>
+            <thead><tr><th>#</th><th>${t.thRole}</th><th>${t.thTier}</th><th>${t.thTps}</th><th>${t.thScope}</th></tr></thead>
+            <tbody>${accRows}</tbody>
+          </table>
+        </div>
+        <div class="table-box">
+          <div style="font-weight:700;font-size:12.5px;margin-bottom:6px;color:#fca5a5;">${t.rejTblTitle}</div>
+          <table>
+            <thead><tr><th>#</th><th>${t.thRole}</th><th>${t.thTime}</th><th>${t.thReason}</th></tr></thead>
+            <tbody>${rejRows}</tbody>
+          </table>
+          ${(c.log_tail && c.log_tail.length) ? `<div class="log-box">${c.log_tail.map(l => l.replace(/</g,'&lt;')).join('<br>')}</div>` : ''}
+        </div>
+      </div>
+    </div>`;
+}
+
+async function poll() {
+  try {
+    const r = await fetch('/api/status', {cache: 'no-store'});
+    if (r.ok) {
+      const data = await r.json();
+      renderAll(data);
+    }
+  } catch (e) {}
+}
+applyStaticI18n();
+poll();
+setInterval(poll, 2500);
+</script>
+</body>
+</html>

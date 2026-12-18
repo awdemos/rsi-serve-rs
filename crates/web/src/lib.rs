@@ -26,6 +26,15 @@
 //! - **Served-body cap (T2)**: [`MAX_SERVED_BODY`] (8 MiB) bounds every
 //!   served response; the board file is read stat+take-capped (M2-B T1
 //!   `111e059` pattern) and refused — never truncated — past the cap.
+//! - **Sandboxed rendering (T3)**: the vendored upstream observatory
+//!   template ([`observatory::TEMPLATE`], byte-pinned) is served at `/`
+//!   with zero server-side substitution; board/KB/engine strings reach the
+//!   browser only as escaped JSON from the API, and the page carries a
+//!   strict CSP that allows exactly the template's own inline script via a
+//!   pinned sha256 hash (no `'unsafe-inline'` in `script-src`). See the
+//!   [`observatory`] module docs for the full ruling.
+
+pub mod observatory;
 
 mod board;
 mod config;
@@ -43,6 +52,9 @@ pub enum WebError {
     Config(ConfigError),
     /// A non-loopback bind address was requested; refused, never bound.
     NonLoopbackBind(String),
+    /// The vendored observatory template drifted from the audited shape
+    /// (its script block could not be hash-pinned); refused before bind.
+    Template(observatory::TemplateShape),
     /// Socket/serve I/O failure.
     Io(std::io::Error),
 }
@@ -54,6 +66,7 @@ impl std::fmt::Display for WebError {
             WebError::NonLoopbackBind(addr) => {
                 write!(f, "refusing non-loopback bind {addr:?}")
             }
+            WebError::Template(e) => write!(f, "observatory template: {e}"),
             WebError::Io(e) => write!(f, "web io: {e}"),
         }
     }

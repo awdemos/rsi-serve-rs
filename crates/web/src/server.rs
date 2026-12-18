@@ -7,7 +7,9 @@
 //! (typed refusal otherwise), bearer-token auth with constant-time compare,
 //! loopback-only Host/Origin (DNS-rebinding defense), capped bodies, and
 //! fixed-string error bodies. The read-only board JSON API (`/api/board`)
-//! lands in T2 (see `board.rs`); the vendored observatory template in T3.
+//! is T2 (see `board.rs`); T3 vendors the observatory template at `/`
+//! (see `observatory.rs`) and aliases the template's verbatim fetch URL
+//! `/api/status` to the same board handler.
 
 use std::future::Future;
 use std::net::TcpListener;
@@ -33,9 +35,10 @@ pub const MAX_REQUEST_BODY: u64 = 1 << 20;
 /// board larger than it.
 pub const MAX_SERVED_BODY: u64 = 8 << 20;
 
-/// Minimal CSP baseline. T3 serves the vendored observatory template and
-/// tightens this to whatever that template actually needs (`script-src`
-/// etc.) — nothing looser than this lands before then.
+/// Minimal CSP baseline for every route except the observatory page. T3
+/// serves the vendored template at `/` with a deliberate page CSP
+/// (`observatory::page_csp`, hash-pinned script) — the only widening, and
+/// `script-src` there is still hash-only (no `'unsafe-inline'`).
 pub(crate) const CSP: &str = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'";
 
 const BODY_UNAUTHORIZED: &str = r#"{"error":"unauthorized"}"#;
@@ -294,6 +297,11 @@ where
 {
     // Re-validate even for directly-constructed configs (pub fields).
     config.validate()?;
+    // Fail-closed template audit BEFORE any socket: the page CSP pins the
+    // vendored template's script block by hash, and a template that drifted
+    // from the audited shape (edited vendored copy, multiple/attributed
+    // script tags) must never be served with a stale or missing pin.
+    let page_csp = crate::observatory::page_csp().map_err(WebError::Template)?;
     let listener = bind_listener(&format!("127.0.0.1:{}", config.port))?;
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
@@ -304,18 +312,34 @@ where
     // T2 board API: GET only; every other method is a fixed 405 (no write
     // endpoints exist — upstream's dashboard is read-only too). The board
     // path is captured per-request (axum 0.8 serves `Router<()>` only; see
-    // `board::board` docs).
+    // `board::board` docs). `/api/status` is the same handler under the
+    // template's verbatim fetch URL (T3: observatory.html:605); upstream
+    // also served `/api/state` (web_dashboard.py:547) — deliberately not
+    // added (nothing in the port fetches it; minimal surface, T2 deviation
+    // stands).
     let board_path = config.board_path.clone();
+    let board_route = || {
+        let board_path = board_path.clone();
+        get(move || {
+            let board_path = board_path.clone();
+            async move { crate::board::board(board_path).await }
+        })
+        .fallback(crate::board::method_not_allowed)
+    };
     let app = Router::new()
         .route("/healthz", get(health))
+        // T3: the vendored template, byte-identical, zero server-side
+        // substitution; page CSP derived above (hash-pinned script).
         .route(
-            "/api/board",
+            "/",
             get(move || {
-                let board_path = board_path.clone();
-                async move { crate::board::board(board_path).await }
+                let csp = page_csp.clone();
+                async move { crate::observatory::page(csp).await }
             })
             .fallback(crate::board::method_not_allowed),
         )
+        .route("/api/board", board_route())
+        .route("/api/status", board_route())
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(state, guard_impl));
 
