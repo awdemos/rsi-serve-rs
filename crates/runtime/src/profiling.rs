@@ -1206,3 +1206,159 @@ pub fn run_profile_pulse(
     outcome.wall_sec = py_round(clock.now_secs() - started, 3);
     Ok(outcome)
 }
+
+// ---------------------------------------------------------------------------
+// Hotspot demand fallback chains — §6.3-5 (upstream
+// workflow_evolution.py:340-341, inside `compute_bottleneck_role_demand`'s
+// `for h in hotspots[:12]` loop at :339):
+//
+//     kname = str(h.get("name") or h.get("kernel") or "").lower()
+//     share = float(h.get("share_pct") or h.get("cuda_time_pct")
+//                   or h.get("device_time_pct") or 5.0)
+//
+// Upstream hotspots are raw dicts end-to-end (board.py:185-186 folds
+// `profiler_report["hotspots"]` into the board untouched), so the `name` and
+// `cuda_time_pct`/`device_time_pct` tiers survive to demand scoring. The
+// Rust typed boundary (`rsi_board::Hotspot { kernel, share_pct, self_ms }`)
+// cannot express them, which is why §6.3-5 kept the chains "existing but
+// unable to fire" (PORT_MAP §6.3-5). These raw-JSON functions are the
+// consumption-side parity: when the live profiler fold lands (T11 wiring
+// point — upstream board.py:185-186), each row must pass through them
+// before it becomes a typed `Hotspot`, so `autoscale.rs`'s typed demand
+// scoring (`kname`/`share` at :773-774) sees upstream-resolved values.
+//
+// Python `or` truthiness over JSON values: null/missing, `false`, numeric 0
+// (incl. -0.0), and "" are falsy; every other value (non-empty strings
+// incl. " "/"0", non-zero numbers, `true`, non-empty arrays/objects) is
+// truthy and wins the chain.
+//
+// Pinned deviations (skip-don't-abort precedent: this module's `dur`
+// handling, module header):
+// - unparseable strings/containers in the share chain fall through to the
+//   next tier (upstream `float()` raises ValueError/TypeError mid-fold);
+// - digit underscores are rejected (Python `float("1_0") == 10.0`);
+// - array/object `name` values render as serde compact JSON (upstream
+//   `str()` emits a Python repr);
+// - a non-object hotspot yields ""/5.0 (upstream `.get` raises
+//   AttributeError).
+// ---------------------------------------------------------------------------
+
+/// Python truthiness for the `or` chains (:340-341).
+fn json_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// CPython `str(x)` parity for the values an `or` chain can yield (a truthy
+/// `False` never reaches here, but `str(False) == "False"` for completeness).
+fn py_str_of(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => {
+            if *b {
+                "True".to_string()
+            } else {
+                "False".to_string()
+            }
+        }
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                format!("{i}")
+            } else if let Some(u) = n.as_u64() {
+                format!("{u}")
+            } else {
+                py_float_str(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        // Deviation: upstream would emit a Python repr (single quotes,
+        // space after comma); serde compact JSON is the pinned stand-in.
+        other => other.to_string(),
+    }
+}
+
+/// CPython `repr(float)` parity — shortest round-trip, ".0" on integral
+/// values, exponent notation below 1e-4 and at/above 1e16 with a signed
+/// two-digit exponent (`1e+16`, `1.5e-05`). NaN/inf: JSON cannot carry
+/// them natively; the spellings are here for completeness.
+fn py_float_str(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".to_string();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 {
+            "inf".to_string()
+        } else {
+            "-inf".to_string()
+        };
+    }
+    let abs = x.abs();
+    if abs != 0.0 && (abs < 1e-4 || abs >= 1e16) {
+        // Rust `{:e}` gives "1e16" / "1.5e-5"; Python wants "1e+16" /
+        // "1.5e-05" (signed exponent, at least two digits).
+        let exp_form = format!("{x:e}");
+        let (mant, exp) = exp_form.split_once('e').expect("exponent form");
+        let (sign, digits) = match exp.strip_prefix('-') {
+            Some(d) => ("-", d),
+            None => ("+", exp),
+        };
+        format!(
+            "{mant}e{sign}{:02}",
+            digits.parse::<i32>().expect("exp digits")
+        )
+    } else {
+        let plain = format!("{x}");
+        if plain.contains('.') {
+            plain
+        } else {
+            format!("{plain}.0")
+        }
+    }
+}
+
+/// `float(x)` parity for the share chain: numbers pass through, booleans
+/// coerce (`True` → 1.0), strings trim-then-parse (Python `float()` accepts
+/// surrounding whitespace, signs, exponent notation, `inf`/`nan`); anything
+/// unparseable yields `None` so the caller falls through (deviation:
+/// upstream raises).
+fn py_float_of(v: &Value) -> Option<f64> {
+    match v {
+        Value::Number(n) => Some(n.as_f64().unwrap_or(0.0)),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+/// Upstream `str(h.get("name") or h.get("kernel") or "").lower()`
+/// (workflow_evolution.py:340).
+pub fn hotspot_demand_name(hotspot: &Value) -> String {
+    let first = ["name", "kernel"]
+        .iter()
+        .filter_map(|k| hotspot.get(*k))
+        .find(|v| json_truthy(v));
+    match first {
+        Some(v) => py_str_of(v).to_lowercase(),
+        None => String::new(),
+    }
+}
+
+/// Upstream `float(h.get("share_pct") or h.get("cuda_time_pct")
+/// or h.get("device_time_pct") or 5.0)` (workflow_evolution.py:341).
+pub fn hotspot_demand_share(hotspot: &Value) -> f64 {
+    for key in ["share_pct", "cuda_time_pct", "device_time_pct"] {
+        if let Some(f) = hotspot
+            .get(key)
+            .filter(|v| json_truthy(v))
+            .and_then(py_float_of)
+        {
+            return f;
+        }
+    }
+    5.0
+}
