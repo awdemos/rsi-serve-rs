@@ -537,3 +537,59 @@ fn overrides_merge_last_and_replace_in_place() {
         "replaced key must keep its original slot: {keys:?}"
     );
 }
+
+/// Upstream `tests/test_minimal_baseline_and_priors.py:20-61`
+/// (test_minimal_baseline_sglang_strips_pretuned_flags_and_picks_tp_min +
+/// test_minimal_baseline_vllm_168gb_on_4x96gb_picks_tp2_no_mem_override):
+/// the minimal baseline emits the SMALLEST fitting TP and nothing else —
+/// every pre-tuned flag is stripped (sglang: chunked_prefill_size,
+/// max_prefill_tokens, max_running_requests, cuda_graph_bs,
+/// mem_fraction_static; vllm: gpu_memory_utilization, max_num_seqs,
+/// max_num_batched_tokens, data_parallel_size at dp=1). Exact key sets,
+/// not just spot absences.
+#[test]
+fn minimal_baseline_emits_exact_stripped_key_sets() {
+    // SGLang 29 GiB weights on 8x80 GiB, heads=32: TP=1 fits at 0.72
+    // (29 <= 57.6) — and no pre-tuned flag rides along.
+    let cfg = json!({"num_attention_heads": 32, "max_position_embeddings": 32768});
+    let mut d = der("sglang", &cfg, 8);
+    d.minimal_baseline = true;
+    d.mem_gb = Some(80.0);
+    d.weight_bytes = gb(29);
+    let out = build_default_launch_cfg(&sglang_full_schema(), &d);
+    assert_eq!(get(&out, "tp_size"), Some(&json!(1)));
+    for key in [
+        "chunked_prefill_size",
+        "max_prefill_tokens",
+        "max_running_requests",
+        "cuda_graph_bs",
+        "mem_fraction_static",
+    ] {
+        assert!(
+            get(&out, key).is_none(),
+            "minimal sglang must strip {key}: {out:?}"
+        );
+    }
+
+    // vLLM 168 GiB on 4x96 GiB, heads=24: TP=1 fails the 0.72 gate
+    // (168 > 69.1), TP=2 fits at 0.88 (168 <= 168.96) -> smallest fitting
+    // TP=2, dp=1 (no data_parallel_size key), no memory/seqs overrides.
+    let cfg2 = json!({"num_attention_heads": 24, "max_position_embeddings": 32768});
+    let mut d2 = der("vllm", &cfg2, 4);
+    d2.minimal_baseline = true;
+    d2.mem_gb = Some(96.0);
+    d2.weight_bytes = gb(168);
+    let out2 = build_default_launch_cfg(&vllm_full_schema(), &d2);
+    assert_eq!(get(&out2, "tensor_parallel_size"), Some(&json!(2)));
+    for key in [
+        "gpu_memory_utilization",
+        "max_num_seqs",
+        "max_num_batched_tokens",
+        "data_parallel_size",
+    ] {
+        assert!(
+            get(&out2, key).is_none(),
+            "minimal vllm must strip {key}: {out2:?}"
+        );
+    }
+}
