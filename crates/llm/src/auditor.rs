@@ -36,12 +36,18 @@
 //!
 //! Deviations from upstream (recorded in the task report):
 //! - HttpSeam-style hardening the upstream urllib client lacks: no
-//!   redirects ([`reqwest::redirect::Policy::none`]) and a bounded response
-//!   body ([`MAX_RESPONSE_BYTES`], declared-length pre-check + post-read
-//!   length check). reqwest is built without the `stream` feature (frozen
-//!   workspace deps), so the post-read check enforces the cap after
-//!   buffering; the declared-length pre-check rejects oversized bodies
-//!   before any buffering.
+//!   redirects ([`reqwest::redirect::Policy::none`]) and a response body
+//!   cap enforced at the transport boundary ([`MAX_RESPONSE_BYTES`]):
+//!   a declared-length pre-check refuses oversized bodies before any
+//!   buffering, and the read itself accumulates decoded frames chunk-wise
+//!   with the HttpSeam accumulation guard (`crates/runtime/src/seam.rs`),
+//!   rejecting past the cap WITHOUT draining the rest of the body — so a
+//!   hostile endpoint cannot stream gigabytes (chunked or lying-length)
+//!   into memory. reqwest is built without the `stream` feature (frozen
+//!   workspace deps), but the frame-level `chunk()` API is available
+//!   without it; the same bounded read guards the 200 and the 400-drop
+//!   paths alike (adversarial review M4-delta M1: the 400 `text()` leg
+//!   was previously uncapped).
 //! - the auditor gets its own request loop instead of reusing
 //!   [`crate::client::ReqwestClient`]: the solver client pins
 //!   `max_tokens=8192` / 150s timeout / temperature-at-call-site, while the
@@ -87,10 +93,39 @@ pub const AUDITOR_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_TOKENS_CAP: u64 = 32768;
 /// Response body cap (HttpSeam precedent, `crates/runtime/src/seam.rs`
 /// `MAX_RESPONSE_BYTES`): a 2048-token audit proposal is a few KB; 1 MiB is
-/// generous headroom against a broken/hostile endpoint. Enforced on the
-/// declared `content-length` before buffering AND on the de-chunked body
-/// after (module deviations).
+/// generous headroom against a broken/hostile endpoint. Enforced at the
+/// transport boundary: on the declared `content-length` before buffering,
+/// AND chunk-wise during the read via [`read_body_capped`] (module
+/// deviations) — both the success and the 400-drop paths.
 pub const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+
+/// Bounded body read — the HttpSeam transport-layer pattern
+/// (`crates/runtime/src/seam.rs`: `take(MAX+1)` + per-chunk accumulation
+/// guard `out.len().saturating_add(size) > MAX`) on top of reqwest's frame
+/// API: accumulate decoded frames until the cap and refuse past it WITHOUT
+/// draining the rest of the body (the response is dropped, the peer's
+/// writes stall). Bounds declared, chunked (undeclared), and lying
+/// under-declared lengths alike — the declared-length pre-check at the
+/// call site still refuses the oversized-declared case before any read.
+/// `chunk()` needs no reqwest feature beyond the frozen manifest's.
+async fn read_body_capped(resp: &mut reqwest::Response) -> Result<Vec<u8>, AuditorError> {
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| AuditorError::BadResponse("response body could not be read".to_string()))?
+    {
+        // seam.rs:892 accumulation guard — saturating so a hostile frame
+        // count can never overflow the comparison.
+        if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES as usize {
+            return Err(AuditorError::ResponseTooLarge {
+                cap: MAX_RESPONSE_BYTES,
+            });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
 
 /// Typed auditor failure. No variant carries an env-derived value: HTTP
 /// failures expose status + canonical reason only, transport failures a
@@ -325,6 +360,7 @@ impl Auditor {
                     return Err(AuditorError::Transport(class.to_string()));
                 }
             };
+            let mut resp = resp;
             let status = resp.status();
             // Body cap, declared-length stage: refuse before buffering an
             // oversized (or lyingly huge) body. Redirects never happen
@@ -339,8 +375,19 @@ impl Auditor {
             if status.as_u16() == 400 {
                 // Upstream :152-163 — drop optional params the provider
                 // rejects; anything else raises immediately. The 400 body is
-                // scanned for param names only, never surfaced.
-                let details = resp.text().await.unwrap_or_default();
+                // scanned for param names only, never surfaced — and read
+                // under the SAME bounded read as the success path (M4-delta
+                // M1: the uncapped `text()` here was the OOM vector). A
+                // plain read error degrades to empty details (best-effort
+                // scan parity); an oversized body is the same typed refusal
+                // as the success path, never a param-drop retry.
+                let details = match read_body_capped(&mut resp).await {
+                    Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Err(oversized @ AuditorError::ResponseTooLarge { .. }) => {
+                        return Err(oversized);
+                    }
+                    Err(_) => String::new(),
+                };
                 let obj = payload.as_object_mut().expect("payload is an object");
                 if details.contains("reasoning_effort") && obj.contains_key("reasoning_effort") {
                     obj.remove("reasoning_effort");
@@ -365,16 +412,11 @@ impl Auditor {
                     reason: status.canonical_reason().unwrap_or("error").to_string(),
                 });
             }
-            // Body cap, post-read stage: covers chunked bodies (no declared
-            // length). Buffers first — see module deviations.
-            let raw = resp.bytes().await.map_err(|_| {
-                AuditorError::BadResponse("response body could not be read".to_string())
-            })?;
-            if raw.len() as u64 > MAX_RESPONSE_BYTES {
-                return Err(AuditorError::ResponseTooLarge {
-                    cap: MAX_RESPONSE_BYTES,
-                });
-            }
+            // Body cap, read stage: `read_body_capped` accumulates frames
+            // and refuses past the cap DURING the read (chunked bodies
+            // included), so the buffer here is bounded by construction —
+            // no post-buffer length check needed (module deviations).
+            let raw = read_body_capped(&mut resp).await?;
             let body: Value = serde_json::from_slice(&raw).map_err(|_| {
                 AuditorError::BadResponse("response body was not valid JSON".into())
             })?;

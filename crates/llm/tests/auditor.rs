@@ -690,6 +690,195 @@ async fn oversized_body_is_refused() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// 6b. M4-delta M1 hostile set — a hostile/broken auditor endpoint must never
+// be able to OOM the evolve process. Every vector is refused with the typed
+// cap error AND the client stops reading at the cap (the server-side write
+// stalls near the cap instead of being drained): huge declared length,
+// chunked stream with no declared length, lying small declared length, and
+// the 400-drop path (pre-fix read with an uncapped `resp.text()`).
+// ---------------------------------------------------------------------------
+
+/// Hostile response server: answers `max_requests` connections with the
+/// given status, then streams `total` filler bytes in `chunk`-sized pieces
+/// (`chunked: true` frames them as chunked-encoding; otherwise raw bytes
+/// behind an optional `content-length: declared` header). Records how many
+/// DATA bytes actually made it onto the wire: a bounded client stops reading
+/// at the cap, so the socket fills and the writer stalls/errors and
+/// `written` stays near the cap — an unbounded client drains everything.
+fn spawn_hostile_stream(
+    status: u16,
+    chunked: bool,
+    declared: Option<u64>,
+    total: usize,
+    chunk: usize,
+    max_requests: usize,
+) -> (String, Arc<Mutex<usize>>, Arc<Mutex<usize>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind hostile");
+    let addr = listener.local_addr().expect("hostile addr");
+    let written = Arc::new(Mutex::new(0usize));
+    let accepts = Arc::new(Mutex::new(0usize));
+    let (w, a) = (Arc::clone(&written), Arc::clone(&accepts));
+    let reason = if status == 200 { "OK" } else { "Error" };
+    std::thread::spawn(move || {
+        for _ in 0..max_requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            *a.lock().unwrap() += 1;
+            // A client that stops reading must not wedge the server thread:
+            // blocked writes fail out after the timeout instead of hanging.
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+            let _ = read_request(&mut stream);
+            let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
+            if chunked {
+                head.push_str("transfer-encoding: chunked\r\n");
+            } else if let Some(declared) = declared {
+                head.push_str(&format!("content-length: {declared}\r\n"));
+            }
+            head.push_str("connection: close\r\n\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            let filler = vec![b'x'; chunk.max(1)];
+            let mut sent = 0usize;
+            while sent < total {
+                let n = chunk.min(total - sent);
+                let piece: Vec<u8> = if chunked {
+                    let mut v = format!("{n:x}\r\n").into_bytes();
+                    v.extend_from_slice(&filler[..n]);
+                    v.extend_from_slice(b"\r\n");
+                    v
+                } else {
+                    filler[..n].to_vec()
+                };
+                match stream.write_all(&piece) {
+                    Ok(()) => {
+                        sent += n;
+                        *w.lock().unwrap() = sent;
+                    }
+                    // Client stopped reading / aborted — the bounded read
+                    // worked; stop trying to push more at it.
+                    Err(_) => break,
+                }
+            }
+            if chunked {
+                // Terminal chunk — a well-formed stream even if the client
+                // reads it all (the bounded client never gets this far).
+                let _ = stream.write_all(b"0\r\n\r\n");
+            }
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}/v1"), written, accepts)
+}
+
+/// (a)+(c) vectors: a chunked 200 with no declared length streaming 64 MiB
+/// must be refused typed at the cap WITHOUT draining the body (the pre-fix
+/// `resp.bytes()` buffered all 64 MiB before the post-read check — the OOM
+/// vector). Server-side writes must stall near the cap.
+#[tokio::test]
+async fn hostile_chunked_200_is_refused_at_the_cap_without_draining() {
+    // 128 MiB hostile stream; the bound is 3/4 of total — full draining is
+    // caught with huge margin, while kernel socket-buffer autotuning noise
+    // (tcp_rmem max 32 MiB on this host) can never approach the threshold.
+    const TOTAL: usize = 128 * 1024 * 1024;
+    let (base, written, accepts) = spawn_hostile_stream(200, true, None, TOTAL, 256 * 1024, 2);
+    let auditor = Auditor::from_config(test_config(&base));
+    let err = auditor
+        .audit(AUDITOR_SYSTEM_PROMPT, "t")
+        .await
+        .expect_err("must refuse");
+    assert!(
+        matches!(err, AuditorError::ResponseTooLarge { .. }),
+        "{err:?}"
+    );
+    let got = *written.lock().unwrap();
+    assert!(
+        got < TOTAL * 3 / 4,
+        "bounded read: server writes must stall near the cap, pushed {got} of {TOTAL} bytes"
+    );
+    assert_eq!(*accepts.lock().unwrap(), 1, "no retry after a cap refusal");
+    let s = format!("{err}");
+    assert!(!s.contains("«redacted:sk-…»"), "key must not leak: {s}");
+    assert!(!s.contains(&base), "URL must not leak: {s}");
+}
+
+/// (d) vector: the 400-drop retry path must carry the SAME cap as the
+/// success path (pre-fix: `resp.text()` buffered the entire error body
+/// uncapped). A huge 400 body is refused typed with no param-drop retry.
+#[tokio::test]
+async fn hostile_huge_400_body_is_refused_without_retry() {
+    // (a) 400 with a huge declared length: refused by the pre-buffering
+    // declared-length check (the check precedes the 400 branch).
+    let (base_a, written_a, accepts_a) =
+        spawn_hostile_stream(400, false, Some(u64::MAX / 2), 0, 1024, 2);
+    let auditor = Auditor::from_config(test_config(&base_a));
+    let err = auditor
+        .audit(AUDITOR_SYSTEM_PROMPT, "t")
+        .await
+        .expect_err("must refuse");
+    assert!(
+        matches!(err, AuditorError::ResponseTooLarge { .. }),
+        "{err:?}"
+    );
+    assert_eq!(*written_a.lock().unwrap(), 0, "nothing buffered");
+    assert_eq!(*accepts_a.lock().unwrap(), 1);
+
+    // (b) 400 chunked with no declared length, 64 MiB: refused at the cap,
+    // bounded server-side, and NO param-drop retry (pre-fix drained both
+    // attempts and then raised a plain Http 400).
+    const TOTAL: usize = 128 * 1024 * 1024;
+    let (base_b, written_b, accepts_b) =
+        spawn_hostile_stream(400, true, None, TOTAL, 256 * 1024, 2);
+    let auditor = Auditor::from_config(test_config(&base_b));
+    let err = auditor
+        .audit(AUDITOR_SYSTEM_PROMPT, "t")
+        .await
+        .expect_err("must refuse");
+    assert!(
+        matches!(err, AuditorError::ResponseTooLarge { .. }),
+        "{err:?}"
+    );
+    assert!(
+        *written_b.lock().unwrap() < TOTAL * 3 / 4,
+        "bounded read on the 400 path"
+    );
+    assert_eq!(
+        *accepts_b.lock().unwrap(),
+        1,
+        "a cap refusal must not trigger the param-drop retry"
+    );
+    let s = format!("{err}");
+    assert!(!s.contains("«redacted:sk-…»"), "key must not leak: {s}");
+    assert!(!s.contains(&base_b), "URL must not leak: {s}");
+}
+
+/// (b) vector: a server lying SMALL about content-length and then streaming
+/// 32 MiB cannot exceed the declared framing — hyper delivers at most the
+/// declared bytes — and the client still fails typed without draining. This
+/// pins the transport-framing bound on top of the cap.
+#[tokio::test]
+async fn lying_content_length_body_is_bounded_by_framing() {
+    const TOTAL: usize = 128 * 1024 * 1024;
+    let (base, written, _accepts) =
+        spawn_hostile_stream(200, false, Some(1024), TOTAL, 256 * 1024, 1);
+    let auditor = Auditor::from_config(test_config(&base));
+    let err = auditor
+        .audit(AUDITOR_SYSTEM_PROMPT, "t")
+        .await
+        .expect_err("must refuse");
+    assert!(
+        matches!(
+            err,
+            AuditorError::BadResponse(_) | AuditorError::ResponseTooLarge { .. }
+        ),
+        "framing-bounded body must still fail typed, got {err:?}"
+    );
+    assert!(
+        *written.lock().unwrap() < TOTAL * 3 / 4,
+        "client must not drain past the declared framing"
+    );
+}
+
 /// Transport failures are sanitized by class — never the URL, never the
 /// key (env-value redaction contract, client.rs module doc).
 #[tokio::test]
