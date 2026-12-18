@@ -50,6 +50,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -946,8 +947,22 @@ pub const PULSE_MAX_PROBES: usize = 8;
 pub const PULSE_SETTLE: Duration = Duration::from_millis(800);
 /// Port-added wall guard: a hung engine seam can never stretch the
 /// profiling window past this budget (upstream bounds only via num_steps +
-/// per-request timeouts; the bound is defense in depth for the seam).
+/// per-request timeouts; the bound is defense in depth for the seam). The
+/// bound is REAL per leg since M4-delta M4: every seam leg runs under
+/// [`run_leg_guarded`] with the remaining budget as its deadline — the
+/// deadline is no longer only checked BETWEEN probes, so a single hung leg
+/// (an engine HTTP call that never returns) is abandoned and folded as a
+/// typed leg failure instead of blocking stop/quiesce forever. Adapters
+/// should still pin their own per-request timeouts below the remaining
+/// budget (adapter-level enforcement, the review's primary remediation).
 pub const PULSE_BUDGET: Duration = Duration::from_secs(300);
+/// Per-leg deadline grace floor (M4-delta M4): once the wall budget is
+/// exhausted, the finally legs (stop / flush / re-gate) still get this
+/// bounded time — the budget can never leave quiesce unrun, and can never
+/// leave it unbounded either. Worst-case window with everything hung:
+/// `budget + 3 × grace + settle` (probe planning stops at the first folded
+/// failure, so only the three finally legs take the floor).
+pub const PULSE_LEG_GRACE: Duration = Duration::from_secs(60);
 
 /// Wall-clock + sleep seam for the pulse loop (pattern:
 /// `async_benchmark::BenchClock`, extended with `sleep` so the settle is
@@ -988,6 +1003,15 @@ impl PulseClock for SystemPulseClock {
 /// Engine control surface a pulse window drives (profiling.py:246-269
 /// /start_profile + /stop_profile, :253 pulse inference, :147 /flush_cache).
 /// The live impl posts the admin HTTP legs; tests drive fakes.
+///
+/// Leg contract (M4-delta M4): every leg runs inside
+/// [`run_profile_pulse`]'s per-leg deadline guard — a leg that never
+/// returns is abandoned and folded as a typed `SeamError` leg failure
+/// (async_benchmark incomplete-output precedent: an incomplete leg is an
+/// error, never a silent success), so a hung engine can never block
+/// stop/quiesce. Adapters must still carry their own finite per-request
+/// timeout (<< remaining budget) — the guard is the window-level backstop,
+/// not the transport enforcement point.
 pub trait PulseEngine: Send + Sync {
     /// `{host}:{port}` label for the barrier-refusal message (:149).
     fn endpoint_label(&self) -> String;
@@ -1006,7 +1030,10 @@ pub trait PulseEngine: Send + Sync {
 /// Needs lifecycle server control + the golden gate — state unreachable
 /// from this crate, so it is a seam. `Ok(None)` = gate passed;
 /// `Ok(Some(reason))` = gate failed with `reason`; `Err` = recovery itself
-/// failed (propagates, exactly as upstream's uncaught branch does).
+/// failed (propagates, exactly as upstream's uncaught branch does). Runs
+/// under the same per-leg deadline guard as [`PulseEngine`] legs (a hung
+/// re-gate becomes a typed [`PulseError::RecoveryFailed`], never a blocked
+/// window).
 pub trait PulseRecovery: Send + Sync {
     fn restart_and_regate(&self) -> Result<Option<String>, SeamError>;
 }
@@ -1118,14 +1145,73 @@ fn barrier_refused(result: &Value) -> bool {
     }
 }
 
+/// Run one engine/recovery leg under a deadline so the pulse wall budget
+/// binds even when a single leg hangs (M4-delta M4: the budget used to be
+/// checked BETWEEN probes only, so an engine HTTP call that never returned
+/// blocked the window — and quiesce — forever).
+///
+/// The leg runs on a spawned thread owning cloned `Arc`/owned state; on
+/// deadline the call is abandoned and a typed [`SeamError`] returned (the
+/// async_benchmark incomplete-output precedent: an incomplete leg is an
+/// error, never a silent success) — the window then proceeds to
+/// stop/quiesce. An abandoned leg may complete (or hang) in the background
+/// holding only its cloned state; it can never touch the outcome. rsi-runtime
+/// carries no async runtime and the pulse legs are synchronous trait calls,
+/// so cooperative cancellation is unavailable; spawn + `recv_timeout` with
+/// Arc-owned legs is the sound bound — no borrow can outlive the caller.
+fn run_leg_guarded<T>(
+    leg: &str,
+    deadline: Duration,
+    budget: Duration,
+    f: impl FnOnce() -> Result<T, SeamError> + Send + 'static,
+) -> Result<T, SeamError>
+where
+    T: Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(deadline) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(SeamError::new(format!(
+            "{leg} exceeded its {deadline:?} leg deadline inside the {budget:?} pulse wall \
+             budget; leg abandoned"
+        ))),
+        // Disconnected = the leg thread died (panic): loud and typed, never
+        // a silent success.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(SeamError::new(format!(
+            "{leg} died without a result (thread panic)"
+        ))),
+    }
+}
+
+/// Per-leg deadline (M4-delta M4): the remaining wall budget while any is
+/// left — a hung leg can therefore never stretch the window past the
+/// budget — floored at [`PULSE_LEG_GRACE`] once the budget is exhausted, so
+/// the finally legs still get bounded time to run. Non-finite clock-seam
+/// values (hostile fakes) degrade to the floor instead of poisoning the
+/// `Duration` cast.
+fn leg_deadline(budget: Duration, deadline_secs: f64, now_secs: f64) -> Duration {
+    let remaining = deadline_secs - now_secs;
+    if remaining.is_finite() && remaining > 0.0 {
+        Duration::from_secs_f64(remaining.min(budget.as_secs_f64()).min(86_400.0))
+    } else {
+        PULSE_LEG_GRACE
+    }
+}
+
 /// Run one live profiling pulse window: start → bounded probe sampling →
 /// stop → settle → quiesce barrier (with restart/re-gate recovery on
 /// refusal). Engine-stage failures fold into [`PulseOutcome::profile_error`]
 /// and the window always quiesces (upstream `finally`, :281-299); the run
 /// raises only when recovery cannot certify the service (:158).
+///
+/// Seams arrive as `Arc`s: every leg runs on a guard thread owning a clone
+/// (M4-delta M4), so an abandoned hung leg can never borrow caller state.
 pub fn run_profile_pulse(
-    engine: &dyn PulseEngine,
-    recovery: &dyn PulseRecovery,
+    engine: Arc<dyn PulseEngine>,
+    recovery: Arc<dyn PulseRecovery>,
     clock: &dyn PulseClock,
     cfg: &PulseConfig,
 ) -> Result<PulseOutcome, PulseError> {
@@ -1136,13 +1222,27 @@ pub fn run_profile_pulse(
     // reaches the stop+quiesce finally block.
     let activities: Vec<&str> = cfg.activities.iter().map(String::as_str).collect();
     let request = hardware_profile_request(&cfg.trace_dir, &activities);
-    match engine.start_profile(&request) {
+    // M4-delta M4 — per-leg deadline composition: the deadline is checked
+    // before each probe is planned AND every leg below runs under
+    // `leg_deadline`, so a single hung seam leg cannot block the window.
+    let deadline = started + cfg.budget.as_secs_f64();
+    let start_leg = {
+        let eng = engine.clone();
+        run_leg_guarded(
+            "start_profile",
+            leg_deadline(cfg.budget, deadline, started),
+            cfg.budget,
+            move || eng.start_profile(&request),
+        )
+    };
+    match start_leg {
         Ok(()) => {
             // :252-253 — golden probe pulse, bounded by the wall budget
-            // (checked before each probe is planned) and max_probes.
-            let deadline = started + cfg.budget.as_secs_f64();
+            // (checked before each probe is planned, and per-leg inside the
+            // guard) and max_probes.
             for ids in cfg.probes.iter().take(cfg.max_probes) {
-                if clock.now_secs() >= deadline {
+                let now = clock.now_secs();
+                if now >= deadline {
                     outcome.profile_error = Some(format!(
                         "SeamError: pulse budget exceeded after {} probes",
                         outcome.pulses_completed
@@ -1155,7 +1255,18 @@ pub fn run_profile_pulse(
                 } else {
                     ids.as_slice()
                 };
-                match engine.pulse_infer(capped, cfg.max_new_tokens) {
+                let infer_leg = {
+                    let eng = engine.clone();
+                    let owned: Vec<i64> = capped.to_vec();
+                    let max_new = cfg.max_new_tokens;
+                    run_leg_guarded(
+                        "pulse_infer",
+                        leg_deadline(cfg.budget, deadline, now),
+                        cfg.budget,
+                        move || eng.pulse_infer(&owned, max_new),
+                    )
+                };
+                match infer_leg {
                     Ok(()) => outcome.pulses_completed += 1,
                     // :357-358 — first failure folds into profile_error;
                     // remaining probes are skipped.
@@ -1171,13 +1282,30 @@ pub fn run_profile_pulse(
 
     // :255-270 — stop (errors suppressed, `contextlib.suppress` parity),
     // then the trace-flush settle (:261).
-    let _ = engine.stop_profile();
+    let stop_leg = {
+        let eng = engine.clone();
+        run_leg_guarded(
+            "stop_profile",
+            leg_deadline(cfg.budget, deadline, clock.now_secs()),
+            cfg.budget,
+            move || eng.stop_profile(),
+        )
+    };
+    let _ = stop_leg;
     clock.sleep(cfg.settle);
 
     // :133-161 — quiesce barrier. Refusal (or an unreachable endpoint)
     // routes to restart + numerical re-gate; the gate verdict decides
     // between the two cleanup strings — or a raised run (:158).
-    let barrier = engine.flush_cache();
+    let barrier = {
+        let eng = engine.clone();
+        run_leg_guarded(
+            "flush_cache",
+            leg_deadline(cfg.budget, deadline, clock.now_secs()),
+            cfg.budget,
+            move || eng.flush_cache(),
+        )
+    };
     let refused = match &barrier {
         Ok(v) => barrier_refused(v),
         Err(_) => true,
@@ -1192,7 +1320,16 @@ pub fn run_profile_pulse(
             ),
             Err(e) => format!("SeamError: {}", e.message),
         });
-        match recovery.restart_and_regate() {
+        let regated = {
+            let rec = recovery.clone();
+            run_leg_guarded(
+                "restart_and_regate",
+                leg_deadline(cfg.budget, deadline, clock.now_secs()),
+                cfg.budget,
+                move || rec.restart_and_regate(),
+            )
+        };
+        match regated {
             Ok(None) => {
                 outcome.profile_cleanup = Some("restarted_and_numerically_checked".to_string());
                 outcome.restarted_and_regated = true;
