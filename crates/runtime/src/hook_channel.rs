@@ -48,8 +48,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -220,25 +221,48 @@ const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// (lifecycle.py:520, `token_hex(16)` per engine generation) which the
 /// engine echoes on `ping` and enforces on every other action
 /// (sglang_hot_hook.py:1034-1037).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RealHookChannelConfig {
     pub run_dir: PathBuf,
     pub port: u16,
     pub generation: String,
 }
 
+impl std::fmt::Debug for RealHookChannelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // N1 secfix: the generation is a per-boot identity secret — the
+        // config carries it in the clear, so its Debug is redacted too
+        // (a construction-failure dump is exactly when secrets leak).
+        f.debug_struct("RealHookChannelConfig")
+            .field("run_dir", &self.run_dir)
+            .field("port", &self.port)
+            .field("generation", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Real hook channel: nonce-JSON-file handshake + loopback HTTP, the Rust
 /// counterpart of the single-host branch of `_send_hook_cmd`
 /// (hotswap.py:106-140). `Send + Sync` by value (no shared mutable state);
 /// concurrent sends mint distinct nonces from the microsecond clock.
-/// `Debug` is safe: run_dir + port + generation only (the generation is
-/// echoed engine-side and logged by design; the vLLM control bearer lives
-/// in [`VllmControlChannel`], which redacts it).
-#[derive(Debug)]
+/// `Debug` redacts the generation (N1 secfix): it is a per-boot identity
+/// secret the engine enforces on every non-ping action — a future
+/// tracing/panic dump must not leak it. Same masked shape as the
+/// [`VllmControlChannel`] bearer redaction.
 pub struct RealHookChannel {
     run_dir: PathBuf,
     port: u16,
     generation: String,
+}
+
+impl std::fmt::Debug for RealHookChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealHookChannel")
+            .field("run_dir", &self.run_dir)
+            .field("port", &self.port)
+            .field("generation", &"<redacted>")
+            .finish()
+    }
 }
 
 impl RealHookChannel {
@@ -404,6 +428,17 @@ fn http_post_hook(port: u16, payload: &Value, timeout: Duration) -> Result<Vec<u
     http_post_to("127.0.0.1", port, HOOK_PATH, payload, Some(&auth), timeout)
 }
 
+/// `Host:`-header safety fence (L4 secfix, wire form): non-empty, no
+/// leading dash (the option-injection shape [`validate_ssh_host`]
+/// rejects), every byte printable ASCII `!`..`~` — the space and every
+/// control character (CR/LF included) are excluded BY EXCLUSION, so the
+/// `format!`-built `Host:` line can never carry an injected field or a
+/// split request. Loopback control-plane forms (127.0.0.1, localhost,
+/// ::1 — parse_loopback_base) all pass.
+fn host_header_safe(host: &str) -> bool {
+    !host.is_empty() && !host.starts_with('-') && host.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
 /// The generalized single-request transport: host/path/auth parameterized
 /// so the 1P1D decode leg (hotswap.py:133, `host=decode_host`) and the
 /// vLLM control endpoint share the capped HTTP/1.1 client. The
@@ -419,6 +454,14 @@ pub(crate) fn http_post_to(
     auth: Option<&str>,
     timeout: Duration,
 ) -> Result<Vec<u8>, HookError> {
+    // L4 secfix (WIRE fence): the decode HTTP leg used to be the one leg
+    // that rode an unvalidated host while the SSH legs validated first —
+    // and the host rides the `Host:` header via `format!`. One fence for
+    // every caller, BEFORE any socket work; fixed sanitized vocabulary —
+    // the hostile input is never echoed.
+    if !host_header_safe(host) {
+        return Err(HookError::new("hook peer host rejected"));
+    }
     let addr = (host, port)
         .to_socket_addrs()
         .map_err(hook_io_err)?
@@ -651,8 +694,9 @@ impl VllmControlChannel {
 impl std::fmt::Debug for VllmControlChannel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The control bearer is a live per-generation secret: redacted
-        // (the generation id in [`RealHookChannel`] is echoed engine-side
-        // and logged; this token never leaves the Authorization header).
+        // (the generation id in [`RealHookChannel`] is redacted the same
+        // way — N1 secfix; this token never leaves the Authorization
+        // header).
         f.debug_struct("VllmControlChannel")
             .field("port", &self.port)
             .field("control_token", &"<redacted>")
@@ -1199,16 +1243,46 @@ pub trait SshLegBackend: Send + Sync {
     ) -> Result<Vec<u8>, HookError>;
 }
 
+/// Test seam one level down from [`SshLegBackend`] (mirrors the
+/// [`SshTransport::with_backend`] precedent): the spawn boundary inside
+/// [`RealSshBackend`]. Child-reap ordering on the error paths, the
+/// concurrent bounded stdout drain, and the tar argv fence are all
+/// exercised through it — the suite still NEVER spawns `ssh` (the fakes
+/// hand back harmless local helper children: `sleep`, `head`).
+pub trait ChildSpawner: Send + Sync {
+    fn spawn(&self, cmd: &mut Command) -> std::io::Result<Child>;
+}
+
+/// Production spawner: plain [`Command::spawn`].
+pub struct RealChildSpawner;
+
+impl ChildSpawner for RealChildSpawner {
+    fn spawn(&self, cmd: &mut Command) -> std::io::Result<Child> {
+        cmd.spawn()
+    }
+}
+
 /// The real backend: argv-VECTOR subprocess (no shell anywhere), proxy-env
 /// strip, strict host-key verification via [`ssh_base_argv`].
 pub struct RealSshBackend {
     cfg: SshTransportConfig,
+    spawner: Arc<dyn ChildSpawner>,
 }
 
 impl RealSshBackend {
     #[must_use]
     pub fn new(cfg: SshTransportConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            spawner: Arc::new(RealChildSpawner),
+        }
+    }
+
+    /// Test seam: inject a scripted spawner (hermetic suites; see
+    /// [`ChildSpawner`]).
+    #[must_use]
+    pub fn with_spawner(cfg: SshTransportConfig, spawner: Arc<dyn ChildSpawner>) -> Self {
+        Self { cfg, spawner }
     }
 
     /// The ssh Command skeleton (argv vector, proxy-free env) — stdio is
@@ -1249,6 +1323,36 @@ fn wait_with_timeout(
     }
 }
 
+/// Kill + REAP a child with a bounded wait (L1 secfix): a killed-but-
+/// unwaited child lingers as a zombie until controller exit, and
+/// repeated staging failures accumulate them. The success path's 10s
+/// tar wait is the precedent; on the error paths the child is already
+/// dead, so 1s bounds the reap.
+fn kill_and_reap(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = wait_with_timeout(child, std::time::Instant::now() + Duration::from_secs(1));
+}
+
+/// Stage-file basename fence (N4 secfix, `pub` seam boundary): the name
+/// is spliced as ONE argv word into `tar -cf - <name>`, but GNU tar
+/// still parses a leading `-` as an OPTION and path components (`/`,
+/// `\`, `..`) escape the `local_dir` the seam is contracted to archive.
+/// The in-repo caller stages an internally-minted `orsi_cmd_{nonce}.json`
+/// basename, but the seam is `pub`: the boundary enforces the contract
+/// for every caller. Fixed sanitized vocabulary — never echoes input.
+fn validate_stage_file_name(name: &str) -> Result<(), HookError> {
+    let invalid = || HookError::new("hook peer staging failed");
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// Drain a pipe on a helper thread so a chatty remote can never deadlock
 /// the wait. The drain is FIXED-BUFFER (8 KiB at a time) and DISCARDED —
 /// never echoed, never accumulated: a hostile peer streaming stderr grows
@@ -1266,6 +1370,50 @@ fn drain_discard<R: Read + Send + 'static>(pipe: Option<R>) {
     });
 }
 
+/// Drain a pipe CONCURRENTLY with the wait, through the same FIXED 8 KiB
+/// buffer, enforcing the caller's cap DURING the read (L2 secfix). The
+/// old `run_remote` read stdout only AFTER `wait_with_timeout`: a remote
+/// writing more than the ~64 KiB pipe buffer blocked on write before
+/// exiting, nobody drained, the deadline fired — so oversized output
+/// became a stall + "timed out" and the cap branch was unreachable dead
+/// code. Accumulates at most `cap + 1` bytes (one past the cap: overflow
+/// detectable without buffering more); beyond that everything is
+/// DISCARDED (a hostile firehose grows memory by the cap, never by the
+/// stream — and the pipe keeps draining so the child can exit instead of
+/// tripping the deadline). Sends `(bytes, overflowed)` when the pipe
+/// reaches EOF — which the deadline kill guarantees (the child is reaped
+/// before the result is collected; ssh spawns no local children without
+/// a ProxyCommand).
+fn drain_stdout_bounded<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    cap: usize,
+) -> mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut raw: Vec<u8> = Vec::new();
+        let mut overflowed = false;
+        if let Some(mut p) = pipe {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = p.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if overflowed {
+                    continue; // beyond the cap: discard, never accumulate
+                }
+                let room = (cap + 1).saturating_sub(raw.len());
+                let take = n.min(room);
+                raw.extend_from_slice(&buf[..take]);
+                if raw.len() == cap + 1 {
+                    overflowed = true;
+                }
+            }
+        }
+        let _ = tx.send((raw, overflowed));
+    });
+    rx
+}
+
 impl SshLegBackend for RealSshBackend {
     fn stage_tar(
         &self,
@@ -1279,33 +1427,43 @@ impl SshLegBackend for RealSshBackend {
         // M3: the control dir must exist 0700 (and never be
         // world-writable) BEFORE any master can be established.
         self.cfg.ensure_control_dir()?;
+        // N4 secfix: the seam boundary fences the basename BEFORE the
+        // spawn (a leading `-` is a GNU-tar option; `/`/`..` escape the
+        // archived local_dir), and the argv carries `--` so even a future
+        // relaxed name rule cannot re-open option injection
+        // (workspace.py:122-126 parity + the documented `--` deviation).
+        validate_stage_file_name(file_name)?;
         // Local tar (argv vector — the hostile basename is ONE argv word,
         // never shell text). workspace.py:122-126.
         let mut tar = Command::new("tar");
-        tar.arg("-cf").arg("-").arg(file_name);
+        tar.arg("-cf").arg("-").arg("--").arg(file_name);
         tar.current_dir(local_dir);
         tar.stdout(Stdio::piped());
         tar.stderr(Stdio::null());
-        let mut tar = tar
-            .spawn()
-            .map_err(|_| HookError::new("hook peer staging failed"))?;
+        let mut tar = match self.spawner.spawn(&mut tar) {
+            Ok(child) => child,
+            Err(_) => return Err(HookError::new("hook peer staging failed")),
+        };
 
         // The tar pipe feeds the remote untar; the parent closes its copy
         // (workspace.py:128-136 stdin wiring + `tar_proc.stdout.close()`).
         // Stdio MUST be wired before the spawn, so the ssh Command is
         // built here rather than spawned by a helper.
         let tar_pipe = tar.stdout.take().ok_or_else(|| {
-            let _ = tar.kill();
+            kill_and_reap(&mut tar); // L1: killed children are REAPED here too
             HookError::new("hook peer staging failed")
         })?;
         let mut ssh_cmd = self.ssh_command(host, &peer_stage_remote_cmd(remote_dir));
         ssh_cmd.stdin(Stdio::from(tar_pipe));
         ssh_cmd.stdout(Stdio::null());
         ssh_cmd.stderr(Stdio::piped());
-        let mut ssh = ssh_cmd.spawn().map_err(|_| {
-            let _ = tar.kill();
-            HookError::new("hook peer staging failed")
-        })?;
+        let mut ssh = match self.spawner.spawn(&mut ssh_cmd) {
+            Ok(child) => child,
+            Err(_) => {
+                kill_and_reap(&mut tar); // L1: reap, don't zombie
+                return Err(HookError::new("hook peer staging failed"));
+            }
+        };
         let err_thread = std::thread::spawn({
             let pipe = ssh.stderr.take();
             move || drain_discard(pipe)
@@ -1315,7 +1473,7 @@ impl SshLegBackend for RealSshBackend {
         // on a helper thread and DISCARDED (never echoed).
         let deadline = std::time::Instant::now() + timeout;
         let status = wait_with_timeout(&mut ssh, deadline).ok_or_else(|| {
-            let _ = tar.kill();
+            kill_and_reap(&mut tar); // L1: the 10s tar wait below only ever ran on success
             HookError::new("hook peer staging timed out")
         })?;
         let _ = err_thread.join();
@@ -1352,28 +1510,45 @@ impl SshLegBackend for RealSshBackend {
         child.stdout(Stdio::piped());
         child.stderr(Stdio::piped());
         child.stdin(Stdio::null());
-        let mut child = child
-            .spawn()
-            .map_err(|_| HookError::new("hook peer transport failed"))?;
+        let mut child = match self.spawner.spawn(&mut child) {
+            Ok(c) => c,
+            Err(_) => return Err(HookError::new("hook peer transport failed")),
+        };
         let err_thread = std::thread::spawn({
             let pipe = child.stderr.take();
             move || drain_discard(pipe)
         });
         let deadline = std::time::Instant::now() + timeout;
-        let status = wait_with_timeout(&mut child, deadline)
-            .ok_or_else(|| HookError::new("hook peer transport timed out"))?;
-        let mut raw = Vec::new();
-        if let Some(mut out) = child.stdout.take() {
-            // Capped read (one byte past the cap — overflow detectable
-            // without buffering more than the cap).
-            let _ = (&mut out)
-                .take((MAX_PEER_STATUS_BYTES + 1) as u64)
-                .read_to_end(&mut raw);
-        }
+        // L2 secfix: stdout drains CONCURRENTLY with the wait through the
+        // bounded reader (the cap is enforced DURING the read). The
+        // pre-fix read-after-wait deadlocked against the ~64 KiB pipe
+        // buffer: a hostile remote filled the pipe and tripped the
+        // deadline, turning every oversized reply into a 10s stall +
+        // "timed out" and leaving the cap branch unreachable dead code.
+        let out_rx = drain_stdout_bounded(child.stdout.take(), MAX_PEER_STATUS_BYTES);
+        let status = wait_with_timeout(&mut child, deadline);
         let _ = err_thread.join();
-        if raw.len() > MAX_PEER_STATUS_BYTES {
+        // The child is reaped before this point, so its pipe write side
+        // is closed and the drain observes EOF; the grace bounds a
+        // pathological fd-holding orphan (ssh spawns no local children
+        // without a ProxyCommand, so the real argv cannot produce one) —
+        // fail closed on the transport vocabulary, never claim a cap we
+        // did not observe.
+        let (raw, overflowed) = match out_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(v) => v,
+            Err(_) => return Err(HookError::new("hook peer transport failed")),
+        };
+        // Overflow is checked BEFORE the deadline fold: a hostile peer
+        // that floods past the cap AND hangs still gets the specific
+        // cap error (the pre-fix code answered "timed out" for both).
+        if overflowed {
+            // One byte past the cap: overflow detected during the read
+            // (the drain never buffered more than cap + 1).
             return Err(HookError::new("hook peer status too large"));
         }
+        let Some(status) = status else {
+            return Err(HookError::new("hook peer transport timed out"));
+        };
         if !status.success() {
             // Fixed vocabulary; ssh's stderr (environment details, key
             // fingerprints, host names) is drained and discarded.
@@ -1491,17 +1666,39 @@ pub struct PdHookChannel {
     transport: Arc<dyn HookPeerTransport>,
 }
 
+impl std::fmt::Debug for PdHookChannel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // N1 secfix class: `generation` is a per-boot identity secret —
+        // redacted like [`RealHookChannel`]; the transport is opaque.
+        f.debug_struct("PdHookChannel")
+            .field("run_dir", &self.run_dir)
+            .field("prefill_port", &self.prefill_port)
+            .field("decode_host", &self.decode_host)
+            .field("decode_port", &self.decode_port)
+            .field("generation", &"<redacted>")
+            .field("transport", &"<peer transport>")
+            .finish()
+    }
+}
+
 impl PdHookChannel {
-    #[must_use]
-    pub fn new(config: PdHookChannelConfig) -> Self {
-        Self {
+    /// L4 secfix: the decode host rides THREE legs — the stage, the HTTP
+    /// trigger (its `Host:` header included), and the `cat; rm -f`
+    /// readback. The SSH legs always validated first; the HTTP leg did
+    /// not (one hostile config value, strict treatment on one side only,
+    /// and a future transport change could reopen the gap). ONE fence
+    /// for every leg, at construction: a hostile `decode_host` never
+    /// builds a channel (typed refusal, fixed vocabulary — never echoed).
+    pub fn new(config: PdHookChannelConfig) -> Result<Self, HookError> {
+        validate_ssh_host(&config.decode_host)?;
+        Ok(Self {
             run_dir: config.run_dir,
             prefill_port: config.prefill_port,
             decode_host: config.decode_host,
             decode_port: config.decode_port,
             generation: config.generation,
             transport: config.transport,
-        }
+        })
     }
 }
 
@@ -1778,6 +1975,205 @@ mod tests {
             delta_kb < 16 * 1024,
             "stderr drain buffered {delta_kb} KiB of a 65536 KiB firehose — \
              the drain must be fixed-buffer (8 KiB), never accumulate"
+        );
+    }
+
+    /// Unix socketpair stand-in for a child pipe (the M2 test pattern):
+    /// the kernel buffer backpressures like a real pipe, no process spawn.
+    fn socketpair(
+        tag: &str,
+    ) -> (
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+        std::path::PathBuf,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "orsi-drain-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("tmp dir");
+        let spath = dir.join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&spath).expect("bind socketpair");
+        let w = std::os::unix::net::UnixStream::connect(&spath).expect("connect");
+        let (r, _peer) = listener.accept().expect("accept");
+        (r, w, dir)
+    }
+
+    #[test]
+    fn drain_stdout_bounded_enforces_the_cap_during_the_read() {
+        // L2 hostile regression (reader side): the bounded reader must
+        // accumulate at most cap+1 bytes and flag overflow DURING the
+        // read — the pre-fix code read only after the wait, so the cap
+        // branch was dead code (a pipe cannot hold more than ~64 KiB at
+        // exit). Over-cap input must surface the typed overflow, not a
+        // truncated silent pass.
+        const STREAM: usize = 2 * 1024 * 1024;
+        let (r, mut w, dir) = socketpair("stdout-cap");
+        let writer = std::thread::spawn(move || {
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut written = 0usize;
+            while written < STREAM {
+                w.write_all(&chunk).expect("writer must not fail");
+                written += chunk.len();
+            }
+            // Drop closes the write side: EOF exactly like a killed child.
+        });
+        let rx = drain_stdout_bounded(Some(r), MAX_PEER_STATUS_BYTES);
+        let (raw, overflowed) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("drain finished at EOF");
+        writer.join().expect("flood writer completed");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(overflowed, "over-cap stream must flag overflow");
+        assert_eq!(
+            raw.len(),
+            MAX_PEER_STATUS_BYTES + 1,
+            "cap+1 buffering ceiling"
+        );
+    }
+
+    #[test]
+    fn drain_stdout_bounded_memory_is_bounded_under_a_flood() {
+        // Same memory rule as the M2 stderr drain: a 64 MiB hostile
+        // flood past a 1 MiB cap grows the controller by the CAP, never
+        // by the stream (VmHWM high-water delta).
+        const STREAM: usize = 64 * 1024 * 1024;
+        let (r, mut w, dir) = socketpair("stdout-mem");
+        let writer = std::thread::spawn(move || {
+            let chunk = vec![b'y'; 64 * 1024];
+            let mut written = 0usize;
+            while written < STREAM {
+                w.write_all(&chunk).expect("writer must not fail");
+                written += chunk.len();
+            }
+        });
+        let before = vm_hwm_kb();
+        let rx = drain_stdout_bounded(Some(r), MAX_PEER_STATUS_BYTES);
+        let (raw, overflowed) = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("drain finished at EOF");
+        writer.join().expect("flood writer completed");
+        std::thread::sleep(Duration::from_millis(250));
+        let delta_kb = vm_hwm_kb().saturating_sub(before);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(overflowed);
+        assert_eq!(raw.len(), MAX_PEER_STATUS_BYTES + 1);
+        assert!(
+            delta_kb < 16 * 1024,
+            "stdout drain buffered {delta_kb} KiB of a 65536 KiB flood past a 1024 KiB cap"
+        );
+    }
+
+    #[test]
+    fn drain_stdout_bounded_passes_through_under_cap() {
+        // Sub-cap payloads ride through byte-exact, no overflow — the
+        // status-readback happy path is unchanged.
+        let (r, mut w, dir) = socketpair("stdout-small");
+        let writer = std::thread::spawn(move || {
+            w.write_all(b"{\"ok\": true}").expect("write");
+        });
+        let rx = drain_stdout_bounded(Some(r), MAX_PEER_STATUS_BYTES);
+        let (raw, overflowed) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("drain finished at EOF");
+        writer.join().expect("writer completed");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!overflowed);
+        assert_eq!(raw, b"{\"ok\": true}");
+    }
+
+    #[test]
+    fn http_post_to_fences_hostile_hosts_before_the_socket() {
+        // L4 hostile regression: the decode HTTP leg used to skip the
+        // peer fence (the SSH legs validated first — one hostile config
+        // value, strict treatment on one side only), and the host rides
+        // the `Host:` header via `format!`. The WIRE forms that could
+        // inject or split the header line are refused with the fixed
+        // vocabulary BEFORE any socket work — pre-fix they fell through
+        // to DNS/connect ("hook connection failed"), a different typed
+        // outcome that masked the fence gap. (Destination-spoofing /
+        // path shapes like `root@evil`/`a/b` are the PEER fence's job —
+        // `PdHookChannel::new` refuses them at construction, tested in
+        // tests/hook_channel_pd_vllm.rs.)
+        for hostile in [
+            "a\r\nX: 1",
+            "-oProxyCommand=x",
+            "foo bar",
+            "foo\nbar",
+            "x\ty",
+            "héllo",
+            "",
+        ] {
+            let err = http_post_to(
+                hostile,
+                1,
+                HOOK_PATH,
+                &json!({}),
+                None,
+                Duration::from_millis(50),
+            )
+            .expect_err(hostile);
+            assert_eq!(err.message, "hook peer host rejected");
+        }
+    }
+
+    #[test]
+    fn http_post_to_header_fence_still_allows_loopback_forms() {
+        // The WIRE guard must not over-reject the control-plane hosts:
+        // 127.0.0.1/localhost/::1 (parse_loopback_base, seam.rs) pass the
+        // header fence and fail only at connect — typed + sanitized.
+        for host in ["127.0.0.1", "localhost", "::1"] {
+            let err = http_post_to(
+                host,
+                1,
+                HOOK_PATH,
+                &json!({}),
+                None,
+                Duration::from_millis(50),
+            )
+            .expect_err(host);
+            assert_eq!(err.message, "hook connection failed");
+        }
+    }
+
+    #[test]
+    fn real_hook_channel_debug_redacts_the_generation_token() {
+        // N1 hostile regression: the generation is a per-boot identity
+        // secret the engine enforces on every non-ping action; a future
+        // tracing/panic dump of the channel must not leak it — same
+        // masked shape as the vLLM control-bearer redaction.
+        const TOKEN: &str = "deadbeefdeadbeefdeadbeefdeadbeef";
+        let ch = RealHookChannel::new(RealHookChannelConfig {
+            run_dir: PathBuf::from("/runs/latest"),
+            port: 30000,
+            generation: TOKEN.to_owned(),
+        });
+        let dbg = format!("{ch:?}");
+        assert!(
+            !dbg.contains(TOKEN),
+            "generation token leaked via Debug: {dbg}"
+        );
+        assert!(
+            dbg.contains("<redacted>"),
+            "Debug must carry the masked placeholder: {dbg}"
+        );
+        // The config carries the same secret (and is the struct most
+        // likely dumped at construction failure) — same redaction.
+        let cfg_dbg = format!(
+            "{:?}",
+            RealHookChannelConfig {
+                run_dir: PathBuf::from("/runs/latest"),
+                port: 30000,
+                generation: TOKEN.to_owned(),
+            }
+        );
+        assert!(
+            !cfg_dbg.contains(TOKEN),
+            "generation token leaked via config Debug: {cfg_dbg}"
         );
     }
 }
