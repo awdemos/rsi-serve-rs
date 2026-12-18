@@ -34,6 +34,7 @@
 //!   pinned sha256 hash (no `'unsafe-inline'` in `script-src`). See the
 //!   [`observatory`] module docs for the full ruling.
 
+pub mod collector;
 pub mod observatory;
 
 mod board;
@@ -41,6 +42,10 @@ mod config;
 mod server;
 
 pub use board::{BoardError, read_board_capped};
+pub use collector::{
+    ClusterSnapshot, LlmEnv, NoRemoteLeg, ObservatoryCollector, RemoteClusterMeta, RemoteLeg,
+    Snapshot, parse_remote_clusters,
+};
 pub use config::{ConfigError, WebConfig};
 pub use server::{MAX_REQUEST_BODY, MAX_SERVED_BODY, bind_listener, constant_time_eq, serve};
 

@@ -515,3 +515,114 @@ fn missing_host_header_is_refused() {
         res.status
     );
 }
+
+// ---------------------------------------------------------------------------
+// M4 group A — RFC 7617 Basic transport: the same bearer token re-served as
+// a Basic password, because the sha256-pinned template's fetch carries no
+// Authorization header and its bytes/CSP are frozen. Every 401 carries the
+// Basic challenge; the token itself never appears in any response.
+// ---------------------------------------------------------------------------
+
+fn b64(input: &str) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in input.as_bytes().chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).copied().map_or(0, u32::from);
+        let b2 = chunk.get(2).copied().map_or(0, u32::from);
+        let tri = (b0 << 16) | (b1 << 8) | b2;
+        out.push(A[(tri >> 18) as usize & 63] as char);
+        out.push(A[(tri >> 12) as usize & 63] as char);
+        if chunk.len() > 1 {
+            out.push(A[(tri >> 6) as usize & 63] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(A[tri as usize & 63] as char);
+        }
+    }
+    for _ in 0..(3 - input.len() % 3) % 3 {
+        out.push('=');
+    }
+    out
+}
+
+#[test]
+fn basic_auth_with_token_password_clears_auth() {
+    let srv = TestServer::start(test_config());
+    // Username is ignored; the password IS the bearer token.
+    for user in ["", "dashboard", "root"] {
+        let value = format!("Basic {}", b64(&format!("{user}:{TOKEN}")));
+        let res = srv.get(
+            "/api/board",
+            &[("Host", "127.0.0.1"), ("Authorization", value.as_str())],
+        );
+        assert_ne!(res.status, 401, "basic({user}) must clear auth");
+    }
+    // Scheme is case-insensitive (RFC 9110), like the bearer path.
+    let value = format!("basic {}", b64(&format!(":{TOKEN}")));
+    let res = srv.get(
+        "/api/board",
+        &[("Host", "127.0.0.1"), ("Authorization", value.as_str())],
+    );
+    assert_ne!(res.status, 401);
+    // Colons inside the password are fine (split on the FIRST colon).
+    let long = format!("{TOKEN}:extra");
+    let value = format!("Basic {}", b64(&format!("u:{long}")));
+    let res = srv.get(
+        "/api/board",
+        &[("Host", "127.0.0.1"), ("Authorization", value.as_str())],
+    );
+    // "TOKEN:extra" != TOKEN -> still 401; the split must not smuggle it.
+    assert_eq!(res.status, 401);
+}
+
+#[test]
+fn basic_auth_malformed_shapes_are_uniform_401() {
+    let srv = TestServer::start(test_config());
+    let cases = [
+        format!(
+            "Basic {}",
+            b64(&format!("dashboard:{}x", &TOKEN[..TOKEN.len() - 1]))
+        ), // wrong pw
+        format!("Basic {}", b64("dashboard:notthetoken")),
+        format!("Basic {}", b64("nocolonhere")),
+        "Basic !!!not-base64!!!".to_string(),
+        "Basic Zm9v".to_string(), // valid b64, no colon after decode
+        "Basic".to_string(),      // no space
+        "Basic ".to_string(),     // empty credential
+        "Bearer".to_string(),     // no space (bearer path)
+    ];
+    for value in cases {
+        let res = srv.get(
+            "/api/board",
+            &[("Host", "127.0.0.1"), ("Authorization", value.as_str())],
+        );
+        assert_eq!(res.status, 401, "must reject {value:?}");
+        assert_eq!(res.body_str(), r#"{"error":"unauthorized"}"#);
+        assert!(
+            !res.body_str().contains(TOKEN),
+            "401 leaked token for {value:?}"
+        );
+    }
+}
+
+#[test]
+fn every_401_carries_the_basic_challenge_and_no_secrets() {
+    let srv = TestServer::start(test_config());
+    let res = srv.get("/api/board", &[("Host", "127.0.0.1")]);
+    assert_eq!(res.status, 401);
+    assert_eq!(
+        res.header("www-authenticate"),
+        Some(r#"Basic realm="rsi-serve""#)
+    );
+    assert_eq!(res.body_str(), r#"{"error":"unauthorized"}"#);
+    assert!(!res.body_str().contains(TOKEN));
+    // The challenge must not carry config or the token either.
+    let challenge = res.header("www-authenticate").unwrap_or_default();
+    assert!(!challenge.contains(TOKEN));
+    assert!(!challenge.contains("board"));
+    // Health stays unauthenticated and challenge-free.
+    let res = srv.get("/healthz", &[("Host", "127.0.0.1")]);
+    assert_eq!(res.status, 200);
+    assert_eq!(res.header("www-authenticate"), None);
+}
