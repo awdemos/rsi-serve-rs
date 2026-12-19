@@ -23,8 +23,9 @@
 //! - `GoldenState` carries the engine attributes the gate reads/touches
 //!   (`golden_acc_*`, `golden_tf_lps`, tolerances, speed/probe inputs for
 //!   the pack) instead of `self`.
-//! - `_tokenize_golden_texts_via_server` (:231-305) is deferred (needs a
-//!   live tokenizer/engine); callers pre-fill `GoldenState::inputs`.
+//! - `_tokenize_golden_texts_via_server` (:231-305) landed in M4 T8 as
+//!   [`crate::golden_tokenize`]; fresh-lock callers pre-fill
+//!   `GoldenState::inputs` from its result (boot wiring: cli `live.rs`).
 //! - `py_json_compact`/`py_repr` reproduce CPython `json.dumps` rendering
 //!   for the pack digest (sort_keys, `(',',':')`, ensure_ascii=False);
 //!   pack files are self-consistent within this port.
@@ -730,7 +731,9 @@ pub enum AnchorDirSource {
     /// Explicit [`ANCHOR_DIR_ENV`] override — operator-chosen root.
     /// Should point at a root the clone-write attacker cannot write
     /// (outside the repo/clone); validation guarantees shape (absolute,
-    /// no traversal), not ownership.
+    /// no traversal), not ownership — an override that lexically lands
+    /// inside the repo root carries the same loud plantable-in-clone
+    /// diagnostic as [`BootCwdImplicit`] (M2), never silence.
     EnvOverride,
     /// Implicit `<repo_root>/.redrsi/anchors` from the boot cwd. RESIDUAL
     /// RISK: a repo-write actor can plant pack + pin here and forge an
@@ -740,9 +743,12 @@ pub enum AnchorDirSource {
 }
 
 /// Resolved out-of-band anchor root: directory + provenance + mandatory
-/// loud diagnostic. [`AnchorRoot::diagnostic`] is `None` exactly for
-/// [`AnchorDirSource::EnvOverride`]; boot code must echo it (stderr is
-/// the established channel — see [`load_reference_pack_anchored`]).
+/// loud diagnostic when trust is implicit or plantable-in-clone.
+/// [`AnchorRoot::diagnostic`] is `Some` for [`AnchorDirSource::BootCwdImplicit`]
+/// AND for an [`AnchorDirSource::EnvOverride`] that lexically lands inside
+/// the repo root (M2: plantable-in-clone is never silent); `None` only for
+/// an out-of-repo override. Boot code must echo it (stderr is the
+/// established channel — see [`load_reference_pack_anchored`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnchorRoot {
     pub dir: PathBuf,
@@ -761,7 +767,10 @@ pub fn resolve_anchor_dir(repo_root: &Path) -> Result<AnchorRoot, GoldenError> {
 /// 1. `REDSRSI_ANCHOR_DIR` set (non-blank after trim) → must be ABSOLUTE
 ///    and contain no `..` component (zero traversal — stricter than one
 ///    level: an override that can escape its root is a typed refusal, not
-///    a clamped path); result is [`AnchorDirSource::EnvOverride`].
+///    a clamped path); result is [`AnchorDirSource::EnvOverride`]. An
+///    override lexically inside `repo_root` still resolves but carries the
+///    loud plantable-in-clone diagnostic (M2 — implicit trust is never
+///    silent). Refusals never echo the supplied value (M3).
 /// 2. Otherwise → the implicit boot-cwd layout [`repo_anchor_dir`]
 ///    ([`AnchorDirSource::BootCwdImplicit`]) with a loud diagnostic naming
 ///    exactly where anchors are read from and the override to set. The
@@ -783,21 +792,42 @@ pub fn resolve_anchor_dir_with(
         }
         let dir = Path::new(trimmed);
         if !dir.is_absolute() {
+            // M3 (bootwire adv-review L1): the value is NEVER echoed — an
+            // env value may carry operator data; the refusal names the KEY
+            // (the peer-transport gate's policy; this resolver was the
+            // false "precedent" that comment cited).
             return Err(GoldenError::new(format!(
-                "{ANCHOR_DIR_ENV} must be an absolute path, got {:?} — refusing implicit-cwd anchor trust",
-                trimmed
+                "{ANCHOR_DIR_ENV} must be an absolute path — refusing implicit-cwd anchor trust (value not echoed)"
             )));
         }
         if dir.components().any(|c| c == Component::ParentDir) {
             return Err(GoldenError::new(format!(
-                "{ANCHOR_DIR_ENV} must not contain '..' traversal, got {:?} — refusing",
-                trimmed
+                "{ANCHOR_DIR_ENV} must not contain '..' traversal — refusing (value not echoed)"
             )));
         }
+        // M2 (bootwire adv-review M2): an override LEXICALLY inside the
+        // repo root is plantable-in-clone exactly like the boot-cwd layout
+        // (a repo-write actor plants pack + pin there and forges an
+        // OutOfBand verdict) — loud residual-risk diagnostic, never
+        // silent. Check is component-wise/lexical per the review; a
+        // symlinked root alias is refused separately at load time
+        // (`refuse_symlinked_anchor_path`). A relative `repo_root` (the
+        // gone-cwd fallback) cannot be checked lexically — noted residual.
+        let diagnostic = if dir.starts_with(repo_root) {
+            Some(format!(
+                "anchor root {} is a {ANCHOR_DIR_ENV} override LEXICALLY INSIDE the repo: \
+                 plantable-in-clone — a repo-write actor can plant a pack + pin there and \
+                 forge an out-of-band verdict; set {ANCHOR_DIR_ENV} to a trusted root \
+                 outside the repo to close this (residual risk until then)",
+                dir.display()
+            ))
+        } else {
+            None
+        };
         return Ok(AnchorRoot {
             dir: dir.to_path_buf(),
             source: AnchorDirSource::EnvOverride,
-            diagnostic: None,
+            diagnostic,
         });
     }
     let dir = repo_anchor_dir(repo_root);
@@ -1451,8 +1481,9 @@ fn lock_inner(
         return Ok((sha, weak));
     }
 
-    // Fresh lock. `_tokenize_golden_texts_via_server` (:367) is deferred —
-    // callers pre-fill `state.inputs` (plan §Task 6, 0-GPU stub level).
+    // Fresh lock. `_tokenize_golden_texts_via_server` (:367) landed in M4
+    // T8 (`crate::golden_tokenize`) — callers pre-fill `state.inputs` from
+    // its result (boot wiring: cli `live.rs`).
     let p1 = run_golden_accuracy(state, true, true, seam)?;
     if !p1.ok {
         return Err(GoldenError::new(format!(

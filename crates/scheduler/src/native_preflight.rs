@@ -56,6 +56,10 @@
 //!   paths refused on both read and the record write (the
 //!   `workspace::write_no_follow` precedent); upstream reads uncapped and
 //!   follows symlinks. Clean inputs are byte-identical.
+//! - Hardening over upstream: `check()` refuses a board-seam commit that
+//!   is not a 7-64 char lowercase-hex sha (`/^[0-9a-f]{7,64}$/`) before
+//!   it can shape the snapshot path or a future git argv (NP-L1; upstream
+//!   joins/forwards the raw string). Clean inputs are byte-identical.
 //! - Cache key: sha256 over a recursive key-sorted compact rendering
 //!   ([`canonical_json`]) vs upstream `json.dumps(sort_keys=True)` — same
 //!   content identity, different whitespace; the key is a LOCAL cache
@@ -63,7 +67,10 @@
 //!   (`preserve_order` feature unification flips `Map` iteration order
 //!   between sibling-crate builds).
 //! - Record JSON uses `to_string_pretty` (upstream `indent=2` — same
-//!   layout family, key order sorted; direct_goal precedent).
+//!   layout family). Key order is NOT sorted: nested `serde_json::Map`
+//!   iteration is insertion-ordered (build-graph dependent since the
+//!   workspace `preserve_order` unification); the record is
+//!   diagnostic-only with no byte-exact consumer.
 //! - `json.dumps` default separators (`, `/`: `) render dict flag values
 //!   compactly in [`cli_flags`] — content identical.
 //! - Degenerate hardware views that raise upstream (`KeyError`/
@@ -309,6 +316,12 @@ pub trait PreflightEngine: Send + Sync {
 /// The independent-snapshot leg (`:39-43`): clone + detached checkout.
 /// Production wiring: `rsi_runtime::workspace::clone_independent(src, dst,
 /// true)` + `git -C dst checkout --detach <commit>` (timeout 30).
+///
+/// WIRING NOTE (NP-L1): when the production adapter lands, pass `--`
+/// before the rev (`git -C dst checkout --detach -- <commit>`) so the
+/// rev can never parse as a git option — `check()` already refuses
+/// non-`[0-9a-f]{7,64}` commits at entry (comment only; no production
+/// caller exists yet).
 pub trait SnapshotCloner: Send + Sync {
     fn ensure_snapshot(
         &self,
@@ -434,6 +447,22 @@ impl NativeLaunchPreflight {
 
         // :33-35 — baseline commit + launch under the board lock.
         let (commit, baseline) = self.board.locked_view();
+
+        // HARDENED vs upstream (NP-L1): the locked commit shapes BOTH the
+        // snapshot path below and (at wiring time) a future git argv.
+        // Require a lowercase-hex sha shape (/^[0-9a-f]{7,64}$/) so a
+        // buggy/hostile board seam can never contribute traversal or
+        // option injection; upstream joins/forwards the raw string. The
+        // typed refusal happens before any directory work.
+        let hex_ok = (7..=64).contains(&commit.len())
+            && commit
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !hex_ok {
+            return Err(NativePreflightError::Clone(format!(
+                "board locked commit is not a 7-64 char lowercase-hex sha: {commit:?}"
+            )));
+        }
 
         // :36-43 — independent source snapshot for this commit.
         let root = self.engine.run_dir().join("native_preflight");

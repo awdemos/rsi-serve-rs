@@ -9,6 +9,7 @@
 //! the :66-70 stop-requested contract).
 
 use std::collections::BTreeMap;
+use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -397,6 +398,74 @@ fn token_hex_shape_and_uniqueness() {
     assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
     assert_ne!(a, b);
     assert_eq!(token_hex(32).len(), 64);
+}
+
+#[test]
+fn token_hex_strict_shape_and_uniqueness() {
+    // N2: the strict variant (urandom → getrandom(2), never the LCG)
+    // keeps the same wire shape for the live bearer.
+    let a = token_hex_strict(32).expect("entropy source on the test host");
+    let b = token_hex_strict(32).expect("entropy source on the test host");
+    assert_eq!(a.len(), 64);
+    assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(a, b);
+}
+
+#[test]
+fn control_token_entropy_failure_refuses_boot_when_channel_enabled() {
+    // N2 hostile: force the strict entropy reader to fail (stands in for
+    // BOTH /dev/urandom and getrandom(2) being unavailable). With the
+    // vLLM control channel enabled the bearer is a live secret — boot
+    // must refuse (fail closed) instead of minting the guessable
+    // nanos^pid-seeded LCG fallback.
+    let fx = Fixture::new("n2-bearer-refusal");
+    let mut spec = fx.spec();
+    spec.engine_kind = "vllm".to_owned();
+    spec.vllm_control_enabled = true;
+    spec.disable_hot_runtime = true; // hermetic: no hook ping leg
+    let mut lc = fx.lifecycle(spec).with_entropy(Box::new(|_n| {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "forced entropy failure",
+        ))
+    }));
+    let err = lc
+        .start_or_restart_server(&*fx.spawner, &*fx.health, None)
+        .expect_err("fail closed: no entropy source, control channel on");
+    let msg = err.to_string();
+    assert!(msg.contains("entropy"), "refusal names the cause: {msg}");
+    assert!(
+        msg.contains("vllm_control_enabled"),
+        "refusal names the config gate: {msg}"
+    );
+    assert!(
+        !msg.contains("forced"),
+        "fixed vocabulary — no OS/error text echo: {msg}"
+    );
+    // The refusal is BEFORE any spawn: no engine, no wc daemon, no kill.
+    assert_eq!(fx.spawner.spawn_count(), 0, "refusal precedes spawn");
+    assert!(fx.kill_log().is_empty());
+}
+
+#[test]
+fn entropy_failure_generation_marker_still_boots_when_channel_disabled() {
+    // Same forced entropy failure with the control channel OFF: the
+    // bearer is inert (the boot selector refuses the channel), so the
+    // historical lenient path stands — boot proceeds and the
+    // (non-secret) generation id still mints.
+    let fx = Fixture::new("n2-lenient-marker");
+    let mut spec = fx.spec();
+    spec.disable_hot_runtime = true;
+    let mut lc = fx.lifecycle(spec).with_entropy(Box::new(|_n| {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "forced"))
+    }));
+    fx.health_ok(5);
+    lc.start_or_restart_server(&*fx.spawner, &*fx.health, None)
+        .expect("inert bearer: boot proceeds on the lenient path");
+    let generation = lc.generation_id();
+    assert_eq!(generation.len(), 32, "generation id is hex(16 bytes)");
+    assert!(generation.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(!lc.control_token().is_empty());
 }
 
 #[test]

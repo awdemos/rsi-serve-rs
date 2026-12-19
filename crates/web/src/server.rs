@@ -434,6 +434,42 @@ where
     // script tags) must never be served with a stale or missing pin.
     let page_csp = crate::observatory::page_csp().map_err(WebError::Template)?;
     let listener = bind_listener(&format!("127.0.0.1:{}", config.port))?;
+    serve_on_bound(listener, config, page_csp, shutdown).await
+}
+
+/// Test-only seam (load-flake fix, zero behavior change): serve on a
+/// loopback listener the CALLER already bound on an OS-assigned port.
+/// [`serve`] binds `127.0.0.1:WebConfig::port` itself and stays the one
+/// production entry point; the tests' old probe-drop→re-bind dance left a
+/// window where a parallel test could steal the port (the rsi-web load
+/// flake). Passing a held listener removes the window structurally — same
+/// validation, guards, routes, and wire behavior as [`serve`].
+#[doc(hidden)]
+pub async fn serve_with_listener<F>(
+    listener: std::net::TcpListener,
+    config: WebConfig,
+    shutdown: F,
+) -> Result<(), WebError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    config.validate()?;
+    let page_csp = crate::observatory::page_csp().map_err(WebError::Template)?;
+    serve_on_bound(listener, config, page_csp, shutdown).await
+}
+
+/// Shared tail of [`serve`] and [`serve_with_listener`]: from an already
+/// bound std listener to the served axum app. Statement-for-statement the
+/// pre-seam `serve` body (bind → nonblocking → routes → graceful shutdown).
+async fn serve_on_bound<F>(
+    listener: std::net::TcpListener,
+    config: WebConfig,
+    page_csp: String,
+    shutdown: F,
+) -> Result<(), WebError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     listener.set_nonblocking(true)?;
     let listener = tokio::net::TcpListener::from_std(listener)?;
 

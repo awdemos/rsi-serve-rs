@@ -59,16 +59,22 @@
 //!   ensure_ascii=False)` uses `", "`/`": "` separators; the port uses
 //!   `serde_json` compact (structure identical, whitespace differs). The
 //!   history-result leg (`direct_goal.py:63`, `ensure_ascii=True`) IS
-//!   mirrored byte-for-byte by [`py_json_dumps_escaped`] except key order
-//!   (the port's maps are `BTreeMap`-sorted; no `preserve_order` in this
-//!   crate — no new deps).
+//!   mirrored byte-for-byte by [`py_json_dumps_escaped`] except key order:
+//!   maps are insertion-ordered (this crate declares `preserve_order` in
+//!   `runtime/Cargo.toml`; resolver-3 unification makes
+//!   `serde_json::Map` insertion-ordered workspace-wide), NOT
+//!   `BTreeMap`-sorted. No byte-exact consumer exists and dump length is
+//!   order-invariant, so prompt content and truncation-cap decisions are
+//!   stable — impact is cosmetic byte drift only.
 //! - Artifact JSON: `to_string_pretty` vs `json.dumps(indent=2)` — same
-//!   layout family, key order sorted (same reason).
+//!   layout family, insertion-ordered keys (same reason).
 //! - LLM-derived strings (`hypothesis`, `target_scope`, `summary`, and
 //!   history leaves) are passed through
 //!   [`sanitize_untrusted_text`](crate::investigator::sanitize_untrusted_text)
-//!   before board/stop composition and prompt re-entry (M4 hardening;
-//!   upstream composes raw). Clean inputs are byte-identical.
+//!   before board/stop composition, prompt re-entry, and artifact writes
+//!   (leaf-wise inside `write_artifact`; the `or_object` proposal error
+//!   embeds a char-capped value) (M4 hardening; upstream composes raw).
+//!   Clean inputs are byte-identical.
 //! - `req_id` nonce: upstream `uuid.uuid4().hex[:6]`; the port reads 3
 //!   bytes from `/dev/urandom` (no `uuid` dep) — same shape
 //!   `direct-{step}-{6 hex}`, different distribution source.
@@ -634,7 +640,14 @@ impl DirectGoalRunner {
     fn write_artifact(&self, step: u64, kind: &str, value: &Value) -> Result<(), DirectGoalError> {
         std::fs::create_dir_all(&self.root)?;
         let path = self.root.join(format!("{step:05}-{kind}.json"));
-        let mut text = serde_json::to_string_pretty(value)?;
+        // HARDENED vs upstream (D-L1): sanitize string leaves before the
+        // write — the same path prompt re-entry uses (compact_history).
+        // Upstream writes the raw proposal/result; serde keeps the FILE
+        // valid by JSON-escaping control chars, but any raw-rendering
+        // artifact consumer would then see agent-controlled bytes. Clean
+        // inputs are byte-identical.
+        let sanitized = sanitize_value_leaves(value.clone());
+        let mut text = serde_json::to_string_pretty(&sanitized)?;
         // CPython `json.dumps(..., indent=2)` writes no trailing newline;
         // keep the artifact byte-shape close (pretty printer may add none).
         if text.ends_with('\n') {
@@ -697,9 +710,13 @@ fn or_object(proposal: &Value, key: &str) -> Result<Map<String, Value>, DirectGo
     match proposal.get(key) {
         Some(v) if py_truthy(v) => match v {
             Value::Object(m) => Ok(m.clone()),
+            // HARDENED vs upstream (D-L1): the embedded value is
+            // char-capped — upstream formats the raw repr unbounded, so
+            // an agent-controlled value could blow up the error message.
+            // The serde rendering already escapes control chars.
             other => Err(DirectGoalError::Proposal(format!(
                 "{key} must be an object, got {}",
-                other
+                chars_take(&other.to_string(), 200)
             ))),
         },
         _ => Ok(Map::new()),
@@ -757,9 +774,11 @@ fn py_list_repr(items: &[&str]) -> String {
 }
 
 /// `json.dumps(value)` with CPython defaults (`direct_goal.py:63`):
-/// `ensure_ascii=True`, `", "`/`": "` separators. Key order is
-/// `BTreeMap`-sorted (documented deviation — no `preserve_order` in this
-/// crate). Non-ASCII and control characters are escaped `\uXXXX`.
+/// `ensure_ascii=True`, `", "`/`": "` separators. Key order follows
+/// `serde_json::Map` insertion order (this crate declares
+/// `preserve_order`; resolver-3 unification makes it workspace-wide) —
+/// NOT `BTreeMap`-sorted; rendered length is order-invariant. Non-ASCII
+/// and control characters are escaped `\uXXXX`.
 fn py_json_dumps_escaped(value: &Value) -> String {
     let mut out = String::new();
     py_dump(value, &mut out);
