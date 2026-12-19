@@ -1,0 +1,96 @@
+{
+  "absent": {
+    "ASCEND_VISIBLE_DEVICES": "",
+    "PATH": "/usr/bin"
+  },
+  "davinci_present": {
+    "GLOO_SOCKET_IFNAME": "eth0",
+    "HCCL_SOCKET_IFNAME": "eth0",
+    "LD_LIBRARY_PATH": "/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common",
+    "LD_PRELOAD": "/host-lib64/libhrn5-rdmav34.so",
+    "PATH": "",
+    "PYTHONPATH": "",
+    "TP_SOCKET_IFNAME": "eth0"
+  },
+  "driver_rdma_eth0": {
+    "ASCEND_VISIBLE_DEVICES": "0",
+    "GLOO_SOCKET_IFNAME": "eth0",
+    "HCCL_SOCKET_IFNAME": "eth0",
+    "LD_LIBRARY_PATH": "/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common",
+    "LD_PRELOAD": "/host-lib64/libhrn5-rdmav34.so",
+    "PATH": "",
+    "PYTHONPATH": "",
+    "TP_SOCKET_IFNAME": "eth0"
+  },
+  "merge_paths": {
+    "both": "a:b:c",
+    "both_none": "",
+    "dedup_order": "z:y:x",
+    "empty_first": "x:y",
+    "empty_strings": ""
+  },
+  "non_vllm_gate": {
+    "ASCEND_VISIBLE_DEVICES": "0",
+    "GLOO_SOCKET_IFNAME": "eth0",
+    "HCCL_SOCKET_IFNAME": "eth0",
+    "LD_LIBRARY_PATH": "/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common",
+    "LD_PRELOAD": "/host-lib64/libhrn5-rdmav34.so",
+    "PATH": "",
+    "PYTHONPATH": "",
+    "TP_SOCKET_IFNAME": "eth0"
+  },
+  "pid1_parse": {
+    "normal": {
+      "A": "b=c",
+      "ASCEND_VISIBLE_DEVICES": "***",
+      "EMPTY": "",
+      "PATH": "/usr/bin"
+    },
+    "oserror": {}
+  },
+  "pid1_prefix": {
+    "ASCEND_VISIBLE_DEVICES": "0",
+    "HCCL_IF_IP": "10.0.0.5",
+    "LD_LIBRARY_PATH": "/pid1:/cur",
+    "PATH": "/pid1/bin:/usr/bin",
+    "POD_IP": " 10.0.0.5 ",
+    "PYTHONPATH": "",
+    "VLLM_HOST_IP": "10.0.0.5"
+  },
+  "present_override_false": {
+    "ASCEND_VISIBLE_DEVICES": "0"
+  },
+  "vllm_fallback_absent": {
+    "ASCEND_CUSTOM_OPP_PATH": "@ENGINE_ROOT@/engine/vllm_ascend/_cann_ops_custom/vendors/aop:@ENGINE_ROOT@/engine/vllm_ascend/_cann_ops_custom/vendors/bop",
+    "ASCEND_VISIBLE_DEVICES": "0",
+    "GLOO_SOCKET_IFNAME": "eth0",
+    "HCCL_SOCKET_IFNAME": "eth0",
+    "LD_LIBRARY_PATH": "@ENGINE_ROOT@/engine/vllm_ascend/lib:@ENGINE_ROOT@/engine/vllm_ascend/_cann_ops_custom/vendors/bop/op_api/lib:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common",
+    "LD_PRELOAD": "/host-lib64/libhrn5-rdmav34.so",
+    "PATH": "",
+    "PYTHONPATH": "",
+    "TP_SOCKET_IFNAME": "eth0"
+  },
+  "vllm_find_spec": {
+    "ASCEND_CUSTOM_OPP_PATH": "@ENGINE_ROOT@/engine/vllm_ascend/_cann_ops_custom/vendors/aop:@ENGINE_ROOT@/engine/vllm_ascend/_cann_ops_custom/vendors/bop",
+    "ASCEND_VISIBLE_DEVICES": "0",
+    "GLOO_SOCKET_IFNAME": "eth0",
+    "HCCL_SOCKET_IFNAME": "eth0",
+    "LD_LIBRARY_PATH": "@ENGINE_ROOT@/engine/vllm_ascend/lib:@ENGINE_ROOT@/engine/vllm_ascend/_cann_ops_custom/vendors/bop/op_api/lib:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common",
+    "LD_PRELOAD": "/host-lib64/libhrn5-rdmav34.so",
+    "PATH": "",
+    "PYTHONPATH": "",
+    "TP_SOCKET_IFNAME": "eth0"
+  },
+  "vllm_package_roots": {
+    "ASCEND_CUSTOM_OPP_PATH": "@ENGINE_ROOT@/engine/vllm_ascend/_cann_ops_custom/vendors/aop:@ENGINE_ROOT@/engine/vllm_ascend/_cann_ops_custom/vendors/bop:/preset",
+    "ASCEND_VISIBLE_DEVICES": "0",
+    "GLOO_SOCKET_IFNAME": "eth0",
+    "HCCL_SOCKET_IFNAME": "eth0",
+    "LD_LIBRARY_PATH": "@ENGINE_ROOT@/engine/vllm_ascend/lib:@ENGINE_ROOT@/engine/vllm_ascend/_cann_ops_custom/vendors/bop/op_api/lib:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common",
+    "LD_PRELOAD": "/host-lib64/libhrn5-rdmav34.so",
+    "PATH": "",
+    "PYTHONPATH": "",
+    "TP_SOCKET_IFNAME": "eth0"
+  }
+}

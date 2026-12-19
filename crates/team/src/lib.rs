@@ -11,6 +11,7 @@
 //! match upstream verbatim.
 
 mod autoscale;
+pub mod doctor_adapter;
 mod manager;
 pub mod mock;
 mod notes;
@@ -22,6 +23,7 @@ pub use autoscale::{
     AgentStat, AgentWorkflowConfig, DemandContext, EvolverOutcome, FleetView, RetiredRole,
     WorkflowAndFleetEvolver,
 };
+pub use doctor_adapter::DeepSeekDoctorAdapter;
 pub use manager::{
     AgentLiveStats, AgentTeamManager, FleetAction, ManagerConfig, RemoveOutcome, SpawnOutcome,
     SpawnRequest, TopologyContext, WorkerInfo,
