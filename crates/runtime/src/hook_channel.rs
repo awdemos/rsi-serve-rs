@@ -278,8 +278,9 @@ impl RealHookChannel {
 
 /// Python `bool(x)` truthiness for a JSON value (used for the HTTP reply —
 /// hotswap.py:119 `bool(resp) and (all(resp) if isinstance(resp, list)
-/// else True)` — and for `info.get("ok", False)` at :121).
-fn py_truthy(v: &Value) -> bool {
+/// else True)` — for `info.get("ok", False)` at :121, and crate-wide for
+/// the probe-orchestration folds, lifecycle.py:184/214/216-217).
+pub(crate) fn py_truthy(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -688,6 +689,40 @@ impl VllmControlChannel {
             port: config.port,
             control_token: config.control_token,
         }
+    }
+
+    /// The raw `_vllm_control` (lifecycle.py:164-167): flat body +
+    /// bearer + capped timeout, returning the PARSED reply in ANY JSON
+    /// shape (upstream `_http_json_url` falls back to the raw text on
+    /// unparsable bodies). The [`HookChannel::send`] fold drops the
+    /// per-worker `results` list (hotswap.py:90-103 keeps only the first
+    /// bad/first worker); the operator probe must report every worker
+    /// (lifecycle.py:182-185), so it takes the raw reply instead.
+    /// Transport failures are [`HookError`]s; a non-object reply is the
+    /// CALLER's fold to reject (upstream `result.get(...)` on a str
+    /// raises AttributeError into the except path).
+    pub fn call_raw(
+        &self,
+        action: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Result<Value, HookError> {
+        let mut body = match params {
+            Value::Object(m) => m.clone(),
+            _ => serde_json::Map::new(),
+        };
+        body.insert("action".into(), json!(action));
+        let auth = format!("Bearer {}", self.control_token);
+        let resp_body = http_post_to(
+            "127.0.0.1",
+            self.port,
+            VLLM_CONTROL_PATH,
+            &Value::Object(body),
+            Some(&auth),
+            vllm_control_timeout(timeout),
+        )?;
+        Ok(serde_json::from_slice(&resp_body)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&resp_body).into_owned())))
     }
 }
 
