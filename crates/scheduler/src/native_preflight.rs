@@ -67,7 +67,10 @@
 //!   (`preserve_order` feature unification flips `Map` iteration order
 //!   between sibling-crate builds).
 //! - Record JSON uses `to_string_pretty` (upstream `indent=2` — same
-//!   layout family, key order sorted; direct_goal precedent).
+//!   layout family). Key order is NOT sorted: nested `serde_json::Map`
+//!   iteration is insertion-ordered (build-graph dependent since the
+//!   workspace `preserve_order` unification); the record is
+//!   diagnostic-only with no byte-exact consumer.
 //! - `json.dumps` default separators (`, `/`: `) render dict flag values
 //!   compactly in [`cli_flags`] — content identical.
 //! - Degenerate hardware views that raise upstream (`KeyError`/
