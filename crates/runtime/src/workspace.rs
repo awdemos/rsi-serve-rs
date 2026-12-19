@@ -89,6 +89,129 @@ pub struct CliFlagSchema {
 /// Parsed engine `--help` schema, keyed by underscore-normalized flag name.
 pub type CliSchema = BTreeMap<String, CliFlagSchema>;
 
+/// Validate one launch-update value against the parsed engine CLI schema —
+/// the schema leg of upstream `verify_role_write_acl_and_hygiene`
+/// (`governance/sandbox.py:685-699`): a bool flag must receive a JSON bool,
+/// and a value outside a flag's `choices` is rejected with the exact
+/// valid-choice list string.
+///
+/// Returns `Ok(())` when the key is absent from the schema (upstream only
+/// schema-checks keys it knows — the "does NOT exist" branch at
+/// `sandbox.py:669-675` needs the role's allowed-key list, which lives in
+/// the governance ACL layer) or the value is null (upstream `lv is not
+/// None` guard, `sandbox.py:685`).
+///
+/// HARDENED vs upstream: reason strings reproduce upstream's Python
+/// f-string output (`{lv!r}` repr, `{choices}` list repr) byte-for-byte for
+/// the scalar JSON shapes launch updates actually carry (strings, ints,
+/// bools); exotic values (floats/objects) fall back to a Rust-side repr
+/// that may differ in spacing from Python's.
+pub fn validate_launch_value_schema(
+    schema: &CliSchema,
+    key: &str,
+    value: &Value,
+) -> Result<(), String> {
+    // Upstream: `if cli_schema and lv is not None and lk in cli_schema` (:685).
+    if value.is_null() {
+        return Ok(());
+    }
+    let Some(meta) = schema.get(key) else {
+        return Ok(());
+    };
+    // sandbox.py:686-692 — bool flag type fence.
+    if meta.is_bool && !value.is_boolean() {
+        return Err(format!(
+            "CLI flag `--{}` is a boolean flag; pass `true` or `false` (got {})",
+            key.replace('_', "-"),
+            py_repr(value)
+        ));
+    }
+    // sandbox.py:693-699 — enum choices fence.
+    if let Some(choices) = &meta.choices
+        && !choices.is_empty()
+        && !choices.iter().any(|c| c == &py_str(value))
+    {
+        return Err(format!(
+            "Invalid enum value {} for `{}`! Exact valid choices in this engine build: {}",
+            py_repr(value),
+            key,
+            py_list_repr(choices)
+        ));
+    }
+    Ok(())
+}
+
+/// Validate every entry of a launch-update map against the schema; the
+/// first offending key (sorted, deterministic) wins — mirrors upstream's
+/// first-reject-wins loop over `merged_launch_checks` (`sandbox.py:676`).
+pub fn validate_launch_updates_schema(
+    schema: &CliSchema,
+    updates: &Map<String, Value>,
+) -> Result<(), String> {
+    let mut keys: Vec<&String> = updates.keys().collect();
+    keys.sort();
+    for key in keys {
+        // Safety: key came from `updates` itself.
+        let value = updates.get(key).expect("key from updates");
+        validate_launch_value_schema(schema, key, value)?;
+    }
+    Ok(())
+}
+
+/// Python `str()` of a JSON scalar, for upstream's `str(lv) not in choices`
+/// membership test (`sandbox.py:696`).
+fn py_str(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Null => "None".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Python `repr()` of a JSON scalar, for upstream's `{lv!r}` interpolations
+/// (`sandbox.py:690, 697`). Strings are single-quoted with backslash/quote
+/// escaping; bools render `True`/`False`; numbers render bare.
+fn py_repr(v: &Value) -> String {
+    match v {
+        Value::String(s) => {
+            let mut out = String::from("'");
+            for c in s.chars() {
+                match c {
+                    '\\' => out.push_str("\\\\"),
+                    '\'' => out.push_str("\\'"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    other => out.push(other),
+                }
+            }
+            out.push('\'');
+            out
+        }
+        Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Null => "None".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Python list `repr` for the choices fence message
+/// (`sandbox.py:697`: `{choices}` → `['auto', 'deepgemm', 'cutedsl']`).
+fn py_list_repr(items: &[String]) -> String {
+    let inner: Vec<String> = items
+        .iter()
+        .map(|s| {
+            let mut out = String::from("'");
+            out.push_str(&s.replace('\\', "\\\\").replace('\'', "\\'"));
+            out.push('\'');
+            out
+        })
+        .collect();
+    format!("[{}]", inner.join(", "))
+}
+
 // ---------------------------------------------------------------------------
 // subprocess helper (timeout via try_wait polling; output via temp files)
 // ---------------------------------------------------------------------------
