@@ -57,7 +57,7 @@ use rsi_runtime::ablation::{
     GoldenMode, VERIFY_TIMEOUT, VerifyLosslessOptions, run_verify_lossless,
 };
 
-use super::sys;
+use super::{sys, write_no_follow};
 
 /// Upstream `timeout_s: int = 900` readiness deadline (run_3way_ablation.py:145).
 const READY_TIMEOUT: Duration = Duration::from_secs(900);
@@ -75,9 +75,13 @@ const LOG_TAIL_CHARS: usize = 3000;
 /// Engine-written artifacts are stat-capped before reading (mirrors
 /// rsi-runtime's `MAX_ARTIFACT_READ`, workspace.rs:1194 — pub(crate) there).
 const MAX_ARTIFACT_READ: u64 = 8 * 1024 * 1024;
-/// Signal numbers (Linux; upstream uses `signal.SIGTERM`/`SIGKILL`).
+/// Signal numbers (Linux; upstream uses `signal.SIGTERM`/`signal.SIGKILL`).
 const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
+/// `ENXIO` (Linux): `open(2)` of a FIFO with no reader fails with this
+/// under `O_NONBLOCK`. Declared here because the cli crate carries no libc
+/// dependency — same stance as the `sys` module's hand-declared constants.
+const ENXIO: i32 = 6;
 /// Upstream harness fallbacks when neither flag nor preset supplies a value
 /// (run_3way_ablation.py:264-267).
 const FALLBACK_WORKLOAD: (u64, u64, u64, u64) = (48, 48, 3840, 192);
@@ -415,7 +419,7 @@ fn run_inner(args: &AblationArgs) -> Result<ExitCode, String> {
     }
     let summary_value = results.get("summary").cloned().unwrap_or(Value::Null);
     let text = serde_json::to_string_pretty(&Value::Object(results)).map_err(|e| e.to_string())?;
-    fs::write(out_p, text).map_err(|e| format!("write {}: {e}", out_p.display()))?;
+    write_summary(out_p, &text)?;
     println!(
         "ABLATION_SUMMARY:{}",
         serde_json::to_string(&summary_value).unwrap_or_default()
@@ -596,7 +600,13 @@ impl Harness {
             "[{scenario}] Starting MODE={mode} on port {port} (log={}) ...",
             log_path.display()
         );
-        let log_file = fs::File::create(&log_path)
+        // HARDENED vs upstream (run_3way_ablation.py:185-188 opens the log
+        // plainly and hands the fd to Popen): the log open is no-follow
+        // (M4 write-sites hand-off) — a symlink planted in TMPDIR must not
+        // redirect the engine's stdout/stderr into a victim file, and a
+        // planted FIFO must not hang the harness. Regular-file behavior
+        // (create + truncate + shared fd for stdout/stderr) is unchanged.
+        let log_file = open_log_no_follow(&log_path)
             .map_err(|e| format!("create {}: {e}", log_path.display()))?;
         let t_boot0 = Instant::now();
         // `start_new_session=True` parity (:196): setsid in pre_exec so the
@@ -917,6 +927,78 @@ fn new_session(mut cmd: Command) -> Command {
     cmd
 }
 
+/// Report write (:316-319) via the no-follow primitive (M4 write-sites
+/// hand-off, task-writesites.md row 1): a symlink planted at the output
+/// path is a typed refusal — never a truncate/write into the link target.
+/// Reuses the cli crate's established `write_no_follow` (commands/mod.rs,
+/// M3 adv-review M-2 sweep): `O_EXCL` tmp in the same dir + `rename`, so
+/// regular-file output is byte-identical to the old `fs::write` (same
+/// bytes at the same path; upstream `out_p.write_text`
+/// run_3way_ablation.py:316-319 follows links).
+fn write_summary(out_p: &Path, text: &str) -> Result<(), String> {
+    write_no_follow(out_p, text.as_bytes()).map_err(|e| format!("write {}: {e}", out_p.display()))
+}
+
+/// Open the per-mode server log for writing without ever following a
+/// symlink at the final component, and without blocking on a planted FIFO
+/// (M4 write-sites hand-off, task-writesites.md row 2). The natural
+/// primitive — `rsi_runtime`'s `open_log_no_follow` (spawner.rs, M4
+/// write-sites closure) — is private to that crate and outside this
+/// task's scope, so the same semantics are inlined here with the cli's
+/// zero-new-deps `sys` constants (the M3 M-3 `board::open_no_follow`
+/// pattern the `sys` module already mirrors): `O_NOFOLLOW|O_NONBLOCK`
+/// open + `fstat` regular-file gate ON THE OPENED FD. A plant in TMPDIR
+/// must not redirect the engine's stdout/stderr into a victim, nor hang
+/// the harness on a FIFO (upstream `log_path.open("w")` + Popen redirect,
+/// run_3way_ablation.py:185-188, does both). Regular-file behavior
+/// (create + truncate + writable fd, dup'd into the child below) is
+/// unchanged.
+fn open_log_no_follow(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Friendly typed refusal for the common plant (diagnostic quality);
+    // the atomic O_NOFOLLOW open below is the actual authority, so a swap
+    // between this check and the open can only make the open fail, never
+    // redirect.
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to open log: path is a symlink",
+        ));
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(sys::O_NOFOLLOW | sys::O_NONBLOCK)
+        .open(path);
+    let file = match file {
+        Ok(file) => file,
+        Err(e) => {
+            // ENXIO on open: the path is a FIFO with no reader — the same
+            // plant class as the symlink, refused with the same typed
+            // message (O_NONBLOCK already kept this from hanging).
+            if e.raw_os_error() == Some(ENXIO) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to open log: not a regular file (FIFO with no reader)",
+                ));
+            }
+            return Err(e);
+        }
+    };
+    // fstat ON THE OPENED FD: the type check applies to the inode we hold,
+    // closing the check/open TOCTOU.
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to open log: not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -1107,6 +1189,86 @@ mod tests {
         fs::write(releases.join("notadir.txt"), "").unwrap();
         let names = list_scenarios(&dir.join("engines")).unwrap();
         assert_eq!(names, vec!["a".to_string(), "b".to_string()]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    // M4 write-sites hand-off (task-writesites.md rows 1-2): the report
+    // write and the server-log open refuse planted links; regular-file
+    // behavior (and thus the summary/log byte formats) is unchanged.
+    #[test]
+    fn summary_write_refuses_planted_symlink_and_writes_regular() {
+        let dir = tempfile_dir("wsite");
+        // Planted symlink: typed refusal, victim byte-intact, plant
+        // untouched (no write-through, no silent link replacement).
+        let victim = dir.join("victim.json");
+        fs::write(&victim, b"PRECIOUS").unwrap();
+        let out = dir.join("out.json");
+        std::os::unix::fs::symlink(&victim, &out).unwrap();
+        let err = write_summary(&out, "{\"summary\":1}").unwrap_err();
+        assert!(err.contains("path is a symlink"), "{err}");
+        assert_eq!(fs::read(&victim).unwrap(), b"PRECIOUS");
+        assert!(fs::symlink_metadata(&out).unwrap().file_type().is_symlink());
+        // Dangling symlink: refused, target never materialized.
+        let dangle = dir.join("dangle.json");
+        std::os::unix::fs::symlink(dir.join("never.json"), &dangle).unwrap();
+        assert!(write_summary(&dangle, "{}").is_err());
+        assert!(!dir.join("never.json").exists());
+        // Regular path: byte-identical output (format unchanged) and
+        // overwrite parity with the old fs::write.
+        let text = "{\n  \"summary\": {\n    \"lossless_passed\": true\n  }\n}";
+        let reg = dir.join("report.json");
+        write_summary(&reg, text).unwrap();
+        assert_eq!(fs::read(&reg).unwrap(), text.as_bytes());
+        write_summary(&reg, "second").unwrap();
+        assert_eq!(fs::read(&reg).unwrap(), b"second");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn scenario_log_open_refuses_plants_and_truncates_regular() {
+        let dir = tempfile_dir("logopen");
+        // Planted symlink: typed refusal, victim untouched — the fd must
+        // never land on the target (no truncate, no write-through).
+        let victim = dir.join("victim.log");
+        fs::write(&victim, b"PRECIOUS").unwrap();
+        let link = dir.join("ablation_x_minimal.server.log");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let err = open_log_no_follow(&link).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("path is a symlink"), "{err}");
+        assert_eq!(fs::read(&victim).unwrap(), b"PRECIOUS");
+        // Dangling symlink: refused, target never materialized.
+        let dangle = dir.join("dangle.log");
+        std::os::unix::fs::symlink(dir.join("never.log"), &dangle).unwrap();
+        assert!(open_log_no_follow(&dangle).is_err());
+        assert!(!dir.join("never.log").exists());
+        // Planted FIFO (no reader): ENXIO mapped to the same typed refusal
+        // — no hang (O_NONBLOCK), no write-through.
+        let fifo = dir.join("plant.fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success(),
+            "mkfifo must exist on the test host"
+        );
+        let err = open_log_no_follow(&fifo).unwrap_err();
+        assert!(err.to_string().contains("FIFO"), "{err}");
+        // Regular path: create + truncate + writable fd (File::create
+        // parity — the harness dups this fd into the engine's
+        // stdout/stderr), including truncation of a longer stale file.
+        let log = dir.join("ablation_real_minimal.server.log");
+        fs::write(&log, b"STALE-LONGER-PAYLOAD").unwrap();
+        {
+            let mut f = open_log_no_follow(&log).unwrap();
+            f.write_all(b"NEW").unwrap();
+        }
+        assert_eq!(fs::read(&log).unwrap(), b"NEW");
+        // An absent log is created fresh.
+        let fresh = dir.join("fresh.log");
+        drop(open_log_no_follow(&fresh).unwrap());
+        assert!(fresh.is_file());
         fs::remove_dir_all(&dir).ok();
     }
 
