@@ -4,8 +4,8 @@
 //! gate; AST hygiene fences land with Task 2's ast_digest).
 
 use rsi_governance::sandbox::{
-    AclViolation, Role, RoleAcl, check_cuda_ext_permission, is_foreign_or_unused_file, role_acl,
-    role_write_acls, verify_write_acl,
+    AclViolation, Role, RoleAcl, check_cuda_ext_permission, check_engine_internal_fence,
+    is_foreign_or_unused_file, role_acl, role_write_acls, verify_write_acl,
 };
 use rsi_governance::{
     CudaExtensionSpec, FROZEN_CORE_PATTERNS, FileEdit, IMMUTABLE_LAUNCH_KEYS, PatchRequest,
@@ -510,4 +510,62 @@ fn cuda_ext_permission_enforced_against_role_acl_table() {
         msg.contains("schedule") && msg.contains("orsi_evil") && msg.contains("allow_cuda_ext"),
         "violation message must cite the fence, got: {msg}"
     );
+}
+
+/// Hostile test for the Engine-Internal Optimization Mode fence — mirrors
+/// upstream `tests/test_engine_internal_and_fasteval.py:40-64`
+/// (`test_engine_internal_only_blocks_cli_flags_and_allows_engine_code`):
+/// mode flag on → external `launch_updates` rejected with the byte-exact
+/// upstream reason; engine-code edits (and cuda extensions) stay allowed.
+#[test]
+fn engine_internal_only_blocks_cli_flags_and_allows_engine_code() {
+    // 1. External CLI launch override → rejected, byte-exact reason.
+    let mut cli_req = req_with_role("schedule");
+    cli_req.target_scope = "launch::chunked_prefill_size".into();
+    cli_req.hypothesis = "Change CLI flag".into();
+    cli_req.launch_updates =
+        Map::from_iter([(
+            "chunked_prefill_size".to_string(),
+            json!(16384),
+        )]);
+    let err = check_engine_internal_fence(true, false, &cli_req)
+        .expect_err("engine-internal mode must reject external launch overrides");
+    assert!(matches!(err, AclViolation::EngineInternalMode));
+    assert_eq!(
+        err.to_string(),
+        "Engine-Internal Optimization Mode is active (`--engine-internal-only`): \
+         external CLI `launch_overrides` and `env_overrides` MUST remain empty `{}`! \
+         Implement optimizations directly inside the inference engine source/Triton/CUDA/Ascend \
+         kernels (`search_replace_blocks` / `edits` / `cuda_extension`) so the patched engine \
+         works out-of-the-box with zero external flag changes.",
+        "reject reason must be byte-exact vs governance/sandbox.py:626-630"
+    );
+
+    // 2. Env overrides are fenced the same way (upstream `req.env_updates`).
+    let mut env_req = req_with_role("kernel_norm");
+    env_req.env_updates = Map::from_iter([(
+        "ORSI_EXPERIMENT".to_string(),
+        json!("1"),
+    )]);
+    assert!(matches!(
+        check_engine_internal_fence(true, false, &env_req),
+        Err(AclViolation::EngineInternalMode)
+    ));
+
+    // 3. Engine-code path stays allowed: plain edits and cuda extensions
+    //    pass the fence (their own ACLs are checked elsewhere).
+    let mut code_req = req_with_role("kernel_norm");
+    code_req.target_scope = "python/sglang/srt/layers/layernorm.py::forward_norm".into();
+    code_req.edits = vec![FileEdit {
+        file_path: "python/sglang/srt/layers/layernorm.py".into(),
+        symbol_name: "forward_norm".into(),
+        search_code: "    return x * (x.pow(2).mean(-1, keepdim=True) + eps).rsqrt()".into(),
+        replace_code: "    return x.square().mean(-1, keepdim=True) + eps).rsqrt()".into(),
+    }];
+    assert!(check_engine_internal_fence(true, false, &code_req).is_ok());
+
+    // 4. Startup patches are exempt (upstream `and not startup`, :623).
+    assert!(check_engine_internal_fence(true, true, &cli_req).is_ok());
+    // 5. Mode off → everything passes this fence.
+    assert!(check_engine_internal_fence(false, false, &cli_req).is_ok());
 }
