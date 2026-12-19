@@ -815,6 +815,98 @@ fn build_env_injects_markers_offline_and_admin() {
     assert!(jit.join("triton").is_dir());
 }
 
+// -- native-env composition (gap #6/#7 lifecycle wiring point) ---------------
+
+/// Fake pod probe: Ascend device + driver lib64 + eth0 present; RDMA lib
+/// and vllm_ascend origin absent — the enrichment is limited to exactly
+/// the legs the probe claims (nothing synthesized).
+struct AscendFakeProbe;
+
+impl rsi_runtime::native_env::NativeEnvProbe for AscendFakeProbe {
+    fn path_exists(&self, p: &Path) -> bool {
+        p == Path::new("/dev/davinci_manager") || p == Path::new("/sys/class/net/eth0")
+    }
+    fn path_is_dir(&self, p: &Path) -> bool {
+        p == Path::new("/usr/local/Ascend/driver/lib64")
+    }
+    fn path_is_file(&self, _p: &Path) -> bool {
+        false
+    }
+    fn read_dir_sorted(&self, _p: &Path) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    fn vllm_ascend_spec_origin(&self) -> Option<PathBuf> {
+        None
+    }
+}
+
+/// Off-pod identity: no davinci device → `native_environment` returns its
+/// input unchanged, so the override loop alone decides the env (the
+/// 0-GPU/mock default path stays byte-identical).
+#[test]
+fn build_env_native_enrichment_inert_without_ascend() {
+    struct InertProbe;
+    impl rsi_runtime::native_env::NativeEnvProbe for InertProbe {
+        fn path_exists(&self, _p: &Path) -> bool {
+            false
+        }
+        fn path_is_dir(&self, _p: &Path) -> bool {
+            false
+        }
+        fn path_is_file(&self, _p: &Path) -> bool {
+            false
+        }
+        fn read_dir_sorted(&self, _p: &Path) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn vllm_ascend_spec_origin(&self) -> Option<PathBuf> {
+            None
+        }
+    }
+    let fx = Fixture::new("env-native-inert");
+    let mut spec = fx.spec();
+    spec.env_overrides = vec![(
+        "LD_LIBRARY_PATH".to_owned(),
+        "/opt/operator/libs".to_owned(),
+    )];
+    let lc = fx.lifecycle(spec).with_native_probe(Box::new(InertProbe));
+    let env = lc.build_env();
+    assert_eq!(
+        env_of(&env, "LD_LIBRARY_PATH").as_deref(),
+        Some("/opt/operator/libs")
+    );
+    assert!(env_of(&env, "HCCL_SOCKET_IFNAME").is_none());
+    assert!(env_of(&env, "LD_PRELOAD").is_none());
+}
+
+/// Override-wins ordering (upstream lifecycle.py:80): the native
+/// enrichment composes into the base FIRST, then `env_overrides` merges
+/// path-like keys with the operator value in front.
+#[test]
+fn build_env_native_enrichment_composes_before_operator_overrides() {
+    let fx = Fixture::new("env-native");
+    let mut spec = fx.spec();
+    spec.env_overrides = vec![(
+        "LD_LIBRARY_PATH".to_owned(),
+        "/opt/operator/libs".to_owned(),
+    )];
+    let lc = fx
+        .lifecycle(spec)
+        .with_native_probe(Box::new(AscendFakeProbe));
+    let env = lc.build_env();
+    let ll = env_of(&env, "LD_LIBRARY_PATH").expect("LD_LIBRARY_PATH");
+    let parts: Vec<&str> = ll.split(':').collect();
+    assert_eq!(
+        parts.first(),
+        Some(&"/opt/operator/libs"),
+        "operator override wins positionally"
+    );
+    assert!(
+        parts.contains(&"/usr/local/Ascend/driver/lib64"),
+        "native driver-dir enrichment composed into the base"
+    );
+}
+
 #[test]
 fn build_env_control_token_only_when_vllm_control_enabled() {
     let fx = Fixture::new("env-token");
