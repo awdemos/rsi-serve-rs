@@ -1820,6 +1820,10 @@ fn write_script(path: &Path, body: &str) {
 
 #[test]
 fn real_cli_launcher_timeout_kills_fd_holding_process_group() {
+    // Serialize the spawn (see FENCE_SPAWN_LOCK): concurrent write+exec of
+    // fresh scripts races ETXTBSY on this host; the fence semantics are
+    // unaffected by who goes first.
+    let _fence = fence_lock();
     // Hostile (M4-delta M2): the CLI hangs while a forked grandchild keeps
     // stdout+stderr open. Upstream `subprocess.run(timeout=...)`
     // (investigator.py:562-568, TimeoutExpired at :588-597) bounds the wall
@@ -1870,6 +1874,10 @@ fn real_cli_launcher_timeout_kills_fd_holding_process_group() {
 
 #[test]
 fn real_cli_launcher_success_path_bounded_with_fd_holding_grandchild() {
+    // Serialize the spawn (see FENCE_SPAWN_LOCK): concurrent write+exec of
+    // fresh scripts races ETXTBSY on this host; the fence semantics are
+    // unaffected by who goes first.
+    let _fence = fence_lock();
     // Hostile (M4-delta M2), success leg: the child exits 0 immediately but
     // a backgrounded holder keeps the stdout write end open. The post-exit
     // stdout drain must be bounded (pre-fix: `read_to_end` blocked until the
@@ -1896,6 +1904,10 @@ fn real_cli_launcher_success_path_bounded_with_fd_holding_grandchild() {
 
 #[test]
 fn real_cli_launcher_captures_stdout_and_exit_code() {
+    // Serialize the spawn (see FENCE_SPAWN_LOCK): concurrent write+exec of
+    // fresh scripts races ETXTBSY on this host; the fence semantics are
+    // unaffected by who goes first.
+    let _fence = fence_lock();
     // Positive control for the fence rewrite: ordinary capture is intact.
     let t = TempDir::new("cli-ok");
     let script = t.path().join("ok.sh");
@@ -1909,6 +1921,224 @@ fn real_cli_launcher_captures_stdout_and_exit_code() {
         .unwrap();
     assert_eq!(res.code, 3);
     assert!(res.stdout.contains("hello-out"), "got {:?}", res.stdout);
+}
+
+/// VmHWM: peak resident-set high-water mark (kB) since process start. A
+/// high-water mark never comes back down — exactly what a "the detached
+/// drainer must not buffer the stream" assertion needs to observe
+/// (hook_channel.rs `vm_hwm_kb` precedent).
+fn vm_hwm_kb() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").expect("proc status");
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .and_then(|v| v.trim().trim_end_matches(" kB").trim().parse().ok())
+        .expect("VmHWM line")
+}
+
+/// The fence tests are this binary's only subprocess spawners, but they
+/// run as parallel test threads — and this host's filesystem surfaces a
+/// concurrent-spawn ETXTBSY (os error 26) race on freshly written
+/// executables (reproduced standalone at ~4%/spawn under 6 threads;
+/// clean single-threaded, clean on tmpfs; NOT related to the fence
+/// semantics under test). Serialize the family so at most one
+/// write+spawn pair is in flight (hook_channel lock-serialized /proc
+/// precedent). Test-harness only: no assertion, no production path
+/// touched; poisoning is ignored so a failing test cannot cascade.
+static FENCE_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+fn fence_lock() -> std::sync::MutexGuard<'static, ()> {
+    FENCE_SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The stdout sink cap class the fence must enforce (same 1 MiB class as
+/// the stderr sink — `CLI_STDERR_SINK_CAP` in investigator.rs). The test
+/// pins the VALUE independently so a cap regression is red, not just the
+/// marker text.
+const STDOUT_SINK_CAP_KB: usize = 1024;
+
+#[test]
+fn real_cli_launcher_stdout_drain_is_capped_and_flags_truncation() {
+    // Serialize the spawn (see FENCE_SPAWN_LOCK): concurrent write+exec of
+    // fresh scripts races ETXTBSY on this host; the fence semantics are
+    // unaffected by who goes first.
+    let _fence = fence_lock();
+    // Hostile (M4 fix-verification NEW-1): a forked grandchild streams
+    // 4x the cap (4 MiB) of stdout through the inherited fd while the
+    // child exits 0. The post-exit drain must accumulate at most the
+    // 1 MiB sink class — never the stream — and record the truncation
+    // with a typed marker instead of silently handing the decision layer
+    // capped JSON. (Streamer backgrounded: the drain only starts after
+    // the child is reaped, so an in-child stream would deadlock on the
+    // 64 KiB pipe — the same shape as the exit-holder precedent.)
+    let t = TempDir::new("cli-cap");
+    let script = t.path().join("stream.sh");
+    write_script(
+        &script,
+        "(head -c 4194304 /dev/zero | tr '\\0' 'x') &\nexit 0\n",
+    );
+    let before = vm_hwm_kb();
+    let res = RealCliLauncher
+        .run(
+            &[script.display().to_string()],
+            t.path(),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+    let delta_kb = vm_hwm_kb().saturating_sub(before);
+    assert_eq!(res.code, 0, "streaming child exit status lost");
+    let cap = STDOUT_SINK_CAP_KB * 1024;
+    assert!(
+        res.stdout.len() >= cap && res.stdout.len() <= cap + 128,
+        "stdout sink grew to {} bytes of a 4 MiB stream — the drain must \
+         cap at 1 MiB (+ marker), never buffer the stream",
+        res.stdout.len()
+    );
+    assert!(
+        res.stdout
+            .contains("[stdout truncated: exceeded 1 MiB sink cap]"),
+        "typed truncation marker missing from capped output"
+    );
+    assert!(
+        delta_kb < 16 * 1024,
+        "drain buffered {delta_kb} KiB — the sink must stay at the cap class"
+    );
+}
+
+#[test]
+fn real_cli_launcher_detached_stdout_drainer_is_memory_bounded_under_a_flood() {
+    // Serialize the spawn (see FENCE_SPAWN_LOCK): concurrent write+exec of
+    // fresh scripts races ETXTBSY on this host; the fence semantics are
+    // unaffected by who goes first.
+    let _fence = fence_lock();
+    // Hostile (M4 fix-verification NEW-1), the exact residual shape: the
+    // child exits 0 immediately while a forked grandchild streams a
+    // self-limiting 128 MiB firehose through the inherited stdout fd.
+    // The pre-fix detached drainer `read_to_end`'d into an UNBOUNCED
+    // Vec — memory grew with the stream, not the cap. The drainer must
+    // grow by the cap, never the stream (VmHWM high-water delta), and
+    // the caller must still get its output back inside the 300 ms
+    // drain grace (truncate-never-block preserved).
+    let t = TempDir::new("cli-flood-mem");
+    let pidfile = t.path().join("streamer.pid");
+    let script = t.path().join("flood.sh");
+    write_script(
+        &script,
+        &format!(
+            "(head -c 134217728 /dev/zero | tr '\\0' 'x') & echo $! > '{}'\nexit 0\n",
+            pidfile.display()
+        ),
+    );
+    let before = vm_hwm_kb();
+    let start = std::time::Instant::now();
+    let res = RealCliLauncher.run(
+        &[script.display().to_string()],
+        t.path(),
+        Duration::from_secs(10),
+    );
+    let elapsed = start.elapsed();
+    let out = match res {
+        Ok(o) => o,
+        Err(e) => panic!("expected early-exit Ok, got {e:?}"),
+    };
+    assert_eq!(out.code, 0);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "stdout drain outlived the grace under a flood: {elapsed:?}"
+    );
+    // Bounded output on every branch: either the capped sink with the
+    // typed marker (flood ended inside the grace) or the abandoned
+    // empty output (holder still streaming) — never flood-sized bytes.
+    let cap = STDOUT_SINK_CAP_KB * 1024;
+    assert!(
+        out.stdout.len() <= cap + 128,
+        "stdout grew to {} bytes — the detached drainer must cap, never buffer",
+        out.stdout.len()
+    );
+    if !out.stdout.is_empty() {
+        assert!(
+            out.stdout
+                .contains("[stdout truncated: exceeded 1 MiB sink cap]"),
+            "capped flood output must carry the typed truncation marker"
+        );
+    }
+    // Wait for the (self-limiting) streamer to die so the drainer has
+    // observed EOF; VmHWM already recorded whatever it buffered alive.
+    let pid: u32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    for _ in 0..600 {
+        if !proc.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    let delta_kb = vm_hwm_kb().saturating_sub(before);
+    assert!(
+        delta_kb < 16 * 1024,
+        "detached stdout drainer buffered {delta_kb} KiB of a 131072 KiB \
+         flood — it must grow by the 1 MiB cap, never by the stream"
+    );
+}
+
+#[test]
+fn real_cli_launcher_timeout_ladder_fires_under_a_stdout_flood() {
+    // Serialize the spawn (see FENCE_SPAWN_LOCK): concurrent write+exec of
+    // fresh scripts races ETXTBSY on this host; the fence semantics are
+    // unaffected by who goes first.
+    let _fence = fence_lock();
+    // Family extension of
+    // `real_cli_launcher_timeout_kills_fd_holding_process_group` (the
+    // M4 fence precedent): same hanging child + fd-holding grandchild,
+    // but the holder STREAMS stdout into the pipe. The stdout cap must
+    // not disturb the deadline teardown: SIGTERM → poll → SIGKILL still
+    // fires at ~timeout and takes the whole process group with it.
+    let t = TempDir::new("cli-flood-timeout");
+    let pidfile = t.path().join("holder.pid");
+    let script = t.path().join("flood-hang.sh");
+    write_script(
+        &script,
+        &format!(
+            "(head -c 1048576 /dev/zero | tr '\\0' 'x'; sleep 12) & echo $! > '{}'\nwait\n",
+            pidfile.display()
+        ),
+    );
+    let start = std::time::Instant::now();
+    let res = RealCliLauncher.run(
+        &[script.display().to_string()],
+        t.path(),
+        Duration::from_secs(1),
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(res, Err(CliRunFailure::TimedOut)),
+        "expected TimedOut under flood, got {res:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "fence overshot deadline under flood: {elapsed:?}"
+    );
+    // The streaming fd-holder died with the group (killed, not orphaned).
+    let pid: u32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let proc = PathBuf::from(format!("/proc/{pid}"));
+    for _ in 0..50 {
+        if !proc.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !proc.exists(),
+        "streaming grandchild pid {pid} survived the group kill"
+    );
 }
 
 // ---------------------------------------------------------------------------
