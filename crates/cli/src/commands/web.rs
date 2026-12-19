@@ -118,6 +118,25 @@ pub fn parse_clusters_json(text: &str) -> std::result::Result<Vec<RemoteClusterM
     Ok(parse_remote_clusters(&value))
 }
 
+/// Cap for the `--clusters-json` file read (M4 bootwire L2): the same
+/// 8 MiB class as the served-body cap ([`rsi_web::MAX_SERVED_BODY`]) —
+/// a cluster inventory is a short JSON array, and anything this size is
+/// hostile or a misconfiguration, never a real inventory.
+pub const CLUSTERS_JSON_CAP: u64 = 8 << 20;
+
+/// Load + validate a `--clusters-json` file under the bootwire-L2 bound:
+/// capped no-follow read ([`rsi_web::read_text_capped`] — the board-read
+/// pattern: stat precheck on the opened fd, `take(cap + 1)` chunk-wise
+/// read, `O_NOFOLLOW | O_NONBLOCK` open so a planted symlink is refused
+/// and a planted FIFO cannot hang boot) THEN the fail-closed array
+/// validation ([`parse_clusters_json`]). Fixed refusal strings; the
+/// document content and the OS error text are never echoed.
+pub fn load_clusters_json(path: &str) -> std::result::Result<Vec<RemoteClusterMeta>, String> {
+    let text = rsi_web::read_text_capped(Path::new(path), CLUSTERS_JSON_CAP)
+        .map_err(|e| format!("clusters-json read refused ({e}) — refusing"))?;
+    parse_clusters_json(&text)
+}
+
 pub fn run(args: WebArgs) -> ExitCode {
     // Single-threaded runtime suffices: one axum serve + signal tasks
     // (same shape as `start`, start.rs:198).
@@ -222,9 +241,7 @@ async fn execute(args: &WebArgs) -> Result<()> {
     let remote_clusters = if args.clusters_json.is_empty() {
         Vec::new()
     } else {
-        let text = std::fs::read_to_string(Path::new(&args.clusters_json))
-            .with_context(|| format!("failed to read {}", args.clusters_json))?;
-        parse_clusters_json(&text).map_err(anyhow::Error::msg)?
+        load_clusters_json(&args.clusters_json).map_err(anyhow::Error::msg)?
     };
 
     // 2. Token fail-closed (no token => typed refusal, never a serve).
@@ -371,6 +388,102 @@ mod tests {
         // Truncated document → same fixed refusal.
         let e = parse_clusters_json("[{\"id\":").unwrap_err();
         assert!(e.contains("not valid JSON"), "{e}");
+    }
+
+    // -----------------------------------------------------------------------
+    // M4 bootwire L2 — the `--clusters-json` read is bounded: stat precheck
+    // + capped chunk-wise read + symlink/FIFO refusal (the board-read
+    // pattern). A huge file is refused BEFORE buffering; a planted symlink
+    // or FIFO never hangs or redirects boot.
+    // -----------------------------------------------------------------------
+
+    fn clusters_tmpdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rsi-clusters-json-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn clusters_json_oversize_is_refused_before_buffering() {
+        let dir = clusters_tmpdir("oversize");
+        let fp = dir.join("clusters.json");
+        // Sparse file over the cap: the fstat precheck must refuse without
+        // reading a single byte (a real 8 MiB+ write would also pass, but
+        // the sparse form proves the bound is the stat, not the buffer).
+        let f = std::fs::File::create(&fp).unwrap();
+        f.set_len(CLUSTERS_JSON_CAP + 1).unwrap();
+        let e = load_clusters_json(fp.to_str().unwrap()).unwrap_err();
+        assert!(e.contains("read refused"), "{e}");
+        assert!(e.contains("cap") || e.contains("exceeds"), "{e}");
+        // One byte under the cap: the stat precheck passes (the read then
+        // fails JSON validation — pinned separately below).
+        f.set_len(CLUSTERS_JSON_CAP - 1).unwrap();
+        drop(f);
+        let e = load_clusters_json(fp.to_str().unwrap()).unwrap_err();
+        assert!(e.contains("not valid JSON") || e.contains("array"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clusters_json_symlink_and_fifo_are_refused_not_followed() {
+        let dir = clusters_tmpdir("link");
+        let victim = dir.join("victim.json");
+        std::fs::write(&victim, b"[{\"id\":\"victim\"}]").unwrap();
+        let fp = dir.join("clusters.json");
+        // Planted symlink at the flag path: refused (O_NOFOLLOW), victim
+        // never parsed — the boot dies with a typed refusal, not the target.
+        std::os::unix::fs::symlink(&victim, &fp).unwrap();
+        let e = load_clusters_json(fp.to_str().unwrap()).unwrap_err();
+        assert!(e.contains("read refused"), "{e}");
+        assert!(
+            !e.contains("victim"),
+            "refusal must not echo content or target: {e}"
+        );
+        std::fs::remove_file(&fp).unwrap();
+        // Planted FIFO: O_NONBLOCK open returns immediately and the
+        // regular-file check refuses — boot must not hang on it. (The cli
+        // crate carries no libc dep — same stance as `commands::sys`: a
+        // thin `mkfifo(2)` declaration, test-only.)
+        #[cfg(test)]
+        unsafe extern "C" {
+            fn mkfifo(path: *const std::ffi::c_char, mode: u32) -> i32;
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = std::ffi::CString::new(fp.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { mkfifo(cpath.as_ptr(), 0o644) }, 0, "mkfifo");
+        let started = std::time::Instant::now();
+        let e = load_clusters_json(fp.to_str().unwrap()).unwrap_err();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a planted FIFO must not hang the clusters-json read"
+        );
+        assert!(e.contains("read refused"), "{e}");
+        std::fs::remove_file(&fp).ok();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clusters_json_normal_file_parses_byte_identical() {
+        // The bound must not change the happy path: a normal under-cap
+        // file parses to the exact same validated inventory as the old
+        // plain read_to_string leg did.
+        let dir = clusters_tmpdir("normal");
+        let fp = dir.join("clusters.json");
+        let doc = r#"[{"id":"c1","ip":"10.0.0.1","card":"8xH800","engine":"sglang","model":"m","key":"~/.ssh/id","run_dir":"/r1"},{"ip":"no-id"}]"#;
+        std::fs::write(&fp, doc).unwrap();
+        let metas = load_clusters_json(fp.to_str().unwrap()).expect("normal file");
+        let expected = parse_clusters_json(doc).expect("same core");
+        assert_eq!(metas.len(), expected.len());
+        assert_eq!(metas[0].id, expected[0].id);
+        assert_eq!(metas[0].run_dir, expected[0].run_dir);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
