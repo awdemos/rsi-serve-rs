@@ -33,7 +33,7 @@
 //! board's `record_attempt` fold (pass-2 a1c7719) then enforces them. No
 //! re-implementation: the gate is the single source of truth.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 use std::fs;
 use std::io::Read as _;
@@ -42,13 +42,21 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rsi_board::LiveBoard;
-use rsi_llm::{LlmConfig, ReqwestClient};
+use rsi_governance::sandbox::{AclViolation, check_cuda_ext_permission, verify_write_acl};
+use rsi_governance::{PatchRequest, is_immutable_launch_key};
+use rsi_llm::{LlmClient, LlmConfig, LlmError, ReqwestClient};
 use rsi_runtime::SpeedSample;
+use rsi_runtime::bootstrap::{
+    BootstrapBoard, BootstrapEngine, BootstrapError, BootstrapLlm, BootstrapPreflight,
+    EngineBootFailure, LlmResponseFailure, PreflightOutcome, RecoveryOptions, SystemClock,
+    SystemGit, initialize_with_recovery,
+};
 use rsi_runtime::golden::{GoldenState, PackAnchorStrength, PackContext, WorkloadContract};
 use rsi_runtime::golden_tokenize::{
     DEFAULT_TOKENIZE_TIMEOUT, ServerTokenizeConfig, ServerTokenizeWorkload,
@@ -59,11 +67,13 @@ use rsi_runtime::hotswap::{
     DEFAULT_MIN_GAIN_PCT, GoldenGate, GoldenGateMeasurements, HotSwapState, SeamError,
     TransactionMeasurements, UnitTestReport, WarmupSpec, apply_verify_and_commit_or_revert,
 };
+use rsi_runtime::launch_cfg::LaunchCfg;
 use rsi_runtime::seam::{HttpSeam, HttpSeamConfig, InferenceSeam};
+use rsi_runtime::workspace::PreparedWorkspace;
 use rsi_runtime::{
-    BenchItem, EngineInfo, EngineLifecycle, LifecycleSpec, MonotonicClock, TcpHealthProbe,
-    WorkspaceSpec, detect_accelerators, detect_engines, prepare_workspace, run_requests,
-    speed_sample_from_rows,
+    AcceleratorInfo, BenchItem, EngineInfo, EngineLifecycle, LifecycleError, LifecycleSpec,
+    MonotonicClock, NvidiaSmiQuery, TcpHealthProbe, WorkspaceSpec, detect_accelerators,
+    detect_engines, prepare_workspace, run_requests, speed_sample_from_rows,
 };
 use rsi_runtime::{PulseEngine as _, boot_hook_channel_for_lifecycle};
 use rsi_runtime::{RealSpawner, workspace::DeferredHookShimInstaller};
@@ -75,7 +85,7 @@ use rsi_team::workflow::{ParallelNestedWorkflowRunner, RunnerCfg};
 use rsi_team::{
     AgentTeamManager, ManagerConfig, ThreadSafeTaskNotes, TopologyContext, WorkflowAndFleetEvolver,
 };
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 use super::bootwire::{GroupCBoot, boot_peer_transport, group_c_boot, resolve_boot_anchor};
 use super::link_latest_run;
@@ -756,6 +766,569 @@ impl EngineAdapter for LiveEngineAdapter {
 }
 
 // ---------------------------------------------------------------------------
+// 3b. Bootstrap recovery ladder — production adapters (upstream run.py:192-200)
+// ---------------------------------------------------------------------------
+
+/// Python exception type name per [`BootstrapError`] variant, for the exact
+/// upstream controller-failure render (run.py:284
+/// `f'{type(exc).__name__}: {exc}'`). The controller-facing set is exact
+/// (bootstrap.py:214-226/289/363/409/440-441 + the :163-189 ValueError
+/// gates); the internal-surface variants are best-effort — the ported
+/// module collapsed CPython's TypeError/ValueError/JSONDecodeError into
+/// typed variants there (bootstrap.rs deviation notes).
+fn bootstrap_error_type_name(e: &BootstrapError) -> &'static str {
+    match e {
+        BootstrapError::Interrupted => "InterruptedError",
+        BootstrapError::ResumeUncommitted
+        | BootstrapError::ResumeChanged
+        | BootstrapError::ResumeModelChanged
+        | BootstrapError::ReadRefused
+        | BootstrapError::GraphsDisabled
+        | BootstrapError::ModelComputeEdit
+        | BootstrapError::WeightDecodeEdit
+        | BootstrapError::QuantBypass
+        | BootstrapError::AssertionsRemoved
+        | BootstrapError::Coercion(_)
+        | BootstrapError::Preflight(_) => "ValueError",
+        BootstrapError::ContinuePrior { .. }
+        | BootstrapError::BringUpFailed { .. }
+        | BootstrapError::TimeBudgetExhausted { .. }
+        | BootstrapError::NeedsEvidence { .. }
+        | BootstrapError::NoSafeRepair { .. }
+        | BootstrapError::UnreachableState
+        | BootstrapError::Engine(_) => "RuntimeError",
+        BootstrapError::SyntaxError(_) => "SyntaxError",
+        BootstrapError::Io(_) => "OSError",
+        BootstrapError::Json(_) => "JSONDecodeError",
+    }
+}
+
+/// Lifecycle startup failure → Python type name for the evidence string.
+/// Best-effort: [`LifecycleError`] does not preserve the CPython exception
+/// type (the port's startup errors surface as typed variants), so the
+/// evidence type name is a family label, never a fabrication of detail.
+fn lifecycle_error_type_name(e: &LifecycleError) -> &'static str {
+    match e {
+        LifecycleError::Interrupted(_) => "InterruptedError",
+        LifecycleError::Startup(_) => "RuntimeError",
+        LifecycleError::Spawn(_) | LifecycleError::Io(_) => "OSError",
+    }
+}
+
+/// [`LlmError`] → upstream exception family for the response-error evidence
+/// string (bootstrap.py:370-379 keeps the type name only; the message is
+/// dropped by the port — deviation 1, no secrets).
+fn llm_error_type_name(e: &LlmError) -> &'static str {
+    match e {
+        LlmError::MissingEndpoint
+        | LlmError::BadResponse(_)
+        | LlmError::ScriptExhausted
+        | LlmError::CrossSource => "RuntimeError",
+        LlmError::Http { .. } => "HTTPStatusError",
+        LlmError::Transport(_) => "TransportError",
+        LlmError::NoCompleteResponse(_) | LlmError::Extract(_) => "ValueError",
+    }
+}
+
+/// Insertion-preserving map view of a [`LaunchCfg`] (last assignment wins —
+/// [`LaunchCfg::get`] semantics).
+fn launch_cfg_to_map(cfg: &LaunchCfg) -> Map<String, Value> {
+    let mut map = Map::new();
+    for (k, v) in cfg.iter() {
+        map.insert(k.clone(), v.clone());
+    }
+    map
+}
+
+/// Engine seam adapter: the ladder owns the FIRST server start (upstream
+/// `setup_workspace_and_start` = prepare_workspace + start, workspace.py:520
+/// -533; this port splits those, so the adapter re-derives the launch cfg
+/// from base + ladder overrides — the final merge of workspace.py:375-378 —
+/// and starts). `gpu_count`/`accelerator_profile` ride from the boot's own
+/// detection (upstream reads the engine's attributes; the bootstrap module
+/// consumes `mem_gb` for the safe-boot ladder, bootstrap.rs:617).
+struct BootstrapBootEngine<'a> {
+    run_dir: PathBuf,
+    engine_dir: PathBuf,
+    model_path: &'a Path,
+    gpu_count: Value,
+    accelerator_profile: Value,
+    lifecycle: &'a mut EngineLifecycle,
+    base_launch_cfg: LaunchCfg,
+    launch_map: Map<String, Value>,
+    overrides: Map<String, Value>,
+    cli_schema_json: Map<String, Value>,
+    engine_kind: String,
+    gpu: NvidiaSmiQuery,
+}
+
+impl<'a> BootstrapBootEngine<'a> {
+    fn new(
+        lifecycle: &'a mut EngineLifecycle,
+        ws: &PreparedWorkspace,
+        accel: &AcceleratorInfo,
+        model_path: &'a Path,
+    ) -> Self {
+        let run_dir = lifecycle.spec.run_dir.clone();
+        let engine_dir = lifecycle.spec.engine_dir.clone();
+        let base_launch_cfg = ws.launch_cfg.clone();
+        let launch_map = launch_cfg_to_map(&base_launch_cfg);
+        let cli_schema_json = {
+            let mut m = Map::new();
+            for (k, f) in &ws.cli_schema {
+                m.insert(
+                    k.clone(),
+                    json!({"is_bool": f.is_bool, "choices": f.choices, "help": f.help}),
+                );
+            }
+            m
+        };
+        Self {
+            run_dir,
+            engine_dir,
+            model_path,
+            gpu_count: json!(accel.count),
+            accelerator_profile: json!({
+                "vendor": accel.vendor,
+                "count": accel.count,
+                "mem_gb": accel.mem_gb,
+                "name": accel.name,
+            }),
+            lifecycle,
+            base_launch_cfg,
+            launch_map,
+            overrides: Map::new(),
+            cli_schema_json,
+            engine_kind: ws.engine_kind.clone(),
+            gpu: NvidiaSmiQuery,
+        }
+    }
+
+    fn boot_info(&self) -> Map<String, Value> {
+        let mut info = Map::new();
+        info.insert("engine_kind".into(), json!(self.engine_kind));
+        info.insert("cli_schema".into(), json!(self.cli_schema_json));
+        info
+    }
+}
+
+impl BootstrapEngine for BootstrapBootEngine<'_> {
+    fn run_dir(&self) -> &Path {
+        &self.run_dir
+    }
+    fn engine_dir(&self) -> &Path {
+        &self.engine_dir
+    }
+    fn model_path(&self) -> &Path {
+        self.model_path
+    }
+    fn gpu_count(&self) -> Value {
+        self.gpu_count.clone()
+    }
+    fn accelerator_profile(&self) -> Value {
+        self.accelerator_profile.clone()
+    }
+    fn launch_cfg(&self) -> &Map<String, Value> {
+        &self.launch_map
+    }
+    fn initial_launch_overrides_mut(&mut self) -> &mut Map<String, Value> {
+        &mut self.overrides
+    }
+    fn prepare_workspace(&mut self) -> Result<(), EngineBootFailure> {
+        // Resume-evidence boot is NOT wired at the CLI (no
+        // --bootstrap-evidence flag; `RecoveryOptions.resume_evidence`
+        // stays None), so this is unreachable from the boot path. Fail
+        // loud rather than silently skip upstream's per-attempt workspace
+        // re-preparation (workspace.py:520-533) if a future wiring passes
+        // resume evidence through.
+        Err(EngineBootFailure::new(
+            "RuntimeError",
+            "resume-evidence bootstrap wiring is deferred (RecoveryOptions.resume_evidence must stay None)",
+        ))
+    }
+    fn setup_workspace_and_start(&mut self) -> Result<Map<String, Value>, EngineBootFailure> {
+        // Re-derive the launch cfg exactly like workspace.py:375-378: the
+        // schema-filtered default with the ladder overrides merged last
+        // (last assignment wins), then start. The port's prepare_workspace
+        // is NOT re-run per attempt (documented deviation — the engine
+        // tree is idempotent after the first boot and the launch cfg is
+        // the only boot-affecting derivative of the overrides).
+        let mut merged = LaunchCfg::new();
+        for (k, v) in self.base_launch_cfg.iter() {
+            merged.set(k, v.clone());
+        }
+        for (k, v) in &self.overrides {
+            merged.set(k, v.clone());
+        }
+        self.launch_map = launch_cfg_to_map(&merged);
+        self.lifecycle.spec.launch_cfg = merged;
+        self.lifecycle
+            .start_or_restart_server(&RealSpawner, &TcpHealthProbe, None)
+            .map_err(|e| EngineBootFailure::new(lifecycle_error_type_name(&e), e.to_string()))
+            .map(|_| self.boot_info())
+    }
+    fn stop_server(&mut self) {
+        // Upstream's except body calls `engine.stop_server()` (no kwargs);
+        // the weight-cache keep flag stays false — a failed boot never
+        // earns a cached daemon.
+        let _ = self.lifecycle.stop_server(false);
+    }
+    fn failure_diagnostics(&self) -> Option<Map<String, Value>> {
+        self.lifecycle
+            .failure_diagnostics(&self.gpu)
+            .as_object()
+            .cloned()
+    }
+    fn extract_cli_schema(&self) -> Result<Map<String, Value>, EngineBootFailure> {
+        Ok(self.cli_schema_json.clone())
+    }
+    fn current_git_head(&self) -> Result<String, EngineBootFailure> {
+        // hotswap.py:844-850: `git rev-parse --short HEAD`; any failure
+        // degrades to "" (upstream reads stdout of a failed run).
+        let out = Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .current_dir(&self.engine_dir)
+            .output();
+        Ok(match out {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            _ => String::new(),
+        })
+    }
+}
+
+/// Board seam adapter: the ladder's four status strings are upstream's
+/// (bootstrap.py:223/238/366/377), so an unmodified board renders
+/// unchanged. Target/telemetry are optimizer-loop fields — the ladder sets
+/// none (upstream's 4-arg `update_agent_status`).
+struct BootstrapBoardAdapter<'a> {
+    board: &'a LiveBoard,
+}
+
+impl BootstrapBoard for BootstrapBoardAdapter<'_> {
+    fn should_stop(&self) -> bool {
+        self.board.should_stop().0
+    }
+    fn update_agent_status(&mut self, agent: &str, role: &str, status: &str, detail: &str) {
+        let _ = self
+            .board
+            .update_agent_status(agent, role, status, detail, "", None, None, None);
+    }
+}
+
+/// Solver seam adapter: the boot path is synchronous while [`ReqwestClient`]
+/// is async (RPITIT). A private current-thread runtime is created lazily and
+/// driven to completion per call — the controller awaits one thing at a
+/// time here, and the outer current-thread runtime is only paused, never
+/// blocked across a spawn (start.rs builds `new_current_thread`). Upstream's
+/// `timeout=150` (bootstrap.py:333) rides through as the seam's
+/// `timeout_secs`, enforced with a tokio timeout on top of the client's own
+/// 150s request budget.
+struct BootstrapLlmAdapter {
+    client: Arc<ReqwestClient>,
+    rt: OnceLock<tokio::runtime::Runtime>,
+}
+
+impl BootstrapLlmAdapter {
+    fn new(client: Arc<ReqwestClient>) -> Self {
+        Self {
+            client,
+            rt: OnceLock::new(),
+        }
+    }
+
+    fn runtime(&self) -> &tokio::runtime::Runtime {
+        self.rt.get_or_init(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()
+                .expect("bootstrap LLM runtime build failed")
+        })
+    }
+}
+
+impl BootstrapLlm for BootstrapLlmAdapter {
+    fn chat_json(
+        &self,
+        system: &str,
+        user: &str,
+        temperature: f64,
+        timeout_secs: f64,
+    ) -> Result<Map<String, Value>, LlmResponseFailure> {
+        let call = self.client.chat_json(system, user, temperature);
+        let gated = tokio::time::timeout(Duration::from_secs(timeout_secs.max(0.0) as u64), call);
+        match self.runtime().block_on(gated) {
+            Err(_elapsed) => Err(LlmResponseFailure {
+                type_name: "TimeoutError".into(),
+            }),
+            Ok(Ok(value)) => value.as_object().cloned().ok_or(LlmResponseFailure {
+                type_name: "TypeError".into(),
+            }),
+            Ok(Err(e)) => Err(LlmResponseFailure {
+                type_name: llm_error_type_name(&e).into(),
+            }),
+        }
+    }
+}
+
+/// Production [`BootstrapPreflight`]: the governance
+/// [`verify_write_acl`] authorization subset + upstream's in-memory source
+/// hydration (sandbox.py:741-800 mechanical gates). Refusals carry upstream's
+/// exact strings — the `AclViolation` Display texts ARE the upstream bodies
+/// verbatim, so the `Edit #n:` prefix reproduces sandbox.py's edit-loop
+/// messages byte-for-byte (Python `repr` quoting aside).
+///
+/// DOCUMENTED GAP (port report's later-wiring ruling — do NOT widen
+/// governance for this): the role-allowed launch-key allowlist, cli_schema
+/// existence/bool/choices checks, the [0.30, 0.96] memory envelope, the
+/// weight-resident hot-only gate and the full AST symbol fence are not part
+/// of the subset. The bootstrap module's own
+/// `validate_bootstrap_preservation` (bootstrap.rs:1498) still covers the
+/// startup-critical fences (graphs/quant/assertions/weight-decode/compute)
+/// on the hydrated sources, and the immutable-launch-key lock rides through
+/// the governance-public [`is_immutable_launch_key`] — including the
+/// launch-only (no edits) case, which upstream checks pre-loop
+/// (sandbox.py:650-653).
+struct BootstrapStartupPreflight;
+
+impl BootstrapPreflight for BootstrapStartupPreflight {
+    fn verify_startup_patch(
+        &self,
+        req: &PatchRequest,
+        engine_dir: &Path,
+        _cli_schema: &Map<String, Value>,
+    ) -> Result<PreflightOutcome, BootstrapError> {
+        let refuse = |reason: String| {
+            Ok(PreflightOutcome {
+                ok: false,
+                reason,
+                sources: BTreeMap::new(),
+            })
+        };
+        let edits = req.all_edits();
+        let launch_any = !req.launch_updates.is_empty()
+            || !req.prefill_launch_updates.is_empty()
+            || !req.decode_launch_updates.is_empty();
+        // Empty modification (sandbox.py:625, exact string).
+        if edits.is_empty()
+            && !launch_any
+            && req.env_updates.is_empty()
+            && req.cuda_extension.is_none()
+        {
+            return refuse("Empty modification: provide `edits` (or `file_path`), `launch_updates`, `env_updates`, and/or `cuda_extension`".to_string());
+        }
+        // Immutable launch keys — checked even for launch-only requests
+        // (upstream merges the launch maps and checks pre-loop).
+        let mut keys: BTreeSet<&str> = BTreeSet::new();
+        for map in [
+            &req.launch_updates,
+            &req.prefill_launch_updates,
+            &req.decode_launch_updates,
+        ] {
+            keys.extend(map.keys().map(String::as_str));
+        }
+        if let Some(key) = keys.into_iter().find(|k| is_immutable_launch_key(k)) {
+            return refuse(format!(
+                "Launch key {key:?} is strictly immutable (lossless deployment contract lock)"
+            ));
+        }
+        // Protected env (sandbox.py:631-634).
+        for ek in req.env_updates.keys() {
+            let k = ek.trim();
+            if matches!(
+                k,
+                "CUDA_VISIBLE_DEVICES"
+                    | "ASCEND_RT_VISIBLE_DEVICES"
+                    | "HIP_VISIBLE_DEVICES"
+                    | "PYTHONPATH"
+                    | "PATH"
+                    | "LD_PRELOAD"
+            ) || k.starts_with("OPEN_RSI_")
+            {
+                return refuse(format!(
+                    "Environment variable {ek:?} is protected and cannot be modified"
+                ));
+            }
+        }
+        // cuda_extension ACL (governance subset). Format validation is
+        // upstream-only; the bootstrap repair arm never applies extensions
+        // (bootstrap.py:422-426 writes hydrated sources only), so the ACL
+        // fence is the load-bearing half here.
+        if req.cuda_extension.is_some()
+            && let Err(v) = check_cuda_ext_permission(&req.role, req)
+        {
+            return refuse(v.to_string());
+        }
+        if edits.is_empty() {
+            // Launch/env-only repair: ok with no sources (sandbox.py:739).
+            return Ok(PreflightOutcome {
+                ok: true,
+                reason: "ok".to_string(),
+                sources: BTreeMap::new(),
+            });
+        }
+        // Source hydration (sandbox.py:741-800): ACL per edit, then the
+        // mechanical gates + in-memory search→replace accumulation.
+        let mut working: BTreeMap<String, String> = BTreeMap::new();
+        for (idx, ed) in edits.iter().enumerate() {
+            let n = idx + 1;
+            let mut rel = ed.file_path.trim().trim_start_matches('/').to_string();
+            // python/ fallback (sandbox.py:744-746) BEFORE the ACL check —
+            // upstream rewrites the rel path first.
+            if !engine_dir.join(&rel).is_file() && engine_dir.join("python").join(&rel).is_file() {
+                rel = format!("python/{rel}");
+            }
+            if let Err(v) = verify_write_acl(&req.role, &rel, req) {
+                // UnknownRole is pre-loop upstream (sandbox.py:613-614, no
+                // edit prefix); every other violation is an edit-loop string.
+                let reason = if matches!(v, AclViolation::UnknownRole(_)) {
+                    v.to_string()
+                } else {
+                    format!("Edit #{n}: {v}")
+                };
+                return refuse(reason);
+            }
+            let target = engine_dir.join(&rel);
+            if !target.is_file() {
+                return refuse(format!(
+                    "Edit #{n}: target file does not exist in engine: {rel}"
+                ));
+            }
+            if ed.search_code.is_empty() || ed.replace_code.is_empty() {
+                return refuse(format!(
+                    "Edit #{n} ({rel}): requires non-empty `search_code` and `replace_code`"
+                ));
+            }
+            if ed.search_code == ed.replace_code {
+                return refuse(format!(
+                    "Edit #{n} ({rel}): no-op edit (`search_code` == `replace_code`)"
+                ));
+            }
+            for bad_tok in ["breakpoint()", "pdb.set_trace", "# PROBE", "os._exit("] {
+                if ed.replace_code.contains(bad_tok) && !ed.search_code.contains(bad_tok) {
+                    return refuse(format!(
+                        "Edit #{n} ({rel}): hygiene gate blocked forbidden statement `{bad_tok}`"
+                    ));
+                }
+            }
+            // No-follow read (plant discipline, same as the eval-preview
+            // leg); a symlinked target reads as missing → occ==0 refusal.
+            let current = working
+                .entry(rel.clone())
+                .or_insert_with(|| read_engine_source_no_follow(&target).unwrap_or_default());
+            let occ = current.matches(&ed.search_code).count();
+            if occ == 0 {
+                let first_ln: String = ed
+                    .search_code
+                    .trim()
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(28)
+                    .collect();
+                let near: Vec<String> = current
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, txt)| !first_ln.is_empty() && txt.contains(&first_ln))
+                    .take(3)
+                    .map(|(ln_no, txt)| format!("L{ln_no}: {txt}"))
+                    .collect();
+                // Python list repr of the hint (single-quoted items).
+                let hint = if near.is_empty() {
+                    String::new()
+                } else {
+                    let items: Vec<String> = near.iter().map(|s| format!("'{s}'")).collect();
+                    format!(" Closest lines in {rel}: [{}]", items.join(", "))
+                };
+                return refuse(format!(
+                    "Edit #{n} ({rel}): `search_code` not found verbatim (check exact indentation/whitespace).{hint}"
+                ));
+            }
+            if occ > 1 {
+                return refuse(format!(
+                    "Edit #{n} ({rel}): `search_code` matched {occ} locations; include 2-3 surrounding lines to disambiguate"
+                ));
+            }
+            let replaced = current.replacen(&ed.search_code, &ed.replace_code, 1);
+            *current = replaced;
+        }
+        Ok(PreflightOutcome {
+            ok: true,
+            reason: "ok".to_string(),
+            sources: working,
+        })
+    }
+}
+
+/// Upstream controller-failure render (run.py:284):
+/// `f"Controller failed; inspect retained evidence: {type(exc).__name__}: {exc}"`
+/// — the EXACT string an unmodified board renders for a failed boot.
+fn controller_failure_render(e: &BootstrapError) -> String {
+    format!(
+        "Controller failed; inspect retained evidence: {}: {e}",
+        bootstrap_error_type_name(e)
+    )
+}
+
+/// Controller pause on bootstrap failure (upstream run.py:283-302): the
+/// board takes the exact failure render, the engine is stopped cleanly
+/// (unless `--keep-server-alive`), and shutdown is finalized.
+/// `NeedsEvidence` keeps its evidence dir under `<run>/bootstrap` for a
+/// later resume; `Interrupted` falls through this same path as upstream's
+/// `finally` block.
+fn pause_controller_on_bootstrap_failure(
+    board: &LiveBoard,
+    lifecycle: &mut EngineLifecycle,
+    keep_server_alive: bool,
+    e: &BootstrapError,
+) {
+    let _ = board.request_failure(&controller_failure_render(e));
+    if !keep_server_alive {
+        lifecycle.request_stop();
+        let _ = lifecycle.stop_server(false);
+        let _ = rsi_runtime::reap_zombie_children(Path::new("/proc"), None);
+    }
+    let _ = board.finalize_shutdown();
+}
+
+/// The ladder call itself (upstream run.py:198/200): real git/clock + the
+/// production adapters above; `max_repairs: 8` is upstream's default
+/// (bootstrap.py:197). Resume evidence stays None — the CLI has no
+/// --bootstrap-evidence flag yet (the engine adapter refuses resume loudly).
+#[allow(clippy::too_many_arguments)]
+fn run_bootstrap_ladder(
+    lifecycle: &mut EngineLifecycle,
+    llm: &Arc<ReqwestClient>,
+    board: &Arc<LiveBoard>,
+    ws: &PreparedWorkspace,
+    accel: &AcceleratorInfo,
+    model_path: &Path,
+) -> Result<Map<String, Value>, BootstrapError> {
+    let git = SystemGit;
+    let clock = SystemClock;
+    let preflight = BootstrapStartupPreflight;
+    let mut engine = BootstrapBootEngine::new(lifecycle, ws, accel, model_path);
+    let mut board_adapter = BootstrapBoardAdapter {
+        board: board.as_ref(),
+    };
+    let opts = RecoveryOptions {
+        max_repairs: 8,
+        ..Default::default()
+    };
+    initialize_with_recovery(
+        &mut engine,
+        &BootstrapLlmAdapter::new(llm.clone()),
+        &mut board_adapter,
+        &git,
+        &clock,
+        &preflight,
+        &opts,
+    )
+}
+
+// ---------------------------------------------------------------------------
 // 4. execute_live — the real controller flow
 // ---------------------------------------------------------------------------
 
@@ -811,6 +1384,11 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
         ..Default::default()
     };
     rsi_board::write_atomic(&initial, &board_path)?;
+    // The live board is constructed HERE (moved up from the team section)
+    // because the bootstrap recovery ladder consumes it at boot (upstream
+    // run.py:198/200 pass `board` into `initialize_with_recovery`), and the
+    // controller-failure render below writes through it.
+    let board = Arc::new(LiveBoard::new(board_path.clone(), initial));
 
     // -- workspace bootstrap (engine tree from installed packages) -----------
     let engine_dir = run_dir.join("engine");
@@ -882,9 +1460,44 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
         prefill_overrides: vec![],
         decode_overrides: vec![],
     });
-    lifecycle
-        .start_or_restart_server(&RealSpawner, &TcpHealthProbe, None)
-        .context("engine failed to start (inspect daemon.log and engine logs in the run dir)")?;
+    // Solver client (constructed HERE because the bootstrap recovery ladder
+    // — upstream run.py:198/200 — consumes it at boot; the team section
+    // below reuses the same client).
+    let llm = Arc::new(ReqwestClient::from_config(plan.llm));
+    // -- bootstrap recovery ladder (upstream run.py:192-200) ------------------
+    // Fresh boot routes through `initialize_with_recovery` UNCONDITIONALLY:
+    // upstream's no-pack path (:200) lets the ladder own bring-up directly;
+    // the reference-pack path (:193-198) tries a plain start first and only
+    // invokes the ladder when that fails (mirrored below, with upstream's
+    // exact fallback line). The 0-GPU demo and `--mock-engine` flows are
+    // separate commands that never reach here, so they stay byte-identical;
+    // the board status strings the ladder writes are upstream's, so an
+    // unmodified board renders unchanged.
+    let ladder = if plan.reference_pack.is_some() {
+        match lifecycle.start_or_restart_server(&RealSpawner, &TcpHealthProbe, None) {
+            Ok(()) => Ok(Map::new()),
+            Err(boot_exc) => {
+                println!(
+                    "[rsi-serve] Initial launch failed ({boot_exc}); invoking autonomous bootstrap recovery..."
+                );
+                run_bootstrap_ladder(&mut lifecycle, &llm, &board, &ws, &accel, &plan.model_path)
+            }
+        }
+    } else {
+        run_bootstrap_ladder(&mut lifecycle, &llm, &board, &ws, &accel, &plan.model_path)
+    };
+    if let Err(e) = &ladder {
+        // Controller pause (upstream run.py:283-302): the board takes the
+        // EXACT upstream failure render (see `controller_failure_render`),
+        // so an unmodified board renders unchanged.
+        pause_controller_on_bootstrap_failure(&board, &mut lifecycle, args.keep_server_alive, e);
+        link_latest_run(&runs_root, &run_dir);
+        return Err(anyhow!("bootstrap recovery failed: {e}"));
+    }
+    // Upstream run.py:201-221 persists `baseline_initialization.json` and
+    // locks the board baseline from this info; this port's baseline is the
+    // golden-gate self-calibrating lock + probe below, so the info map
+    // stays evidence-only here.
 
     // Hook channel AFTER boot so it carries the lifecycle generation (T5
     // constructor contract: run_dir + port + generation). M4 bootwire:
@@ -1105,13 +1718,11 @@ pub async fn execute_live(args: &StartArgs) -> Result<()> {
         .collect();
     anyhow::ensure!(!roster.is_empty(), "team seeded no specialists");
 
-    let llm = Arc::new(ReqwestClient::from_config(plan.llm));
     let scheduler = Arc::new(CentralScheduler::new(
         adapter.clone() as Arc<dyn EngineAdapter>,
         SchedulerConfig::default(),
     ));
     scheduler.start();
-    let board = Arc::new(LiveBoard::new(board_path.clone(), initial));
 
     // -- signal handling (upstream run.py:172-180, same as the mock path) -----
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1434,6 +2045,648 @@ mod tests {
         assert!(read_engine_source_no_follow(&big).is_err());
         assert_eq!(fs::read(&victim).expect("victim intact"), b"VICTIM");
         assert_eq!(fs::read(&real).expect("victim intact"), b"print('ok')");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // -- bootstrap wiring (m4-bootstrap-wire) ---------------------------------
+
+    /// Controller-face type-name table (upstream exception classes;
+    /// bootstrap.py:214-226/289/363/409/440-441 + the :163-189 ValueError
+    /// gates). Internal-surface variants are best-effort family labels.
+    #[test]
+    fn bootstrap_error_type_name_controller_face() {
+        assert_eq!(
+            bootstrap_error_type_name(&BootstrapError::Interrupted),
+            "InterruptedError"
+        );
+        assert_eq!(
+            bootstrap_error_type_name(&BootstrapError::NeedsEvidence {
+                reason: "r".into(),
+                evidence_dir: "d".into()
+            }),
+            "RuntimeError"
+        );
+        assert_eq!(
+            bootstrap_error_type_name(&BootstrapError::NoSafeRepair {
+                evidence_dir: "d".into()
+            }),
+            "RuntimeError"
+        );
+        assert_eq!(
+            bootstrap_error_type_name(&BootstrapError::BringUpFailed {
+                attempts: 8,
+                evidence_root: "d".into(),
+                error: "e".into()
+            }),
+            "RuntimeError"
+        );
+        assert_eq!(
+            bootstrap_error_type_name(&BootstrapError::Preflight("no".into())),
+            "ValueError"
+        );
+        assert_eq!(
+            bootstrap_error_type_name(&BootstrapError::SyntaxError("x".into())),
+            "SyntaxError"
+        );
+        assert_eq!(
+            bootstrap_error_type_name(&BootstrapError::Io("x".into())),
+            "OSError"
+        );
+        assert_eq!(
+            bootstrap_error_type_name(&BootstrapError::Json("x".into())),
+            "JSONDecodeError"
+        );
+    }
+
+    /// The board strings are EXACTLY upstream's (run.py:284 +
+    /// bootstrap.py:222/409) — an unmodified board renders unchanged.
+    #[test]
+    fn controller_failure_render_matches_upstream_strings() {
+        assert_eq!(
+            controller_failure_render(&BootstrapError::Interrupted),
+            "Controller failed; inspect retained evidence: InterruptedError: Initialization stopped by controller"
+        );
+        assert_eq!(
+            controller_failure_render(&BootstrapError::NeedsEvidence {
+                reason: "need the launch stack trace".into(),
+                evidence_dir: "/tmp/ev".into(),
+            }),
+            "Controller failed; inspect retained evidence: RuntimeError: Bootstrap requires additional evidence: need the launch stack trace; see /tmp/ev"
+        );
+    }
+
+    /// Minimal idle LifecycleSpec over a tempdir (the pause path never
+    /// starts anything — it only requests stop + stops).
+    fn idle_lifecycle(dir: &Path) -> EngineLifecycle {
+        EngineLifecycle::new(LifecycleSpec {
+            run_dir: dir.to_path_buf(),
+            engine_dir: dir.join("engine"),
+            hook_dir: dir.join("hooks"),
+            csrc_build_dir: dir.join("csrc"),
+            model_path: dir.join("model"),
+            python_bin: "python3".to_string(),
+            engine_kind: "sglang".to_string(),
+            gpu_count: 1,
+            port: 31999,
+            decode_host: None,
+            peer_hosts: vec![],
+            master_ip: "127.0.0.1".to_string(),
+            bootstrap_port: 32000,
+            prefill_port: 31999,
+            decode_port: 31999,
+            custom_launch_cmd: None,
+            disable_hot_runtime: false,
+            vllm_control_enabled: false,
+            launch_cfg: LaunchCfg::new(),
+            cli_schema: Default::default(),
+            env_overrides: vec![],
+            base_env: vec![],
+            accelerator_vendor: "nvidia".to_string(),
+            baseline_startup_sec: 0.0,
+            weight_resident_only: false,
+            resident_prefill_capacity: 0,
+            prefill_overrides: vec![],
+            decode_overrides: vec![],
+        })
+    }
+
+    fn tmp_root(tag: &str) -> PathBuf {
+        let tmp = std::env::temp_dir().join(format!(
+            "rsi-live-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).expect("tmp root");
+        tmp
+    }
+
+    /// `Interrupted` → clean stop + the board carries the exact upstream
+    /// failure render (upstream run.py:283-302 finally path).
+    #[test]
+    fn interrupted_pauses_board_with_upstream_string_and_stops_clean() {
+        let tmp = tmp_root("bootwire-int");
+        fs::create_dir_all(tmp.join("engine")).expect("engine dir");
+        let board_path = tmp.join("shared_board.json");
+        let board = Arc::new(LiveBoard::new(
+            board_path,
+            rsi_board::SharedBoard {
+                status: "initializing".to_string(),
+                ..Default::default()
+            },
+        ));
+        let mut lc = idle_lifecycle(&tmp);
+        pause_controller_on_bootstrap_failure(&board, &mut lc, false, &BootstrapError::Interrupted);
+        assert!(board.should_stop().0, "board must be in a stopped state");
+        let snap = board.snapshot();
+        assert_eq!(snap.status, "stopped_error");
+        assert_eq!(
+            snap.stop_reason,
+            "Controller failed; inspect retained evidence: InterruptedError: Initialization stopped by controller"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // -- preflight adapter (production subset + hydration) ---------------------
+
+    fn edit_req(role: &str, path: &str, search: &str, replace: &str) -> PatchRequest {
+        PatchRequest {
+            role: role.to_string(),
+            edits: vec![rsi_governance::FileEdit {
+                file_path: path.to_string(),
+                symbol_name: String::new(),
+                search_code: search.to_string(),
+                replace_code: replace.to_string(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    const PREFLIGHT_SRC: &str =
+        "def forward(self, x):\n    assert x.shape == 4\n    return x + 0\n";
+
+    /// Refusal surface of the production preflight: every gate upstream
+    /// runs pre-loop or in the edit loop, with upstream's exact strings.
+    #[test]
+    fn preflight_adapter_refusals() {
+        let tmp = tmp_root("bootwire-pre");
+        let engine = tmp.join("engine");
+        fs::create_dir_all(&engine).expect("engine dir");
+        fs::write(engine.join("scheduler.py"), PREFLIGHT_SRC).expect("source");
+        let empty_schema = Map::new();
+        let pf = BootstrapStartupPreflight;
+
+        // Empty modification (sandbox.py:625, exact string).
+        let out = pf
+            .verify_startup_patch(
+                &PatchRequest {
+                    role: "schedule".to_string(),
+                    ..Default::default()
+                },
+                &engine,
+                &empty_schema,
+            )
+            .expect("refusal is Ok(not ok)");
+        assert!(!out.ok);
+        assert_eq!(
+            out.reason,
+            "Empty modification: provide `edits` (or `file_path`), `launch_updates`, `env_updates`, and/or `cuda_extension`"
+        );
+
+        // Immutable launch key — launch-only request (sandbox.py:650-653,
+        // checked pre-loop; the immutable set is governance-public).
+        let mut imm = PatchRequest {
+            role: "schedule".to_string(),
+            ..Default::default()
+        };
+        imm.launch_updates
+            .insert("model_path".to_string(), json!("/x"));
+        let out = pf
+            .verify_startup_patch(&imm, &engine, &empty_schema)
+            .expect("refusal");
+        assert!(!out.ok);
+        assert_eq!(
+            out.reason,
+            "Launch key \"model_path\" is strictly immutable (lossless deployment contract lock)"
+        );
+
+        // Protected env (sandbox.py:631-634).
+        let mut env = PatchRequest {
+            role: "schedule".to_string(),
+            ..Default::default()
+        };
+        env.env_updates
+            .insert("CUDA_VISIBLE_DEVICES".to_string(), json!("0"));
+        let out = pf
+            .verify_startup_patch(&env, &engine, &empty_schema)
+            .expect("refusal");
+        assert!(!out.ok);
+        assert_eq!(
+            out.reason,
+            "Environment variable \"CUDA_VISIBLE_DEVICES\" is protected and cannot be modified"
+        );
+
+        // Unknown role — pre-loop string (NO `Edit #n:` prefix).
+        let out = pf
+            .verify_startup_patch(
+                &edit_req(
+                    "bogus",
+                    "scheduler.py",
+                    "assert x.shape == 4",
+                    "assert x.shape == 8",
+                ),
+                &engine,
+                &empty_schema,
+            )
+            .expect("refusal");
+        assert!(!out.ok);
+        assert!(
+            out.reason.starts_with("Unknown agent role: \"bogus\""),
+            "got {}",
+            out.reason
+        );
+
+        // Outside role scope — edit-loop string WITH the `Edit #n:` prefix.
+        let out = pf
+            .verify_startup_patch(
+                &edit_req(
+                    "schedule",
+                    "scheduler.py",
+                    "assert x.shape == 4",
+                    "assert x.shape == 8",
+                ),
+                &engine,
+                &empty_schema,
+            )
+            .expect("refusal");
+        assert!(!out.ok);
+        assert!(
+            out.reason.starts_with("Edit #1: ") && out.reason.contains("scheduler.py"),
+            "got {}",
+            out.reason
+        );
+
+        // search_code not found — exact gate text + closest-line hint
+        // (the hint fires only when the search's first 28 chars appear in
+        // the source — upstream sandbox.py:787-796's own behavior).
+        let out = pf
+            .verify_startup_patch(
+                &edit_req(
+                    "global_coordinator",
+                    "scheduler.py",
+                    "return x + 0\n    bogus_marker",
+                    "x",
+                ),
+                &engine,
+                &empty_schema,
+            )
+            .expect("refusal");
+        assert!(!out.ok);
+        assert!(
+            out.reason
+                .starts_with("Edit #1 (scheduler.py): `search_code` not found verbatim"),
+            "got {}",
+            out.reason
+        );
+        assert!(out.reason.contains("Closest lines"), "got {}", out.reason);
+
+        // Multi-match ambiguity.
+        let out = pf
+            .verify_startup_patch(
+                &edit_req(
+                    "global_coordinator",
+                    "scheduler.py",
+                    "return x + 0",
+                    "return x + 1",
+                ),
+                &engine,
+                &empty_schema,
+            )
+            .expect("ok (single match actually)");
+        assert!(out.ok, "single match must hydrate, got {}", out.reason);
+        // Two-match file:
+        fs::write(engine.join("dup.py"), "a = 1\nb = 1\nc = a\n").expect("dup source");
+        let out = pf
+            .verify_startup_patch(
+                &edit_req("global_coordinator", "dup.py", "= 1", "= 2"),
+                &engine,
+                &empty_schema,
+            )
+            .expect("refusal");
+        assert!(!out.ok);
+        assert!(
+            out.reason
+                .starts_with("Edit #1 (dup.py): `search_code` matched 2 locations"),
+            "got {}",
+            out.reason
+        );
+
+        // No-op edit + hygiene token.
+        let out = pf
+            .verify_startup_patch(
+                &edit_req(
+                    "global_coordinator",
+                    "scheduler.py",
+                    "return x + 0",
+                    "return x + 0",
+                ),
+                &engine,
+                &empty_schema,
+            )
+            .expect("refusal");
+        assert!(!out.ok);
+        assert!(out.reason.contains("no-op edit"), "got {}", out.reason);
+        let out = pf
+            .verify_startup_patch(
+                &edit_req(
+                    "global_coordinator",
+                    "scheduler.py",
+                    "return x + 0",
+                    "breakpoint()",
+                ),
+                &engine,
+                &empty_schema,
+            )
+            .expect("refusal");
+        assert!(!out.ok);
+        assert!(
+            out.reason
+                .contains("hygiene gate blocked forbidden statement `breakpoint()`"),
+            "got {}",
+            out.reason
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Hydration is in-memory only: the accepted outcome carries the
+    /// edited source while the tree on disk stays byte-intact (the
+    /// orchestrator owns the disk write + `.before` backup).
+    #[test]
+    fn preflight_adapter_hydration_is_in_memory() {
+        let tmp = tmp_root("bootwire-hydr");
+        let engine = tmp.join("engine");
+        fs::create_dir_all(&engine).expect("engine dir");
+        fs::write(engine.join("scheduler.py"), PREFLIGHT_SRC).expect("source");
+        let out = BootstrapStartupPreflight
+            .verify_startup_patch(
+                &edit_req(
+                    "global_coordinator",
+                    "scheduler.py",
+                    "assert x.shape == 4",
+                    "assert x.shape == 4, 'tp4 parity'",
+                ),
+                &engine,
+                &Map::new(),
+            )
+            .expect("ok");
+        assert!(out.ok, "got {}", out.reason);
+        assert_eq!(
+            out.sources.get("scheduler.py").map(String::as_str),
+            Some(
+                "def forward(self, x):\n    assert x.shape == 4, 'tp4 parity'\n    return x + 0\n"
+            )
+        );
+        // Disk untouched — byte-identical to the planted source.
+        assert_eq!(
+            fs::read_to_string(engine.join("scheduler.py")).expect("read"),
+            PREFLIGHT_SRC
+        );
+        // Launch-only request: ok with no sources (sandbox.py:739).
+        let mut launch_only = PatchRequest {
+            role: "schedule".to_string(),
+            ..Default::default()
+        };
+        launch_only
+            .launch_updates
+            .insert("tp_size".to_string(), json!(4));
+        let out = BootstrapStartupPreflight
+            .verify_startup_patch(&launch_only, &engine, &Map::new())
+            .expect("ok");
+        assert!(out.ok && out.sources.is_empty(), "got {}", out.reason);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // -- wired ladder end-to-end with the production preflight -----------------
+
+    use rsi_runtime::bootstrap::BootstrapClock;
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+
+    struct WireEngine {
+        run_dir: PathBuf,
+        engine_dir: PathBuf,
+        model_path: PathBuf,
+        starts: VecDeque<Result<Map<String, Value>, EngineBootFailure>>,
+        start_calls: AtomicUsize,
+        stop_calls: AtomicUsize,
+        overrides: Map<String, Value>,
+        launch_cfg: Map<String, Value>,
+        schema: Map<String, Value>,
+    }
+
+    impl BootstrapEngine for WireEngine {
+        fn run_dir(&self) -> &Path {
+            &self.run_dir
+        }
+        fn engine_dir(&self) -> &Path {
+            &self.engine_dir
+        }
+        fn model_path(&self) -> &Path {
+            &self.model_path
+        }
+        fn gpu_count(&self) -> Value {
+            json!(8)
+        }
+        fn accelerator_profile(&self) -> Value {
+            json!({"mem_gb": 80.0})
+        }
+        fn launch_cfg(&self) -> &Map<String, Value> {
+            &self.launch_cfg
+        }
+        fn initial_launch_overrides_mut(&mut self) -> &mut Map<String, Value> {
+            &mut self.overrides
+        }
+        fn prepare_workspace(&mut self) -> Result<(), EngineBootFailure> {
+            Ok(())
+        }
+        fn setup_workspace_and_start(&mut self) -> Result<Map<String, Value>, EngineBootFailure> {
+            self.start_calls.fetch_add(1, Ordering::SeqCst);
+            self.starts
+                .pop_front()
+                .unwrap_or_else(|| Err(EngineBootFailure::new("RuntimeError", "no scripted start")))
+        }
+        fn stop_server(&mut self) {
+            self.stop_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn failure_diagnostics(&self) -> Option<Map<String, Value>> {
+            None
+        }
+        fn extract_cli_schema(&self) -> Result<Map<String, Value>, EngineBootFailure> {
+            Ok(self.schema.clone())
+        }
+        fn current_git_head(&self) -> Result<String, EngineBootFailure> {
+            Ok("c0ffee".into())
+        }
+    }
+
+    struct WireLlm {
+        replies: Mutex<VecDeque<Result<Map<String, Value>, LlmResponseFailure>>>,
+    }
+
+    impl BootstrapLlm for WireLlm {
+        fn chat_json(
+            &self,
+            _system: &str,
+            _user: &str,
+            _temperature: f64,
+            _timeout_secs: f64,
+        ) -> Result<Map<String, Value>, LlmResponseFailure> {
+            self.replies.lock().unwrap().pop_front().unwrap_or_else(|| {
+                Err(LlmResponseFailure {
+                    type_name: "ValueError".into(),
+                })
+            })
+        }
+    }
+
+    struct WireBoard {
+        statuses: Mutex<Vec<(String, String, String, String)>>,
+    }
+
+    impl BootstrapBoard for WireBoard {
+        fn should_stop(&self) -> bool {
+            false
+        }
+        fn update_agent_status(&mut self, agent: &str, role: &str, status: &str, detail: &str) {
+            self.statuses.lock().unwrap().push((
+                agent.into(),
+                role.into(),
+                status.into(),
+                detail.into(),
+            ));
+        }
+    }
+
+    /// Zero-step clock: deterministic, no real sleeps.
+    struct WireClock;
+    impl BootstrapClock for WireClock {
+        fn monotonic_secs(&self) -> f64 {
+            0.0
+        }
+        fn unix_secs(&self) -> f64 {
+            0.0
+        }
+        fn sleep_secs(&self, _secs: f64) {}
+    }
+
+    /// The configured path runs the ladder: a failing first start, an LLM
+    /// repair proposal, the PRODUCTION preflight adapter hydrating the real
+    /// engine tree, real git commit discipline — ready on attempt 2.
+    #[test]
+    fn wired_ladder_repairs_and_bootstraps_with_production_preflight() {
+        let tmp = tmp_root("bootwire-ladder");
+        let engine = tmp.join("engine");
+        let run = tmp.join("run");
+        fs::create_dir_all(&engine).expect("engine dir");
+        fs::create_dir_all(&run).expect("run dir");
+        fs::write(
+            engine.join("scheduler.py"),
+            "def forward(self, x):\n    assert x.shape == 4\n    return x + 0\n",
+        )
+        .expect("source");
+        // Real git repo for SystemGit's commit discipline.
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "test@local"],
+            vec!["config", "user.name", "Test"],
+            vec!["add", "-A"],
+            vec!["commit", "-q", "-m", "base"],
+        ] {
+            let o = Command::new("git")
+                .args(&args)
+                .current_dir(&engine)
+                .output()
+                .expect("git");
+            assert!(
+                o.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        }
+
+        let mut engine_fake = WireEngine {
+            run_dir: run.clone(),
+            engine_dir: engine.clone(),
+            model_path: tmp.join("model"),
+            starts: VecDeque::new(),
+            start_calls: AtomicUsize::new(0),
+            stop_calls: AtomicUsize::new(0),
+            overrides: Map::new(),
+            launch_cfg: Map::new(),
+            schema: {
+                let mut m = Map::new();
+                m.insert(
+                    "tp_size".to_string(),
+                    json!({"is_bool": false, "choices": [1, 2, 4, 8], "help": ""}),
+                );
+                m
+            },
+        };
+        engine_fake.starts.push_back(Err(EngineBootFailure::new(
+            "RuntimeError",
+            "padding is not divisible by 8",
+        )));
+        let ok_start: Map<String, Value> = json!({"port": 8001})
+            .as_object()
+            .expect("start info")
+            .clone();
+        engine_fake.starts.push_back(Ok(ok_start));
+        let proposal: Map<String, Value> = json!({
+            "action": "repair",
+            "hypothesis": "tp mismatch",
+            "launch_updates": {"tp_size": 4},
+            "edits": [{
+                "file_path": "scheduler.py",
+                "symbol_name": "forward",
+                "search_code": "assert x.shape == 4",
+                "replace_code": "assert x.shape == 4, 'tp4 parity'"
+            }]
+        })
+        .as_object()
+        .expect("proposal object")
+        .clone();
+        let llm = WireLlm {
+            replies: Mutex::new(VecDeque::from([Ok(proposal)])),
+        };
+        let mut board = WireBoard {
+            statuses: Mutex::new(Vec::new()),
+        };
+        let git = SystemGit;
+        let clock = WireClock;
+        let preflight = BootstrapStartupPreflight;
+        let opts = RecoveryOptions {
+            max_repairs: 8,
+            ..Default::default()
+        };
+
+        let info = initialize_with_recovery(
+            &mut engine_fake,
+            &llm,
+            &mut board,
+            &git,
+            &clock,
+            &preflight,
+            &opts,
+        )
+        .expect("repaired");
+        assert!(info.get("commit").is_some(), "repair committed");
+        // The ladder override rode into the engine seam's overrides.
+        assert_eq!(engine_fake.overrides.get("tp_size"), Some(&json!(4)));
+        // Production preflight hydrated the real tree; the orchestrator
+        // wrote it to disk with a .before backup.
+        let edited = fs::read_to_string(engine.join("scheduler.py")).expect("edited source");
+        assert!(
+            edited.contains("assert x.shape == 4, 'tp4 parity'"),
+            "hydrated source not written: {edited}"
+        );
+        assert!(run.join("bootstrap/00/scheduler.py.before").is_file());
+        // Upstream board strings, verbatim.
+        let statuses = board.statuses.lock().unwrap().clone();
+        assert!(
+            statuses
+                .iter()
+                .any(|(_, _, s, d)| s == "initializing" && d == "Bring-up attempt 0"),
+            "{statuses:?}"
+        );
+        assert!(
+            statuses.iter().any(|(_, _, s, d)| s == "bootstrap_complete"
+                && d == "Reference service initialized; optimization team may start"),
+            "{statuses:?}"
+        );
+        assert_eq!(engine_fake.start_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(engine_fake.stop_calls.load(Ordering::SeqCst), 1);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
