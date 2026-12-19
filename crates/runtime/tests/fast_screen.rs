@@ -788,3 +788,73 @@ fn subprocess_runner_end_to_end() {
         .expect("run3");
     assert!(proc3.timed_out, "sleeping child must report timeout");
 }
+
+// ---------------------------------------------------------------------------
+// F-L1 hardening (adv-review 2026-12-18): candidate_id + AST-precheck
+// reason sanitized + capped at FastScreenResult construction
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ast_precheck_reason_sanitized_rel_path_ansi() {
+    // F-L1 (hardening, documented deviation): rel_path is an
+    // agent-supplied changed_py_sources key and the rustpython text is
+    // raw — the composed reason is sanitized + capped at construction
+    // (upstream composes raw).
+    let hostile = "x\u{1b}[2J\u{7}.py";
+    let r = screener().screen_kernel_candidate(
+        "c-esc",
+        &sources(&[(hostile, "def f(:\n")]),
+        None,
+        &OkRunner,
+        30.0,
+    );
+    assert!(!r.passed);
+    assert_eq!(r.stage_failed, "cpu_ast_precheck");
+    assert!(!r.reason.contains('\u{1b}'), "ESC survived: {}", r.reason);
+    assert!(!r.reason.contains('\u{7}'), "BEL survived: {}", r.reason);
+    assert!(!r.reason.chars().any(char::is_control));
+    // The ANSI payload is stripped, the path shape survives.
+    assert!(r.reason.starts_with("x.py:1:"), "got {}", r.reason);
+}
+
+#[test]
+fn hostile_candidate_id_and_long_reason_capped() {
+    // candidate_id rides verbatim into every result/to_dict — sanitize +
+    // cap at construction (F-L1).
+    let long_id = format!("cand\u{1b}[2J{}", "z".repeat(5000));
+    let r = screener().screen_kernel_candidate(
+        &long_id,
+        &sources(&[("a.py", "x=1\n")]),
+        None,
+        &OkRunner,
+        30.0,
+    );
+    assert!(r.passed);
+    let id = r.to_dict()["candidate_id"].as_str().unwrap().to_owned();
+    assert!(!id.contains('\u{1b}'), "ESC survived: {id:?}");
+    assert!(!id.chars().any(char::is_control), "control bytes: {id:?}");
+    assert!(
+        id.chars().count() <= 240,
+        "candidate_id must be capped, got {}",
+        id.chars().count()
+    );
+
+    // The :681 reason leg: a 10k-char rel_path with a syntax error must
+    // not yield an unbounded reason.
+    let long_path = format!("{}.py", "y".repeat(10_000));
+    let r2 = screener().screen_kernel_candidate(
+        "c2",
+        &sources(&[(long_path.as_str(), "def f(:\n")]),
+        None,
+        &OkRunner,
+        30.0,
+    );
+    assert!(!r2.passed);
+    assert_eq!(r2.stage_failed, "cpu_ast_precheck");
+    assert!(
+        r2.reason.chars().count() <= 240,
+        "reason must be capped, got {}",
+        r2.reason.chars().count()
+    );
+    assert!(!r2.reason.chars().any(char::is_control));
+}

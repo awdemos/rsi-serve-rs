@@ -96,8 +96,8 @@ pub use golden_tokenize::{
     TokenizedGolden, golden_natural_texts, tokenize_golden_texts_via_server,
 };
 pub use hardware::{
-    AcceleratorInfo, EngineInfo, accelerator_lock_path, detect_accelerators, detect_engines,
-    disk_free_gb,
+    AcceleratorInfo, EngineInfo, NvidiaSmiRunner, RealNvidiaSmiRunner, accelerator_lock_path,
+    detect_accelerators, detect_engines, detect_nvidia_with, disk_free_gb,
 };
 pub use hook_channel::{
     HookChannel, HookCmd, HookError, HookPeerTransport, HookReply, LoopbackPeerTransport,

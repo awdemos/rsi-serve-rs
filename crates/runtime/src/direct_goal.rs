@@ -67,8 +67,10 @@
 //! - LLM-derived strings (`hypothesis`, `target_scope`, `summary`, and
 //!   history leaves) are passed through
 //!   [`sanitize_untrusted_text`](crate::investigator::sanitize_untrusted_text)
-//!   before board/stop composition and prompt re-entry (M4 hardening;
-//!   upstream composes raw). Clean inputs are byte-identical.
+//!   before board/stop composition, prompt re-entry, and artifact writes
+//!   (leaf-wise inside `write_artifact`; the `or_object` proposal error
+//!   embeds a char-capped value) (M4 hardening; upstream composes raw).
+//!   Clean inputs are byte-identical.
 //! - `req_id` nonce: upstream `uuid.uuid4().hex[:6]`; the port reads 3
 //!   bytes from `/dev/urandom` (no `uuid` dep) — same shape
 //!   `direct-{step}-{6 hex}`, different distribution source.
@@ -634,7 +636,14 @@ impl DirectGoalRunner {
     fn write_artifact(&self, step: u64, kind: &str, value: &Value) -> Result<(), DirectGoalError> {
         std::fs::create_dir_all(&self.root)?;
         let path = self.root.join(format!("{step:05}-{kind}.json"));
-        let mut text = serde_json::to_string_pretty(value)?;
+        // HARDENED vs upstream (D-L1): sanitize string leaves before the
+        // write — the same path prompt re-entry uses (compact_history).
+        // Upstream writes the raw proposal/result; serde keeps the FILE
+        // valid by JSON-escaping control chars, but any raw-rendering
+        // artifact consumer would then see agent-controlled bytes. Clean
+        // inputs are byte-identical.
+        let sanitized = sanitize_value_leaves(value.clone());
+        let mut text = serde_json::to_string_pretty(&sanitized)?;
         // CPython `json.dumps(..., indent=2)` writes no trailing newline;
         // keep the artifact byte-shape close (pretty printer may add none).
         if text.ends_with('\n') {
@@ -697,9 +706,13 @@ fn or_object(proposal: &Value, key: &str) -> Result<Map<String, Value>, DirectGo
     match proposal.get(key) {
         Some(v) if py_truthy(v) => match v {
             Value::Object(m) => Ok(m.clone()),
+            // HARDENED vs upstream (D-L1): the embedded value is
+            // char-capped — upstream formats the raw repr unbounded, so
+            // an agent-controlled value could blow up the error message.
+            // The serde rendering already escapes control chars.
             other => Err(DirectGoalError::Proposal(format!(
                 "{key} must be an object, got {}",
-                other
+                chars_take(&other.to_string(), 200)
             ))),
         },
         _ => Ok(Map::new()),

@@ -422,18 +422,147 @@ fn quality_config_pins_loopback_base_and_300s_timeout() {
         decode_overrides: Vec::new(),
     };
     let lc = EngineLifecycle::new(spec.clone());
-    let cfg = quality_seam_config_for(&lc);
+    let cfg = quality_seam_config_for(&lc).expect("model_path resolves");
     assert_eq!(cfg.base_url, "http://127.0.0.1:32100");
     assert_eq!(cfg.engine_kind, "sglang");
     assert!(cfg.token.is_none(), "quality legs are unauthenticated");
     assert!(cfg.timeout >= Duration::from_secs(300), "{:?}", cfg.timeout);
-    // The config passes HttpSeam's loopback validation (constructible).
+    // N3: the config passes HttpSeam's loopback validation (constructible)
+    // and the model RESOLVES from model_path (never empty).
+    assert_eq!(cfg.model, dir.path().join("model").to_string_lossy());
     assert!(HttpSeam::from_config(&cfg).is_ok());
 
     // vLLM kinds ride through unchanged (the seam picks the body builder).
     spec.engine_kind = "vllm".to_owned();
     let lc = EngineLifecycle::new(spec);
-    let cfg = quality_seam_config_for(&lc);
+    let cfg = quality_seam_config_for(&lc).expect("model_path resolves");
     assert_eq!(cfg.engine_kind, "vllm");
     assert!(HttpSeam::from_config(&cfg).is_ok());
+}
+
+#[test]
+fn quality_config_resolves_served_model_in_upstream_order() {
+    // N3 / evaluation.py:123 — `served_model_name || model || model_path`,
+    // Python truthiness (empty strings skip to the next source).
+    let dir = TempDir::new("pulse-wiring-order");
+    let model_path = dir.path().join("model");
+    let mut launch_cfg = LaunchCfg::new();
+    launch_cfg.set("served_model_name", json!("svc-name"));
+    launch_cfg.set("model", json!("cfg-model"));
+    let spec = LifecycleSpec {
+        run_dir: dir.path().join("run"),
+        engine_dir: dir.path().join("engine"),
+        hook_dir: dir.path().join("hook"),
+        csrc_build_dir: dir.path().join("csrc"),
+        model_path: model_path.clone(),
+        python_bin: "python3".to_owned(),
+        engine_kind: "vllm".to_owned(),
+        gpu_count: 1,
+        port: 32101,
+        decode_host: None,
+        peer_hosts: Vec::new(),
+        master_ip: "127.0.0.1".to_owned(),
+        bootstrap_port: 8998,
+        prefill_port: 31000,
+        decode_port: 32000,
+        custom_launch_cmd: None,
+        disable_hot_runtime: false,
+        vllm_control_enabled: false,
+        launch_cfg,
+        cli_schema: CliSchema::new(),
+        env_overrides: Vec::new(),
+        base_env: Vec::new(),
+        accelerator_vendor: "nvidia".to_owned(),
+        baseline_startup_sec: 0.0,
+        weight_resident_only: false,
+        resident_prefill_capacity: 0,
+        prefill_overrides: Vec::new(),
+        decode_overrides: Vec::new(),
+    };
+    // served_model_name wins over model wins over model_path.
+    let lc = EngineLifecycle::new(spec.clone());
+    assert_eq!(
+        quality_seam_config_for(&lc).expect("resolved").model,
+        "svc-name"
+    );
+    // served_model_name absent → model wins.
+    let mut lc2spec = spec.clone();
+    lc2spec.launch_cfg = LaunchCfg::new();
+    lc2spec.launch_cfg.set("model", json!("cfg-model"));
+    let lc2 = EngineLifecycle::new(lc2spec);
+    assert_eq!(
+        quality_seam_config_for(&lc2).expect("resolved").model,
+        "cfg-model"
+    );
+    // Empty strings are falsy (Python `or`): skipped, next source wins.
+    let mut lc3spec = spec.clone();
+    lc3spec.launch_cfg = LaunchCfg::new();
+    lc3spec.launch_cfg.set("served_model_name", json!(""));
+    lc3spec.launch_cfg.set("model", json!("cfg-model"));
+    let lc3 = EngineLifecycle::new(lc3spec);
+    assert_eq!(
+        quality_seam_config_for(&lc3).expect("resolved").model,
+        "cfg-model"
+    );
+    // Both empty → model_path string.
+    let lc4spec = {
+        let mut s = spec.clone();
+        s.launch_cfg = LaunchCfg::new();
+        s.launch_cfg.set("served_model_name", json!(""));
+        s.launch_cfg.set("model", json!(""));
+        s
+    };
+    let lc4 = EngineLifecycle::new(lc4spec);
+    assert_eq!(
+        quality_seam_config_for(&lc4).expect("resolved").model,
+        model_path.to_string_lossy().to_string()
+    );
+}
+
+#[test]
+fn quality_config_all_absent_is_a_typed_refusal() {
+    // N3 hostile: an all-absent spec (no served_model_name, no model, no
+    // model_path) is a TYPED refusal — an empty model can never reach a
+    // live seam (a vLLM engine 400s every quality call on `"model": ""`).
+    // The pre-fix behavior shipped `model: String::new()` silently.
+    let dir = TempDir::new("pulse-wiring-absent");
+    let spec = LifecycleSpec {
+        run_dir: dir.path().join("run"),
+        engine_dir: dir.path().join("engine"),
+        hook_dir: dir.path().join("hook"),
+        csrc_build_dir: dir.path().join("csrc"),
+        model_path: PathBuf::new(), // all three resolution sources absent
+        python_bin: "python3".to_owned(),
+        engine_kind: "vllm".to_owned(),
+        gpu_count: 1,
+        port: 32102,
+        decode_host: None,
+        peer_hosts: Vec::new(),
+        master_ip: "127.0.0.1".to_owned(),
+        bootstrap_port: 8998,
+        prefill_port: 31000,
+        decode_port: 32000,
+        custom_launch_cmd: None,
+        disable_hot_runtime: false,
+        vllm_control_enabled: false,
+        launch_cfg: LaunchCfg::new(),
+        cli_schema: CliSchema::new(),
+        env_overrides: Vec::new(),
+        base_env: Vec::new(),
+        accelerator_vendor: "nvidia".to_owned(),
+        baseline_startup_sec: 0.0,
+        weight_resident_only: false,
+        resident_prefill_capacity: 0,
+        prefill_overrides: Vec::new(),
+        decode_overrides: Vec::new(),
+    };
+    let lc = EngineLifecycle::new(spec);
+    let err = quality_seam_config_for(&lc).expect_err("typed refusal when all sources are absent");
+    assert!(
+        err.message.contains("served model"),
+        "refusal names the missing input: {}",
+        err.message
+    );
+    // The refusal IS the fence: there is no config to hand HttpSeam, so
+    // an empty model can never reach a live seam.
 }

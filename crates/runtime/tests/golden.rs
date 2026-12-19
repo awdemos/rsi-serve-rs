@@ -1682,9 +1682,16 @@ fn env_override_validation_typed_refusals() {
     std::fs::create_dir_all(&repo_root).unwrap();
 
     // Relative path → typed refusal (boot-cwd-relative trust is the hole).
-    let err = resolve_anchor_dir_with(&repo_root, Some("relative/anchors")).unwrap_err();
-    assert!(err.message.contains(ANCHOR_DIR_ENV), "{}", err.message);
-    assert!(err.message.contains("absolute"), "{}", err.message);
+    // "../escape" is relative, so the ABSOLUTE refusal fires first (a
+    // relative path can never escape: it does not resolve at all).
+    for value in ["relative/anchors", "../escape"] {
+        let err = resolve_anchor_dir_with(&repo_root, Some(value)).unwrap_err();
+        assert!(err.message.contains(ANCHOR_DIR_ENV), "{}", err.message);
+        assert!(err.message.contains("absolute"), "{}", err.message);
+        // M3 (bootwire adv-review L1): the supplied value is NEVER echoed
+        // — an env value may carry operator data.
+        assert!(!err.message.contains(value), "{}", err.message);
+    }
 
     // Empty / whitespace-only → typed refusal (never silently fall back).
     for value in ["", "   "] {
@@ -1693,19 +1700,58 @@ fn env_override_validation_typed_refusals() {
         assert!(err.message.contains("empty"), "{}", err.message);
     }
 
-    // Any `..` traversal → typed refusal (zero traversal, stricter than
-    // one level: the override must not be able to escape its root).
-    for value in ["/tmp/a/../b", "../escape", "/tmp/../../etc/anchors"] {
+    // Any `..` traversal in an ABSOLUTE path → typed refusal (zero
+    // traversal, stricter than one level: the override must not be able
+    // to escape its root).
+    for value in ["/tmp/a/../b", "/tmp/../../etc/anchors"] {
         let err = resolve_anchor_dir_with(&repo_root, Some(value)).unwrap_err();
         assert!(err.message.contains(ANCHOR_DIR_ENV), "{}", err.message);
         assert!(err.message.contains(".."), "{}", err.message);
+        // M3: the supplied value is still never echoed.
+        assert!(!err.message.contains(value), "{}", err.message);
     }
 
     // Clean absolute path → accepted, provenance EnvOverride, no diagnostic.
     let root = resolve_anchor_dir_with(&repo_root, Some("/var/lib/redrsi-anchors")).unwrap();
     assert_eq!(root.dir, PathBuf::from("/var/lib/redrsi-anchors"));
     assert_eq!(root.source, AnchorDirSource::EnvOverride);
-    assert_eq!(root.diagnostic, None);
+    assert!(root.diagnostic.is_none());
+    drop(std::fs::remove_dir_all(&td));
+}
+
+#[test]
+fn env_override_inside_repo_is_loud_not_silent() {
+    // M2 (bootwire adv-review): an override lexically INSIDE the repo is
+    // plantable-in-clone — the exact case BootCwdImplicit exists to warn
+    // about. It resolves (shape is valid) but is NEVER silently trusted:
+    // loud residual-risk diagnostic, honest stamping downstream.
+    let td = tempfile_dir();
+    let repo_root = td.join("repo");
+    std::fs::create_dir_all(&repo_root).unwrap();
+    for inside in [
+        repo_root.join(".redrsi").join("evil"),
+        repo_root.join("anchors"),
+        repo_root.clone(),
+    ] {
+        let root = resolve_anchor_dir_with(&repo_root, Some(inside.to_str().unwrap())).unwrap();
+        assert_eq!(root.dir, inside);
+        assert_eq!(root.source, AnchorDirSource::EnvOverride);
+        let diag = root
+            .diagnostic
+            .as_deref()
+            .expect("in-repo override must be loud");
+        assert!(diag.contains("plantable"), "{diag}");
+        assert!(diag.contains(ANCHOR_DIR_ENV), "{diag}");
+        assert!(diag.contains(inside.to_str().unwrap()), "{diag}");
+    }
+    // Absolute OUTSIDE the repo stays silent (operator-chosen trusted root
+    // is the documented close-out of the residual risk).
+    let root = resolve_anchor_dir_with(&repo_root, Some("/var/lib/redrsi-anchors")).unwrap();
+    assert!(root.diagnostic.is_none());
+    // A sibling of the repo root (not lexically under it) stays silent.
+    let sibling = td.join("trusted-sibling");
+    let root = resolve_anchor_dir_with(&repo_root, Some(sibling.to_str().unwrap())).unwrap();
+    assert!(root.diagnostic.is_none());
     drop(std::fs::remove_dir_all(&td));
 }
 
