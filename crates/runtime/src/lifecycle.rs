@@ -349,6 +349,11 @@ impl GpuQuery for FakeGpuQuery {
 pub enum LifecycleError {
     Interrupted(String),
     Startup(String),
+    /// M4 T10: probe-orchestration failures (upstream `run_operator_probe`
+    /// raises bare `RuntimeError`s through `except Exception`,
+    /// lifecycle.py:187/222 — message strings verbatim where upstream
+    /// has them; typed here so the dirty fold stays one arm).
+    Probe(String),
     Spawn(SpawnError),
     Io(io::Error),
 }
@@ -356,7 +361,7 @@ pub enum LifecycleError {
 impl std::fmt::Display for LifecycleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Interrupted(m) | Self::Startup(m) => write!(f, "{m}"),
+            Self::Interrupted(m) | Self::Startup(m) | Self::Probe(m) => write!(f, "{m}"),
             Self::Spawn(e) => write!(f, "{e}"),
             Self::Io(e) => write!(f, "{e}"),
         }
@@ -374,6 +379,12 @@ impl From<SpawnError> for LifecycleError {
 impl From<io::Error> for LifecycleError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
+    }
+}
+
+impl From<crate::hook_channel::HookError> for LifecycleError {
+    fn from(e: crate::hook_channel::HookError) -> Self {
+        Self::Probe(e.message)
     }
 }
 
@@ -1355,6 +1366,11 @@ pub struct EngineLifecycle {
     /// bearer (default [`read_random_strict`]: `/dev/urandom` →
     /// `getrandom(2)`, never the LCG). Tests force failure here.
     entropy: Box<dyn Fn(usize) -> io::Result<Vec<u8>> + Send>,
+    /// M4 T10: probe-orchestration timing (upstream hardcodes 55s/55s/
+    /// 0.01s at the call sites — lifecycle.py:182/190/195/197; the
+    /// field exists so tests shrink the sleeps, same convention as
+    /// `timing`).
+    pub probe_timing: crate::probe_orchestration::ProbeTiming,
     // M4 T18 ruling: the `+ Send` bound makes `EngineLifecycle` genuinely
     // `Send` (every other field already is — `ProcHandle` via its
     // `ProcInner: Send` supertrait), so the cli controller's
@@ -1387,6 +1403,7 @@ impl EngineLifecycle {
             hook_supported: false,
             server_dirty: false,
             entropy: Box::new(read_random_strict),
+            probe_timing: crate::probe_orchestration::ProbeTiming::default(),
             kill: Box::new(os_kill),
         }
     }
@@ -1470,6 +1487,92 @@ impl EngineLifecycle {
     #[must_use]
     pub fn baseline_startup_sec(&self) -> f64 {
         self.spec.baseline_startup_sec
+    }
+
+    // -- M4 T10: operator-probe orchestration (lifecycle.py:169-224) -----
+
+    /// Snapshot of the probe-relevant state (the orchestration core is a
+    /// free function over [`ProbeState`](crate::probe_orchestration::ProbeState)
+    /// so every branch is testable without booting an engine).
+    #[must_use]
+    pub fn probe_state(&self) -> crate::probe_orchestration::ProbeState {
+        crate::probe_orchestration::ProbeState {
+            engine_kind: self.spec.engine_kind.clone(),
+            vllm_control_enabled: self.spec.vllm_control_enabled,
+            hook_supported: self.hook_supported,
+            gpu_count: self.spec.gpu_count,
+            run_dir: self.spec.run_dir.clone(),
+            decode_host: self.spec.decode_host.clone(),
+            port: self.spec.port,
+            control_token: self.control_token.clone(),
+        }
+    }
+
+    /// `ensure_accepted_service` (lifecycle.py:169-176): a dirty server
+    /// restarts and must pass the frozen numerical gate
+    /// (`record_reference=False`) again before diagnostics run. The legs
+    /// are the pulse recovery's injected seams — `start_or_restart_server`
+    /// needs the boot's spawner/health/hooks trio (same constraint as
+    /// [`LifecyclePulseRecovery`]). Upstream's restart clears
+    /// `_server_dirty` inside the boot loop on identity success; an
+    /// injected leg cannot reach that private field, so the composition
+    /// clears it on leg success — same observable end state.
+    pub fn ensure_accepted_service(
+        &mut self,
+        restart: &dyn PulseRestart,
+        regate: &dyn GoldenRegate,
+    ) -> Result<(), LifecycleError> {
+        if !self.server_dirty {
+            return Ok(());
+        }
+        restart
+            .restart_server()
+            .map_err(|e| LifecycleError::Probe(e.to_string()))?;
+        self.server_dirty = false;
+        match regate.regate() {
+            Ok(None) => Ok(()),
+            Ok(Some(reason)) => {
+                self.server_dirty = true;
+                Err(LifecycleError::Probe(format!(
+                    "Accepted service recovery failed numerical gate: {reason}"
+                )))
+            }
+            // Gate leg raised: upstream propagates (dirty stays as the
+            // restart left it — already true from the pre-recovery fold).
+            Err(e) => Err(LifecycleError::Probe(e.to_string())),
+        }
+    }
+
+    /// `run_operator_probe` (lifecycle.py:178-223): recovery first
+    /// (OUTSIDE the fold — :179 precedes the `try:` at :180), then the
+    /// branch dispatch; ANY later failure folds `server_dirty = true`
+    /// before propagating (:221-223, "a failing diagnostic must not
+    /// poison subsequent candidate tests").
+    pub fn run_operator_probe(
+        &mut self,
+        spec: &Value,
+        hooks: &dyn HookChannel,
+        restart: &dyn PulseRestart,
+        regate: &dyn GoldenRegate,
+    ) -> Result<crate::probe_orchestration::ProbeReport, LifecycleError> {
+        self.ensure_accepted_service(restart, regate)?;
+        let state = self.probe_state();
+        match crate::probe_orchestration::orchestrate_operator_probe(
+            &state,
+            spec,
+            hooks,
+            &self.probe_timing,
+            self.server_dirty,
+        ) {
+            Ok(report) => {
+                self.server_dirty = report.final_dirty;
+                Ok(report)
+            }
+            Err(e) => {
+                self.server_dirty = true;
+                Err(e)
+            }
+        }
     }
 
     // -- build_env (lifecycle.py:79-156) ----------------------------------
