@@ -604,3 +604,97 @@ fn hypothesis_truncation_keeps_backticks_balanced() {
         h.chars().count()
     );
 }
+
+// ---------------------------------------------------------------------------
+// M4 write-sites hardening (task-residuals.md Observations): the board read
+// path. Upstream reads plainly and uncapped (redrsi_serve/board.py:131
+// `json.loads(self.board_file.read_text(...))`); the port hardens with the
+// served-board pattern (rsi-web board.rs, 78f4b62/83e3ed6): symlink refusal
+// at a trust boundary + O_NOFOLLOW|O_NONBLOCK open + fstat + 8 MiB cap.
+// RED first, then the hardened reader.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn read_board_refuses_planted_symlink_and_victim_intact() {
+    let dir = TempDir::new("read-plant");
+    // Victim holds a VALID board so a follow-through read would succeed
+    // (and leak/serve attacker-chosen content) rather than fail on parse.
+    let victim = dir.0.join("victim_board.json");
+    fs::write(&victim, fixture_bytes()).unwrap();
+    let board = dir.0.join("shared_board.json");
+    std::os::unix::fs::symlink(&victim, &board).unwrap();
+
+    let err = read_board(&board).expect_err("planted symlink board must be refused");
+    assert!(
+        format!("{err:#}").contains("symlink"),
+        "typed refusal must say symlink: {err:#}"
+    );
+    // Typed seam carries the same ruling.
+    assert!(matches!(
+        rsi_board::read_board_capped(&board, rsi_board::MAX_BOARD_READ),
+        Err(rsi_board::BoardReadError::Symlink)
+    ));
+    // Victim byte-intact and the link untouched.
+    assert_eq!(fs::read_to_string(&victim).unwrap(), fixture_bytes());
+    assert!(
+        fs::symlink_metadata(&board)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn read_board_refuses_dangling_symlink() {
+    let dir = TempDir::new("read-dangling");
+    let board = dir.0.join("shared_board.json");
+    std::os::unix::fs::symlink(dir.0.join("no-such-target.json"), &board).unwrap();
+
+    let err = read_board(&board).expect_err("dangling symlink board must be refused");
+    assert!(
+        format!("{err:#}").contains("symlink"),
+        "typed refusal must say symlink: {err:#}"
+    );
+    // Refusal must not have materialized the link target.
+    assert!(!dir.0.join("no-such-target.json").exists());
+}
+
+#[test]
+fn read_board_refuses_oversize_and_nonregular() {
+    let dir = TempDir::new("read-big");
+    // Over the 8 MiB cap: refused by the fstat size gate before any read.
+    let big = dir.0.join("big.json");
+    let mut big_bytes = Vec::with_capacity(8 * 1024 * 1024 + 1);
+    big_bytes.extend_from_slice(b"{");
+    while big_bytes.len() < 8 * 1024 * 1024 + 1 {
+        big_bytes.push(b' ');
+    }
+    fs::write(&big, &big_bytes).unwrap();
+    assert!(
+        matches!(
+            rsi_board::read_board_capped(&big, rsi_board::MAX_BOARD_READ),
+            Err(rsi_board::BoardReadError::TooLarge)
+        ),
+        "oversize board must be refused by the cap"
+    );
+    assert!(read_board(&big).is_err(), "public reader must error too");
+
+    // A directory is not a regular file: refused by the fstat type gate
+    // (pre-fix `read_to_string` would surface an OS "Is a directory" error
+    // only after attempting the read; the hardened gate refuses by type).
+    let subdir = dir.0.join("sub");
+    fs::create_dir_all(&subdir).unwrap();
+    assert!(matches!(
+        rsi_board::read_board_capped(&subdir, rsi_board::MAX_BOARD_READ),
+        Err(rsi_board::BoardReadError::NotRegular)
+    ));
+
+    // Parity pin: an in-cap valid board still parses identically.
+    let ok = dir.0.join("ok.json");
+    fs::write(&ok, fixture_bytes()).unwrap();
+    let got = rsi_board::read_board_capped(&ok, rsi_board::MAX_BOARD_READ).unwrap();
+    assert_eq!(
+        got,
+        serde_json::from_str::<SharedBoard>(&fixture_bytes()).unwrap()
+    );
+}

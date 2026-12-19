@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rsi_governance::{FileEdit, PatchRequest};
+use rsi_governance::{FileEdit, PatchRequest, sha256_hex};
 use rsi_runtime::SpeedSample;
 use rsi_runtime::hook_channel::ScriptedHookChannel;
 use rsi_runtime::hotswap::{
@@ -920,5 +920,121 @@ fn nested_new_source_path_still_applies_and_commits() {
     assert_eq!(
         fs::read_to_string(fx.root.join("python/nested/extra.py")).unwrap(),
         "EXTRA = 1\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// M4 write-sites hardening (task-residuals.md Observations): hostile plants
+// at the two remaining plain-write sinks. RED first, then write_no_follow.
+// ---------------------------------------------------------------------------
+
+/// The candidate-source apply write (hotswap.rs, `fs::write(&fp, ...)`) must
+/// never follow a symlink at the sink. `resolve_engine_rel` only rejects
+/// links whose canonical target escapes `engine_dir` — a link to a victim
+/// *inside* the tree passes containment and would then be written THROUGH,
+/// clobbering the victim. The hardened sink (workspace::write_no_follow)
+/// lstat-refuses any symlink at the final component, whatever it points to.
+#[test]
+fn apply_refuses_planted_source_symlink_and_victim_intact() {
+    let _env = env_lock();
+    let fx = fixture("apply-plant");
+    let hooks = ScriptedHookChannel::new();
+    hooks.on("hot_code", true, json!({"rebound_symbols": [NORM_SYM]}));
+    hooks.on("get_stats", true, json!({"call_counts": {NORM_SYM: 32}}));
+
+    // Victim INSIDE the engine dir: containment check passes, the write
+    // must still refuse to follow the link.
+    let victim = fx.root.join("victim.py");
+    write(&victim, "PRECIOUS");
+    std::os::unix::fs::symlink(&victim, fx.root.join("evil.py")).unwrap();
+
+    let mut state = state_for(&fx);
+    let mut meas = Script::new();
+    let mut src = BTreeMap::new();
+    src.insert("evil.py".to_owned(), "EVIL = 1\n".to_owned());
+    let head_before = git(&fx.root, &["rev-parse", "HEAD"]);
+    let result = run(&mut state, &hooks, &mut meas, &code_req(), &src, 1000.0);
+
+    assert!(!result.accepted, "planted symlink source must be refused");
+    assert!(
+        result.reject_reason.contains("symlink"),
+        "typed refusal must say symlink: {}",
+        result.reject_reason
+    );
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        "PRECIOUS",
+        "victim must stay byte-intact"
+    );
+    assert!(
+        fs::symlink_metadata(fx.root.join("evil.py"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "planted link must not be replaced"
+    );
+    assert_eq!(
+        git(&fx.root, &["rev-parse", "HEAD"]),
+        head_before,
+        "HEAD must not move on a refused apply"
+    );
+}
+
+/// The full-workload micro-warmup artifact write (hotswap.rs,
+/// `let _ = fs::write(eval_warmups/<digest>.json, ...)`) is best-effort but
+/// must not write THROUGH a planted symlink either: the digest-named artifact
+/// path is predictable (sha256 of req_id), so an attacker who can plant in
+/// the run dir would get a controlled-clobber primitive. Hardened sink
+/// refuses; the best-effort `let _ =` semantics are preserved (the
+/// transaction outcome is unaffected).
+#[test]
+fn warmup_artifact_refuses_planted_symlink_and_victim_intact() {
+    let _env = env_lock();
+    let fx = fixture("warmup-plant");
+    let hooks = ScriptedHookChannel::new();
+    hooks.on("hot_code", true, json!({"rebound_symbols": [NORM_SYM]}));
+    hooks.on("get_stats", true, json!({"call_counts": {NORM_SYM: 32}}));
+
+    let mut state = state_for(&fx);
+    // Reach the warmup block: structural restart (cold tier) + wave gate
+    // skipped (best_wave_ms = 0) + golden_speed_inputs > 0 (state_for: 32).
+    state.best_wave_ms = 0.0;
+    let mut req = code_req();
+    req.resolved_eval_tier = "cold_restart".to_owned();
+
+    // Predictable artifact name: sha256_hex(req_id)[..16] + ".json".
+    let digest = sha256_hex(b"dead1");
+    let artifact = format!("{}.json", &digest[..16]);
+    let warmup_dir = fx.root.join("eval_warmups");
+    fs::create_dir_all(&warmup_dir).unwrap();
+    let victim = fx.root.join("victim_warmup.json");
+    write(&victim, "PRECIOUS");
+    std::os::unix::fs::symlink(&victim, warmup_dir.join(&artifact)).unwrap();
+
+    let mut meas = Script::new();
+    let result = run(&mut state, &hooks, &mut meas, &req, &sources(), 1000.0);
+
+    // Best-effort write is swallowed: the transaction itself proceeds.
+    assert!(
+        result.accepted,
+        "warmup artifact refusal must not change the outcome: {}",
+        result.reject_reason
+    );
+    assert_eq!(
+        fs::read_to_string(&victim).unwrap(),
+        "PRECIOUS",
+        "victim must stay byte-intact"
+    );
+    assert!(
+        fs::symlink_metadata(warmup_dir.join(&artifact))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "planted artifact link must not be replaced"
+    );
+    // No tmp litter from the refused best-effort write.
+    assert!(
+        !warmup_dir.join(format!("{artifact}.tmp")).exists(),
+        "refused warmup write must leave no tmp"
     );
 }
