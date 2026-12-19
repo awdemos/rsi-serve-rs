@@ -539,14 +539,14 @@ fn real_model_golden_tokenize_leg1() {
     }
     if let Ok(path) = std::env::var("RSI_GOLDEN_OUT") {
         let texts = rsi_runtime::golden_tokenize::golden_natural_texts();
-        let mut dump = String::from("[\n");
+        let mut entries = Vec::new();
         for (t, gi) in texts.iter().zip(out.inputs.iter()) {
-            dump.push_str(&format!(
-                "{{\"text\": {:?}, \"max_new\": {}, \"ids\": {:?}}},\n",
+            entries.push(format!(
+                "{{\"text\": {:?}, \"max_new\": {}, \"ids\": {:?}}}",
                 t.0, gi.max_new, gi.ids
             ));
         }
-        dump.push_str("]\n");
+        let dump = format!("[\n{}\n]\n", entries.join(",\n"));
         std::fs::write(&path, dump).expect("write RSI_GOLDEN_OUT");
     }
 }
