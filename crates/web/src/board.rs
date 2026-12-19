@@ -126,30 +126,90 @@ pub fn read_board_capped_with(
     cap: u64,
     open: impl Fn(&Path) -> std::io::Result<fs::File>,
 ) -> Result<SharedBoard, BoardError> {
+    // One capped no-follow text read (shared with every other boot-side
+    // file leg — M4 bootwire L2), then the typed schema parse.
+    let text = read_text_capped_with(path, cap, open).map_err(|e| match e {
+        TextReadError::TooLarge => BoardError::TooLarge,
+        TextReadError::NotUtf8 => BoardError::Malformed,
+        TextReadError::Unavailable => BoardError::Unavailable,
+    })?;
+    serde_json::from_str(&text).map_err(|_| BoardError::Malformed)
+}
+
+/// Typed failures of [`read_text_capped`] — fixed Display strings that
+/// never carry a path, a filename, or OS-provided text (same contract as
+/// [`BoardError`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextReadError {
+    /// Absent, not a regular file, a symlink at the final component, a
+    /// FIFO, or unreadable — refused, never opened-and-hoped.
+    Unavailable,
+    /// Larger than the cap (by `fstat` on the opened fd, or mid-read when
+    /// the file grew past the cap).
+    TooLarge,
+    /// Readable and within cap, but not valid UTF-8.
+    NotUtf8,
+}
+
+impl std::fmt::Display for TextReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TextReadError::Unavailable => f.write_str("file is not a readable regular file"),
+            TextReadError::TooLarge => f.write_str("file exceeds the read cap"),
+            TextReadError::NotUtf8 => f.write_str("file is not valid UTF-8"),
+        }
+    }
+}
+
+impl std::error::Error for TextReadError {}
+
+/// Read `path` as capped UTF-8 text — the bootwire-L2 generalization of
+/// the board-read pattern for every other caller-supplied file leg
+/// (`--clusters-json` and friends): stat-precheck + capped chunk-wise
+/// read + symlink refusal, in one composition.
+///
+/// Refusal order mirrors [`read_board_capped`]: symlink/non-regular/absent
+/// (FIFO included — `O_NONBLOCK` keeps the open from blocking) →
+/// [`TextReadError::Unavailable`]; `fstat` on the opened fd over cap →
+/// [`TextReadError::TooLarge`]; `take(cap + 1)` read over cap (file grew
+/// mid-read) → [`TextReadError::TooLarge`]; non-UTF-8 →
+/// [`TextReadError::NotUtf8`].
+pub fn read_text_capped(path: &Path, cap: u64) -> Result<String, TextReadError> {
+    read_text_capped_with(path, cap, open_no_follow)
+}
+
+/// [`read_text_capped`] with an injectable open — the same TOCTOU seam
+/// [`read_board_capped_with`] exposes (plant the race between the size
+/// check and the open; with `open_no_follow` the swap can only make the
+/// open fail). Production callers use [`read_text_capped`].
+pub fn read_text_capped_with(
+    path: &Path,
+    cap: u64,
+    open: impl Fn(&Path) -> std::io::Result<fs::File>,
+) -> Result<String, TextReadError> {
     // One atomic lookup: O_NOFOLLOW open (planted symlink => ELOOP), then
     // `fstat` ON THE OPENED FD — the regular-file and size checks apply to
     // the inode we actually hold, closing both the symlink TOCTOU and the
     // stat/open size race (M3 adv-review M-3).
-    let mut file = open(path).map_err(|_| BoardError::Unavailable)?;
-    let meta = file.metadata().map_err(|_| BoardError::Unavailable)?;
+    let mut file = open(path).map_err(|_| TextReadError::Unavailable)?;
+    let meta = file.metadata().map_err(|_| TextReadError::Unavailable)?;
     if !meta.is_file() {
-        return Err(BoardError::Unavailable);
+        return Err(TextReadError::Unavailable);
     }
     if meta.len() > cap {
-        return Err(BoardError::TooLarge);
+        return Err(TextReadError::TooLarge);
     }
     let mut buf = Vec::new();
     // cap + 1 so a file that grew past the cap during the read is refused
-    // instead of being silently truncated into a partial board.
+    // instead of being silently truncated.
     file.by_ref()
         .take(cap + 1)
         .read_to_end(&mut buf)
-        .map_err(|_| BoardError::Unavailable)?;
+        .map_err(|_| TextReadError::Unavailable)?;
     if buf.len() as u64 > cap {
-        return Err(BoardError::TooLarge);
+        return Err(TextReadError::TooLarge);
     }
-    let text = String::from_utf8(buf).map_err(|_| BoardError::Malformed)?;
-    serde_json::from_str(&text).map_err(|_| BoardError::Malformed)
+    String::from_utf8(buf).map_err(|_| TextReadError::NotUtf8)
 }
 
 // ---------------------------------------------------------------------------
