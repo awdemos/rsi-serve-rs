@@ -58,6 +58,36 @@ fn try_output(program: &str, args: &[&str]) -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
+/// Exact argv of the NVIDIA probe. Pinned byte-for-byte by
+/// `nvidia_smi_probe_argv_is_pinned` in `crates/runtime/tests/hardware.rs`
+/// — the production exec path must never drift from this vector.
+const NVIDIA_SMI_QUERY_ARGS: [&str; 2] = [
+    "--query-gpu=name,memory.total,compute_cap",
+    "--format=csv,noheader",
+];
+
+/// Exec seam for the NVIDIA probe (upstream pattern: the arch-probe test
+/// mocks smi output), following the [`crate::device_observer::ObserverClock`]
+/// / `hook_channel::ChildSpawner` precedent: the production entry point
+/// keeps the real exec and the exact argv, so parity is unchanged; tests
+/// inject a scripted runner to pin the argv and the MiB→GiB /
+/// compute_cap→`sm_*` parse hermetically (no GPU, no `nvidia-smi` needed).
+pub trait NvidiaSmiRunner: Send + Sync {
+    /// Run `nvidia-smi` with `args`; return stdout only if it spawned AND
+    /// exited 0. Same degradation contract as [`try_output`]: spawn error,
+    /// non-zero exit, or non-UTF-8 output all yield `None` ("not present").
+    fn run(&self, args: &[&str]) -> Option<String>;
+}
+
+/// Production runner: plain `nvidia-smi` exec via [`try_output`].
+pub struct RealNvidiaSmiRunner;
+
+impl NvidiaSmiRunner for RealNvidiaSmiRunner {
+    fn run(&self, args: &[&str]) -> Option<String> {
+        try_output("nvidia-smi", args)
+    }
+}
+
 /// Probe accelerators: NVIDIA first (full field detail), then Ascend NPU
 /// (presence of `npu-smi info`), then AMD (`rocm-smi --showproductname`).
 /// Missing binaries degrade to the default (no accelerator) info.
@@ -69,13 +99,15 @@ pub fn detect_accelerators() -> AcceleratorInfo {
 }
 
 fn detect_nvidia() -> Option<AcceleratorInfo> {
-    let stdout = try_output(
-        "nvidia-smi",
-        &[
-            "--query-gpu=name,memory.total,compute_cap",
-            "--format=csv,noheader",
-        ],
-    )?;
+    detect_nvidia_with(&RealNvidiaSmiRunner)
+}
+
+/// [`detect_nvidia`] with an injected [`NvidiaSmiRunner`]. Production passes
+/// the real runner with [`NVIDIA_SMI_QUERY_ARGS`]; tests inject a scripted
+/// runner to pin the argv and every parse branch without a GPU. The parse
+/// below is byte-identical to the pre-seam `detect_nvidia` body.
+pub fn detect_nvidia_with(runner: &dyn NvidiaSmiRunner) -> Option<AcceleratorInfo> {
+    let stdout = runner.run(&NVIDIA_SMI_QUERY_ARGS)?;
     let lines: Vec<&str> = stdout
         .lines()
         .map(str::trim)

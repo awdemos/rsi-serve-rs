@@ -47,7 +47,9 @@ pub use collector::{
     Snapshot, parse_remote_clusters,
 };
 pub use config::{ConfigError, WebConfig};
-pub use server::{MAX_REQUEST_BODY, MAX_SERVED_BODY, bind_listener, constant_time_eq, serve};
+pub use server::{
+    MAX_REQUEST_BODY, MAX_SERVED_BODY, bind_listener, constant_time_eq, serve, serve_with_listener,
+};
 
 /// Typed failures of the web server. `Display` never includes the bearer
 /// token, the board path, or any OS-provided text that could carry them.
