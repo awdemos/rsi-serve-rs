@@ -159,12 +159,13 @@ pub use probe_orchestration::{
 pub use profiling::{
     DeferredPulseRecovery, DeviceHotspot, EngineRelResolver, FastProfileReport, HardwareHotspots,
     MAX_STACK_TRACE_BYTES, MAX_TRACE_BYTES, NO_DEVICE_EVENTS_NOTE, PROFILE_WORKLOAD_SCOPE,
-    PulseClock, PulseConfig, PulseEngine, PulseError, PulseOutcome, PulseRecovery, PyFrame,
-    PyHotpath, StageHotspot, StageWaterfall, SystemPulseClock, TRACE_VALID_CATEGORIES,
-    WaterfallConfig, WaterfallMeasurement, attribute_python_stacks, attribute_stage_hotspots,
-    hardware_hotspots, hardware_profile_request, hotspot_demand_name, hotspot_demand_share,
-    load_trace_document, load_trace_events, measure_stage_waterfall, parse_py_frame,
-    profile_activities, run_profile_pulse, stack_profile_request,
+    PulseBudgetPlan, PulseClock, PulseConfig, PulseEngine, PulseError, PulseLegVerdict,
+    PulseOutcome, PulseRecovery, PyFrame, PyHotpath, StageHotspot, StageWaterfall,
+    SystemPulseClock, TRACE_VALID_CATEGORIES, WaterfallConfig, WaterfallMeasurement,
+    attribute_python_stacks, attribute_stage_hotspots, hardware_hotspots, hardware_profile_request,
+    hotspot_demand_name, hotspot_demand_share, load_trace_document, load_trace_events,
+    measure_stage_waterfall, parse_py_frame, profile_activities, run_profile_pulse,
+    stack_profile_request,
 };
 pub use quality_retest::{
     INSTRUCTION, PairedCycle, QualityConfig, QualityEngine, QualityEngineFactory, QualityError,

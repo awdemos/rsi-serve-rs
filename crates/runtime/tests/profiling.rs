@@ -738,8 +738,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use rsi_runtime::profiling::{
-    DeferredPulseRecovery, PulseClock, PulseConfig, PulseEngine, PulseError, PulseOutcome,
-    PulseRecovery, SystemPulseClock, run_profile_pulse,
+    DeferredPulseRecovery, PulseBudgetPlan, PulseClock, PulseConfig, PulseEngine, PulseError,
+    PulseLegVerdict, PulseOutcome, PulseRecovery, SystemPulseClock, run_profile_pulse,
 };
 use rsi_runtime::seam::SeamError;
 
@@ -1109,6 +1109,233 @@ fn pulse_loop_barrier_acceptance_is_strict_python_identity() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Group-C N5 (owner-side budget composition): the wall budget, the grace
+// floor, and the settle compose into ONE hard total that the runner
+// enforces — `budget + 3 × leg_grace + settle`. Past it, every remaining
+// leg is abandoned with the typed `pulse budget exhausted` fold instead of
+// stretching the window (the pre-N5 composition let a hung finally leg add
+// a fresh 60s grace ON TOP of an already-exhausted budget, per leg — the
+// controller's stop deadline, pinned to the hard total, could be overrun).
+// ---------------------------------------------------------------------------
+
+/// Pure composition math: the plan caps each leg at the remaining budget,
+/// floors at the configured grace after the budget, and goes `Exhausted`
+/// past `started + hard_total`.
+#[test]
+fn pulse_budget_plan_composes_hard_total_and_exhausts_past_it() {
+    let mut cfg = pulse_cfg();
+    cfg.budget = Duration::from_secs(10);
+    cfg.leg_grace = Duration::from_secs(4);
+    cfg.settle = Duration::from_millis(500);
+    let plan = PulseBudgetPlan::new(&cfg, 100.0);
+    // hard total = 10 + 3×4 + 0.5 = 22.5s.
+    assert_eq!(plan.hard_total(), Duration::from_secs_f64(22.5));
+
+    // Inside the budget: the leg gets exactly the remaining budget.
+    assert_eq!(
+        plan.leg(102.0),
+        PulseLegVerdict::Run(Duration::from_secs(8))
+    );
+    // Budget spent, hard total not: the grace floor, never above it.
+    assert_eq!(
+        plan.leg(112.0),
+        PulseLegVerdict::Run(Duration::from_secs(4))
+    );
+    // Inside the hard total but past budget+grace: capped at what is left
+    // of the total (here 122.5 - 121.5 = 1.0s < the 4s floor).
+    assert_eq!(
+        plan.leg(121.5),
+        PulseLegVerdict::Run(Duration::from_secs(1))
+    );
+    // At and past the hard total: typed exhaustion, never a Run.
+    assert_eq!(plan.leg(122.5), PulseLegVerdict::Exhausted);
+    assert_eq!(plan.leg(200.0), PulseLegVerdict::Exhausted);
+    // Hostile clock seam (non-finite): degrade to the floor, never poison
+    // the Duration cast (pre-N5 parity).
+    assert_eq!(
+        plan.leg(f64::NAN),
+        PulseLegVerdict::Run(Duration::from_secs(4))
+    );
+    // The grace floor is a CONFIG knob: a smaller grace tightens the hard
+    // total the controller pins its stop deadline to.
+    cfg.leg_grace = Duration::from_secs(1);
+    let tight = PulseBudgetPlan::new(&cfg, 0.0);
+    assert_eq!(tight.hard_total(), Duration::from_millis(13500));
+    assert_eq!(
+        tight.leg(11.0),
+        PulseLegVerdict::Run(Duration::from_secs(1))
+    );
+    assert_eq!(tight.leg(13.5), PulseLegVerdict::Exhausted);
+}
+
+/// Hostile seam: EVERY leg hangs (start included) and the recovery hangs.
+/// The composition must still return within the hard total — the finally
+/// legs run under their grace floors, then the exhausted legs fold with
+/// the typed `pulse budget exhausted` message — and the window quiesces
+/// (barrier refusal routes to recovery, whose abandonment raises the typed
+/// `RecoveryFailed`, exactly as a hung recovery would). The watchdog makes
+/// the pre-N5 behavior (unbounded grace stacking) a loud failure.
+#[test]
+fn pulse_budget_exhausted_folds_typed_within_hard_total_when_every_leg_hangs() {
+    struct AllHungEngine {
+        stops: Arc<StdMutex<usize>>,
+        flushes: Arc<StdMutex<usize>>,
+    }
+    impl PulseEngine for AllHungEngine {
+        fn endpoint_label(&self) -> String {
+            "hung:1".to_string()
+        }
+        fn start_profile(&self, _request: &Value) -> Result<(), SeamError> {
+            std::thread::sleep(Duration::from_secs(60));
+            Ok(())
+        }
+        fn pulse_infer(&self, _input_ids: &[i64], _max_new: usize) -> Result<(), SeamError> {
+            std::thread::sleep(Duration::from_secs(60));
+            Ok(())
+        }
+        fn stop_profile(&self) -> Result<(), SeamError> {
+            *self.stops.lock().unwrap() += 1;
+            std::thread::sleep(Duration::from_secs(60));
+            Ok(())
+        }
+        fn flush_cache(&self) -> Result<Value, SeamError> {
+            *self.flushes.lock().unwrap() += 1;
+            std::thread::sleep(Duration::from_secs(60));
+            Ok(Value::Bool(true))
+        }
+    }
+    struct HungRecovery;
+    impl PulseRecovery for HungRecovery {
+        fn restart_and_regate(&self) -> Result<Option<String>, SeamError> {
+            std::thread::sleep(Duration::from_secs(60));
+            Ok(None)
+        }
+    }
+
+    let stops = Arc::new(StdMutex::new(0usize));
+    let flushes = Arc::new(StdMutex::new(0usize));
+    let engine = Arc::new(AllHungEngine {
+        stops: stops.clone(),
+        flushes: flushes.clone(),
+    });
+    let recovery = Arc::new(HungRecovery);
+    let clock = SystemPulseClock::new(); // real time: the bound binds wall clock
+    let mut cfg = pulse_cfg();
+    cfg.budget = Duration::from_secs(1);
+    cfg.leg_grace = Duration::from_millis(300);
+    cfg.settle = Duration::from_millis(50);
+    let hard = cfg.hard_total(); // 1 + 0.9 + 0.05 = 1.95s
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let _ = tx.send(run_profile_pulse(engine, recovery, &clock, &cfg));
+    });
+    // Watchdog 3x the hard total: pre-N5 (per-leg 60s grace floors stacked
+    // on an exhausted budget) blows far past this; the fixed composition
+    // cannot.
+    let res = rx
+        .recv_timeout(Duration::from_secs(6))
+        .expect("composition must return within the hard total (pre-N5: unbounded)");
+    let elapsed = started.elapsed();
+    let err = res.unwrap_err();
+    // The hung barrier + hung recovery fold into the typed recovery raise
+    // (upstream :154 parity — recovery failure RAISES, never silent pass).
+    match &err {
+        PulseError::RecoveryFailed(m) => {
+            assert!(
+                m.contains("pulse budget exhausted") || m.contains("leg deadline"),
+                "typed exhaustion fold expected, got: {m}"
+            );
+        }
+        other => panic!("expected RecoveryFailed, got: {other:?}"),
+    }
+    // HARD bound: the window returned inside budget + 3×grace + settle
+    // (+1s scheduling margin) — the controller's stop deadline, pinned to
+    // hard_total, is never overrun.
+    assert!(
+        elapsed < hard + Duration::from_secs(1),
+        "window overrun the hard total {hard:?}: took {elapsed:?}"
+    );
+    // The finally legs still RAN (stop + flush attempted under their
+    // grace floors) — exhaustion never skips quiesce attempts silently.
+    assert_eq!(*stops.lock().unwrap(), 1, "stop leg must be attempted");
+    assert_eq!(*flushes.lock().unwrap(), 1, "barrier leg must be attempted");
+}
+
+/// The finally legs run under their grace floors until the hard total is
+/// spent; the NEXT leg (here the barrier, then recovery) folds with the
+/// typed `pulse budget exhausted` message instead of running — and an
+/// exhausted barrier routes to an exhausted recovery, which RAISES typed
+/// (upstream :154 parity: recovery failure is never a silent pass).
+#[test]
+fn pulse_budget_exhausted_finally_legs_fold_typed_not_silent() {
+    // Engine that advances the shared fake clock 5s per leg, so the plan
+    // crosses the hard total mid-window on a deterministic fake timeline.
+    struct ClockEatingEngine {
+        clock: Arc<FakePulseClock>,
+        stops: Arc<StdMutex<usize>>,
+        flushes: Arc<StdMutex<usize>>,
+    }
+    impl PulseEngine for ClockEatingEngine {
+        fn endpoint_label(&self) -> String {
+            "eating:1".to_string()
+        }
+        fn start_profile(&self, _request: &Value) -> Result<(), SeamError> {
+            *self.clock.t.lock().unwrap() += 5.0;
+            Ok(())
+        }
+        fn pulse_infer(&self, _input_ids: &[i64], _max_new: usize) -> Result<(), SeamError> {
+            *self.clock.t.lock().unwrap() += 5.0;
+            Ok(())
+        }
+        fn stop_profile(&self) -> Result<(), SeamError> {
+            *self.stops.lock().unwrap() += 1;
+            *self.clock.t.lock().unwrap() += 5.0;
+            Ok(())
+        }
+        fn flush_cache(&self) -> Result<Value, SeamError> {
+            *self.flushes.lock().unwrap() += 1;
+            *self.clock.t.lock().unwrap() += 5.0;
+            Ok(Value::Bool(true))
+        }
+    }
+
+    let clock = Arc::new(FakePulseClock::new());
+    let stops = Arc::new(StdMutex::new(0usize));
+    let flushes = Arc::new(StdMutex::new(0usize));
+    let engine = Arc::new(ClockEatingEngine {
+        clock: clock.clone(),
+        stops: stops.clone(),
+        flushes: flushes.clone(),
+    });
+    let recovery = Arc::new(FakeRecovery::new(Ok(None)));
+    let mut cfg = pulse_cfg();
+    // budget 2 + 3×grace 1 + settle 1 = hard total 6s. Timeline: start at
+    // t=0 (Run 2s) eats to 5 → probe loop breaks on the budget deadline →
+    // stop at 5 (grace floor 1s, hard_left 1s) eats to 10 ≥ hard_end 6 →
+    // flush EXHAUSTED (never run) → barrier refusal → recovery EXHAUSTED
+    // → typed raise.
+    cfg.budget = Duration::from_secs(2);
+    cfg.leg_grace = Duration::from_secs(1);
+    cfg.settle = Duration::from_secs(1);
+    let err = run_profile_pulse(engine.clone(), recovery.clone(), &*clock, &cfg)
+        .expect_err("exhausted recovery must raise, never silent-pass");
+    match &err {
+        PulseError::RecoveryFailed(m) => assert!(
+            m.contains("pulse budget exhausted"),
+            "typed fold expected, got: {m}"
+        ),
+        other => panic!("expected RecoveryFailed, got: {other:?}"),
+    }
+    // Stop ran under its grace floor; the barrier leg was NOT run (the
+    // plan was exhausted before it) — exhaustion never runs a leg late.
+    assert_eq!(*stops.lock().unwrap(), 1, "stop leg must be attempted");
+    assert_eq!(*flushes.lock().unwrap(), 0, "exhausted legs must not run");
+    assert_eq!(*recovery.calls.lock().unwrap(), 0);
 }
 
 #[test]
