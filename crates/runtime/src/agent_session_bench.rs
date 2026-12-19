@@ -56,8 +56,16 @@
 //!    within a session is sequential, result order is plan order.
 //! 4. **Timeouts.** Upstream wraps whole exchanges in `asyncio.wait_for`
 //!    (`:421`). The hand-rolled transport applies the timeout per blocking
-//!    read op (same call as `HttpSeam::with_timeout`); a pathological slow
-//!    trickle can exceed the total budget (upstream could not).
+//!    read op (same call as `HttpSeam::with_timeout`). HARDENED (review
+//!    B-M2): each exchange additionally carries a monotonic deadline —
+//!    connect/read/write timeouts are clamped to the remaining budget and
+//!    every read loop re-checks it — so a slow trickle can no longer exceed
+//!    the total budget (upstream could not either). Per-call timeout values
+//!    (90 s/120 s/300 s) keep their upstream semantics; the deadline is
+//!    per-exchange. The seam also caps response buffering (review B-M1:
+//!    body cap before buffering, chunk-size-line cap, total SSE caps) and
+//!    refuses hostile spec numerics (B-L1) / hosts (B-N3) — all new
+//!    hardening upstream never had.
 //! 5. **Malformed response types.** Upstream raises on non-dict `message`
 //!    fields mid-gate (`:576-588`, outside its try). The port coerces missing/
 //!    wrongly-typed fields to `""` (hardening; same net verdict on well-formed
@@ -890,6 +898,32 @@ impl fmt::Display for ChatSeamError {
 
 impl std::error::Error for ChatSeamError {}
 
+// -- Hardening caps (review B-M1; upstream has none of these) ---------------
+//
+// The engine endpoint is the system being optimized and is treated as
+// untrusted elsewhere in this module (sanitize-on-reentry, no credential
+// sinks); its response bytes are therefore capped at every accumulation
+// point so a buggy/hostile endpoint cannot OOM the controller.
+
+/// Non-streaming chat-completion response body cap (8 MiB — the pre-existing
+/// `post_json` cap, now enforced BEFORE buffering).
+const MAX_CHAT_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Error-body probe cap on the streaming path (pre-existing 1024).
+const MAX_CHAT_ERR_BODY_BYTES: usize = 1024;
+/// Chunk-size-line cap (B-M1(2)): the non-streaming parser already capped at
+/// 32 chars (:1265-1267); the streaming loop now ports the same bound.
+const MAX_CHUNK_SIZE_LINE_BYTES: usize = 32;
+/// Per-chunk cap on the streaming SSE path (pre-existing 4 MiB).
+const MAX_SSE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+/// Total cap on one SSE line buffer (B-M1(3), 32 MiB class): newline-free
+/// streams previously accumulated 4 MiB chunks without bound.
+const MAX_SSE_LINE_BYTES: usize = 32 * 1024 * 1024;
+/// Total cap on SSE text accumulated across events (B-M1(3), 32 MiB class).
+const MAX_SSE_TEXT_BYTES: usize = 32 * 1024 * 1024;
+/// Cap on recorded inter-token latency samples (B-M1(3): 4 Mi entries ×
+/// 8 B/f64 ≈ 32 MiB class).
+const MAX_ITLS_SAMPLES: usize = 4 * 1024 * 1024;
+
 /// The LLM-traffic boundary: `_post_chat_sync` (`:468-483`) and
 /// `_stream_chat_completion_sse` (`:244-421`). The seam owns the endpoint
 /// (host/port are transport-internal here — upstream builds URLs inline;
@@ -918,6 +952,9 @@ pub struct SseState {
     pub last_token_ms: Option<f64>,
     pub itls_ms: Vec<f64>,
     pub text_parts: Vec<String>,
+    /// Total bytes accumulated in `text_parts` (maintained by
+    /// `process_line`; drives the B-M1(3) total cap at the transport).
+    pub text_bytes: usize,
     pub chunk_events: usize,
     pub sse_events: usize,
     pub usage_completion_tokens: i64,
@@ -986,20 +1023,43 @@ impl SseState {
             self.last_token_ms = Some(now_ms);
             self.chunk_events += 1;
             if !r_txt.is_empty() {
+                self.text_bytes += r_txt.len();
                 self.text_parts.push(r_txt.to_string());
             }
             if !c_txt.is_empty() {
+                self.text_bytes += c_txt.len();
                 self.text_parts.push(c_txt.to_string());
             }
             if let Some(tc) = t_calls.filter(|_| has_calls) {
                 // json.dumps(t_calls, ensure_ascii=False) (:343) — parsed doc
                 // order preserved by serde_json preserve_order.
-                self.text_parts.push(tc.to_string());
+                let rendered = tc.to_string();
+                self.text_bytes += rendered.len();
+                self.text_parts.push(rendered);
             }
             return false;
         }
         false
     }
+}
+
+/// B-M1(3) (HARDENED vs upstream — no cap exists there): refuse unbounded
+/// SSE accumulation. [`SseState::process_line`] is the pure accounting core
+/// (unit-tested in isolation); the transport enforces these total caps here
+/// after every processed line/chunk, so a hostile engine streaming endless
+/// events cannot grow `text_parts`/`itls_ms` without limit.
+fn sse_state_within_caps(state: &SseState) -> Result<(), ChatSeamError> {
+    if state.text_bytes > MAX_SSE_TEXT_BYTES {
+        return Err(ChatSeamError::new(format!(
+            "SSE text exceeds {MAX_SSE_TEXT_BYTES}-byte cap"
+        )));
+    }
+    if state.itls_ms.len() > MAX_ITLS_SAMPLES {
+        return Err(ChatSeamError::new(format!(
+            "SSE inter-token latency samples exceed {MAX_ITLS_SAMPLES} cap"
+        )));
+    }
+    Ok(())
 }
 
 fn trim_ascii(b: &[u8]) -> &[u8] {
@@ -1142,29 +1202,100 @@ type ResponseHeaders = std::collections::BTreeMap<String, String>;
 /// close`, chunked + content-length + read-to-close bodies (same ruling and
 /// constraints as `seam.rs`'s `HttpSeam`: no tokio/reqwest, Cargo.lock
 /// frozen). No auth headers — upstream sends none (deviation 7).
+#[derive(Debug)]
 pub struct HttpChatCompletionSeam {
     host: String,
     port: u16,
 }
 
 impl HttpChatCompletionSeam {
-    pub fn new(host: impl Into<String>, port: u16) -> Self {
-        Self {
-            host: host.into(),
-            port,
+    /// B-N3 (HARDENED vs upstream — upstream builds URLs inline with no
+    /// guard): the host string is interpolated into the `Host:` request
+    /// header (`send_request`), so a CR/LF or whitespace in an
+    /// operator-supplied host would allow header injection / request
+    /// splitting. Refuse empty hosts and any control byte or ASCII
+    /// whitespace outright; wiring is loopback/127.0.0.1-class only.
+    pub fn new(host: impl Into<String>, port: u16) -> Result<Self, ChatSeamError> {
+        let host = host.into();
+        if host.is_empty()
+            || host
+                .chars()
+                .any(|c| c.is_ascii_whitespace() || c.is_control())
+        {
+            return Err(ChatSeamError::new(
+                "host must be non-empty and free of control bytes or whitespace",
+            ));
         }
+        Ok(Self { host, port })
     }
 
-    fn connect(&self, timeout: Duration) -> Result<TcpStream, ChatSeamError> {
+    /// B-M2 (HARDENED; closes documented deviation 4): per-exchange
+    /// monotonic deadline. Upstream bounds each whole exchange with
+    /// `asyncio.wait_for` (agent_session_bench.py:421); a per-read-only
+    /// timeout resets on every byte, so a 1-byte-per-(timeout-ε) trickle
+    /// could keep a leg alive forever. Per-call `timeout` semantics are
+    /// unchanged — the deadline is derived from it once, per exchange.
+    fn exchange_deadline(timeout: Duration) -> Instant {
+        // A budget beyond a year is treated as one year: keeps the Instant
+        // addition overflow-free for absurd (f64-saturated) timeouts.
+        let capped = timeout.min(Duration::from_secs(365 * 24 * 60 * 60));
+        Instant::now()
+            .checked_add(capped)
+            .unwrap_or_else(Instant::now)
+    }
+
+    /// Check the exchange deadline and clamp the socket read/write timeouts
+    /// to the remaining budget, so no single blocking op can outlive the
+    /// exchange. Call at the top of every read loop iteration.
+    fn poll_exchange_deadline(
+        stream: &mut TcpStream,
+        deadline: Instant,
+    ) -> Result<(), ChatSeamError> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ChatSeamError::new("exchange deadline exceeded"));
+        }
+        // `now < deadline` here, so the subtraction cannot underflow.
+        let remaining = (deadline - now).max(Duration::from_millis(1));
+        stream
+            .set_read_timeout(Some(remaining))
+            .and_then(|()| stream.set_write_timeout(Some(remaining)))
+            .map_err(|e| ChatSeamError::new(format!("read timeout: {e}")))
+    }
+
+    /// B-M2: a clamped read/write timeout firing IS the exchange deadline
+    /// firing — surface one platform-stable typed message (Linux reports
+    /// the socket timeout as EAGAIN "Resource temporarily unavailable",
+    /// macOS as "timed out") instead of leaking the os error text.
+    fn io_seam_error(ctx: &str, e: std::io::Error) -> ChatSeamError {
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        ) {
+            return ChatSeamError::new("exchange deadline exceeded");
+        }
+        ChatSeamError::new(format!("{ctx}: {e}"))
+    }
+
+    fn connect(&self, deadline: Instant) -> Result<TcpStream, ChatSeamError> {
+        // B-M2: the connect budget is the remaining exchange budget, never
+        // more. (DNS resolution itself is not cancellable; hosts are
+        // loopback/IP-literal class, where `to_socket_addrs` is local.)
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ChatSeamError::new("exchange deadline exceeded"));
+        }
+        let connect_timeout = deadline - now;
         let addr = (self.host.as_str(), self.port)
             .to_socket_addrs()
             .map_err(|e| ChatSeamError::new(format!("resolve target: {e}")))?
             .next()
             .ok_or_else(|| ChatSeamError::new("resolve target: no addresses".to_string()))?;
-        let stream = TcpStream::connect_timeout(&addr, timeout)
+        let stream = TcpStream::connect_timeout(&addr, connect_timeout)
             .map_err(|e| ChatSeamError::new(format!("connect: {e}")))?;
         stream
-            .set_read_timeout(Some(timeout))
+            .set_read_timeout(Some(connect_timeout))
+            .and_then(|()| stream.set_write_timeout(Some(connect_timeout)))
             .map_err(|e| ChatSeamError::new(format!("read timeout: {e}")))?;
         Ok(stream)
     }
@@ -1200,8 +1331,10 @@ impl HttpChatCompletionSeam {
     }
 
     /// Split response into (status, header-map, body-iterator state).
+    /// Bounded by 256 KiB and by the exchange deadline (B-M2).
     fn read_response_head(
         stream: &mut TcpStream,
+        deadline: Instant,
     ) -> Result<(i64, ResponseHeaders, Vec<u8>), ChatSeamError> {
         let mut raw = Vec::new();
         let mut byte = [0u8; 1];
@@ -1210,9 +1343,10 @@ impl HttpChatCompletionSeam {
             if raw.len() > 256 * 1024 {
                 return Err(ChatSeamError::new("response headers exceed 256KiB"));
             }
+            Self::poll_exchange_deadline(stream, deadline)?;
             stream
                 .read(&mut byte)
-                .map_err(|e| ChatSeamError::new(format!("read headers: {e}")))?;
+                .map_err(|e| Self::io_seam_error("read headers", e))?;
             if byte[0] == 0 {
                 return Err(ChatSeamError::new("EOF in response headers"));
             }
@@ -1243,6 +1377,7 @@ impl HttpChatCompletionSeam {
         stream: &mut TcpStream,
         headers: &ResponseHeaders,
         cap: usize,
+        deadline: Instant,
     ) -> Result<Vec<u8>, ChatSeamError> {
         let chunked = headers
             .get("transfer-encoding")
@@ -1253,16 +1388,17 @@ impl HttpChatCompletionSeam {
                 let mut size_line = String::new();
                 let mut byte = [0u8; 1];
                 loop {
+                    Self::poll_exchange_deadline(stream, deadline)?;
                     stream
                         .read(&mut byte)
-                        .map_err(|e| ChatSeamError::new(format!("read chunk size: {e}")))?;
+                        .map_err(|e| Self::io_seam_error("read chunk size", e))?;
                     if byte[0] == b'\n' {
                         break;
                     }
                     if byte[0] != b'\r' {
                         size_line.push(byte[0] as char);
                     }
-                    if size_line.len() > 32 {
+                    if size_line.len() > MAX_CHUNK_SIZE_LINE_BYTES {
                         return Err(ChatSeamError::new("chunk size line too long"));
                     }
                 }
@@ -1280,23 +1416,45 @@ impl HttpChatCompletionSeam {
                 if chunk_sz == 0 {
                     break;
                 }
-                let mut chunk = vec![0u8; chunk_sz];
-                stream
-                    .read_exact(&mut chunk)
-                    .map_err(|e| ChatSeamError::new(format!("read chunk body: {e}")))?;
-                let mut crlf = [0u8; 2];
-                let _ = stream.read_exact(&mut crlf); // trailing \r\n
-                if out.len() + chunk.len() > cap {
+                // HARDENED (B-M1(1) class): refuse BEFORE allocating —
+                // `vec![0u8; chunk_sz]` on a hostile size header would
+                // otherwise buffer the whole chunk before any total check
+                // (saturating add: a 2^63-sized hex value must not wrap).
+                if out.len().saturating_add(chunk_sz) > cap {
                     return Err(ChatSeamError::new(format!(
                         "response body exceeds {cap}-byte cap"
                     )));
                 }
+                Self::poll_exchange_deadline(stream, deadline)?;
+                let mut chunk = vec![0u8; chunk_sz];
+                stream
+                    .read_exact(&mut chunk)
+                    .map_err(|e| Self::io_seam_error("read chunk body", e))?;
+                let mut crlf = [0u8; 2];
+                let _ = stream.read_exact(&mut crlf); // trailing \r\n
                 out.extend_from_slice(&chunk);
             }
         } else {
-            stream
-                .read_to_end(&mut out)
-                .map_err(|e| ChatSeamError::new(format!("read body: {e}")))?;
+            // HARDENED vs upstream (B-M1(1)): cap BEFORE buffering. The old
+            // `read_to_end`-then-check buffered the whole announced body —
+            // a multi-GB Content-Length OOMed the controller before the cap
+            // fired. Bounded read steps with a `cap + 1` probe (the
+            // workspace.rs::read_capped pattern) and the exchange deadline
+            // re-checked between steps; a plain `read_to_end` cannot be
+            // interrupted mid-call, which would reopen the B-M2 trickle.
+            const STEP: usize = 64 * 1024;
+            let mut step = [0u8; STEP];
+            while out.len() <= cap {
+                Self::poll_exchange_deadline(stream, deadline)?;
+                let want = (cap + 1 - out.len()).min(STEP);
+                let n = stream
+                    .read(&mut step[..want])
+                    .map_err(|e| Self::io_seam_error("read body", e))?;
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&step[..n]);
+            }
             if out.len() > cap {
                 return Err(ChatSeamError::new(format!(
                     "response body exceeds {cap}-byte cap"
@@ -1310,10 +1468,13 @@ impl HttpChatCompletionSeam {
 impl ChatCompletionSeam for HttpChatCompletionSeam {
     fn post_json(&self, payload: &Value, timeout: Duration) -> Result<Value, ChatSeamError> {
         let body = Self::request_body(payload, false)?;
-        let mut stream = self.connect(timeout)?;
+        // B-M2: one monotonic deadline for the whole exchange (upstream
+        // `asyncio.wait_for` parity); per-op timeouts clamp to it.
+        let deadline = Self::exchange_deadline(timeout);
+        let mut stream = self.connect(deadline)?;
         self.send_request(&mut stream, &body)?;
-        let (status, headers, _raw) = Self::read_response_head(&mut stream)?;
-        let body = Self::read_body_framed(&mut stream, &headers, 8 * 1024 * 1024)?;
+        let (status, headers, _raw) = Self::read_response_head(&mut stream, deadline)?;
+        let body = Self::read_body_framed(&mut stream, &headers, MAX_CHAT_BODY_BYTES, deadline)?;
         if !(200..300).contains(&status) {
             let snippet = slice_chars(
                 &String::from_utf8_lossy(&body).replace('\0', "\u{fffd}"),
@@ -1335,11 +1496,15 @@ impl ChatCompletionSeam for HttpChatCompletionSeam {
             .unwrap_or(0);
         let body = Self::request_body(payload, true)?;
         let t0 = Instant::now();
-        let mut stream = self.connect(timeout)?;
+        // B-M2: per-exchange monotonic deadline (see `exchange_deadline`).
+        let deadline = Self::exchange_deadline(timeout);
+        let mut stream = self.connect(deadline)?;
         self.send_request(&mut stream, &body)?;
-        let (status, headers, _raw) = Self::read_response_head(&mut stream)?;
+        let (status, headers, _raw) = Self::read_response_head(&mut stream, deadline)?;
         if !(200..300).contains(&status) {
-            let err_body = Self::read_body_framed(&mut stream, &headers, 1024).unwrap_or_default();
+            let err_body =
+                Self::read_body_framed(&mut stream, &headers, MAX_CHAT_ERR_BODY_BYTES, deadline)
+                    .unwrap_or_default();
             let e2e = t0.elapsed().as_secs_f64() * 1000.0;
             let snippet = slice_chars(
                 &String::from_utf8_lossy(&err_body).replace('\0', "\u{fffd}"),
@@ -1367,9 +1532,10 @@ impl ChatCompletionSeam for HttpChatCompletionSeam {
                 let mut size_line = String::new();
                 let mut byte = [0u8; 1];
                 loop {
+                    Self::poll_exchange_deadline(&mut stream, deadline)?;
                     let n = stream
                         .read(&mut byte)
-                        .map_err(|e| ChatSeamError::new(format!("read chunk size: {e}")))?;
+                        .map_err(|e| Self::io_seam_error("read chunk size", e))?;
                     if n == 0 {
                         done = true;
                         break;
@@ -1379,6 +1545,12 @@ impl ChatCompletionSeam for HttpChatCompletionSeam {
                     }
                     if byte[0] != b'\r' {
                         size_line.push(byte[0] as char);
+                        // B-M1(2) (HARDENED vs upstream): port the
+                        // non-streaming parser's 32-char cap — endless
+                        // \r-free bytes grew this String without bound.
+                        if size_line.len() > MAX_CHUNK_SIZE_LINE_BYTES {
+                            return Err(ChatSeamError::new("chunk size line too long"));
+                        }
                     }
                 }
                 if done {
@@ -1398,13 +1570,25 @@ impl ChatCompletionSeam for HttpChatCompletionSeam {
                 if chunk_sz == 0 {
                     break;
                 }
-                if chunk_sz > 4 * 1024 * 1024 {
-                    return Err(ChatSeamError::new("chunk exceeds 4MiB cap"));
+                if chunk_sz > MAX_SSE_CHUNK_BYTES {
+                    return Err(ChatSeamError::new(format!(
+                        "chunk exceeds {MAX_SSE_CHUNK_BYTES}-byte cap"
+                    )));
                 }
+                // B-M1(3) (HARDENED vs upstream): total bound on the line
+                // buffer — newline-free streams accumulated 4 MiB chunks
+                // forever. Refuse BEFORE growing so the buffer never
+                // exceeds cap + one chunk.
+                if line_buf.len().saturating_add(chunk_sz) > MAX_SSE_LINE_BYTES {
+                    return Err(ChatSeamError::new(format!(
+                        "SSE line exceeds {MAX_SSE_LINE_BYTES}-byte cap"
+                    )));
+                }
+                Self::poll_exchange_deadline(&mut stream, deadline)?;
                 let mut chunk = vec![0u8; chunk_sz];
                 stream
                     .read_exact(&mut chunk)
-                    .map_err(|e| ChatSeamError::new(format!("read chunk body: {e}")))?;
+                    .map_err(|e| Self::io_seam_error("read chunk body", e))?;
                 let mut crlf = [0u8; 2];
                 let _ = stream.read_exact(&mut crlf);
                 line_buf.extend_from_slice(&chunk);
@@ -1416,6 +1600,8 @@ impl ChatCompletionSeam for HttpChatCompletionSeam {
                         break;
                     }
                 }
+                // B-M1(3): total caps on the accumulated SSE state.
+                sse_state_within_caps(&state)?;
             }
         } else {
             let mut line = Vec::new();
@@ -1424,9 +1610,10 @@ impl ChatCompletionSeam for HttpChatCompletionSeam {
                 line.clear();
                 let mut eof = true;
                 loop {
+                    Self::poll_exchange_deadline(&mut stream, deadline)?;
                     let n = stream
                         .read(&mut byte)
-                        .map_err(|e| ChatSeamError::new(format!("read SSE line: {e}")))?;
+                        .map_err(|e| Self::io_seam_error("read SSE line", e))?;
                     if n == 0 {
                         eof = false;
                         break;
@@ -1434,7 +1621,7 @@ impl ChatCompletionSeam for HttpChatCompletionSeam {
                     if byte[0] == b'\n' {
                         break;
                     }
-                    if line.len() < 4 * 1024 * 1024 {
+                    if line.len() < MAX_SSE_CHUNK_BYTES {
                         line.push(byte[0]);
                     }
                 }
@@ -1445,6 +1632,8 @@ impl ChatCompletionSeam for HttpChatCompletionSeam {
                 if state.process_line(&line, now_ms) {
                     done = true;
                 }
+                // B-M1(3): total caps on the accumulated SSE state.
+                sse_state_within_caps(&state)?;
             }
         }
         let e2e_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1493,12 +1682,24 @@ impl Default for SuiteConfig {
     }
 }
 
+/// Documented ceilings for spec-file numerics (B-L1, HARDENED vs upstream:
+/// upstream merges any i64 — `cfg.update(loaded)`, :453 — so a typo'd or
+/// hostile `--agent-session-spec` could build unbounded audit strings
+/// (10⁹ `shared_sys_lines` → hours-long build / OOM in `make_audit_lines`)
+/// or spawn one thread per `session_turn_counts` entry in `run_full_suite`).
+/// Negatives stay tolerated (upstream parity: consumers clamp with `.max(0)`).
+const MAX_SPEC_LINES: i64 = 100_000;
+const MAX_SPEC_SESSIONS: usize = 64;
+const MAX_SPEC_TURNS: i64 = 10_000;
+
 impl SuiteConfig {
     /// Load + merge a spec file (upstream `:448-453`): missing file →
     /// defaults (upstream `is_file()` guard silently skips); non-object JSON
     /// → ignored (upstream `isinstance(loaded, dict)` guard); malformed JSON
     /// → [`AgentSessionBenchError::Spec`] (upstream raises). Read is capped
-    /// (`MAX_ARTIFACT_READ`, stat+take precedent).
+    /// (`MAX_ARTIFACT_READ`, stat+take precedent). Numerics above the
+    /// documented ceilings are refused with [`AgentSessionBenchError::
+    /// InvalidArgument`] (B-L1).
     pub fn load(spec_arg: &str) -> Result<Self, AgentSessionBenchError> {
         let mut cfg = Self::default();
         let spec_arg = spec_arg.trim();
@@ -1520,32 +1721,52 @@ impl SuiteConfig {
             return Ok(cfg);
         };
         let s = map.clone();
-        let take_int = |key: &str, slot: &mut i64| {
+        let take_int = |key: &str, slot: &mut i64| -> Result<(), AgentSessionBenchError> {
             if let Some(v) = s.get(key).and_then(Value::as_i64) {
+                if v > MAX_SPEC_LINES {
+                    return Err(AgentSessionBenchError::InvalidArgument(format!(
+                        "{key}={v} exceeds documented ceiling {MAX_SPEC_LINES}"
+                    )));
+                }
                 *slot = v;
             }
+            Ok(())
         };
-        take_int("shared_sys_lines", &mut cfg.shared_sys_lines);
+        take_int("shared_sys_lines", &mut cfg.shared_sys_lines)?;
         take_int(
             "history_collapsed_rounds",
             &mut cfg.history_collapsed_rounds,
-        );
-        take_int("raw_tool_lines_turn2", &mut cfg.raw_tool_lines_turn2);
-        take_int("raw_tool_lines_turn3", &mut cfg.raw_tool_lines_turn3);
-        take_int("raw_tool_lines_turn4", &mut cfg.raw_tool_lines_turn4);
+        )?;
+        take_int("raw_tool_lines_turn2", &mut cfg.raw_tool_lines_turn2)?;
+        take_int("raw_tool_lines_turn3", &mut cfg.raw_tool_lines_turn3)?;
+        take_int("raw_tool_lines_turn4", &mut cfg.raw_tool_lines_turn4)?;
         take_int(
             "inter_turn_decode_tokens",
             &mut cfg.inter_turn_decode_tokens,
-        );
+        )?;
         take_int(
             "final_turn_decode_tokens",
             &mut cfg.final_turn_decode_tokens,
-        );
+        )?;
         if let Some(v) = s.get("name").and_then(Value::as_str) {
             cfg.name = v.to_string();
         }
         if let Some(v) = s.get("session_turn_counts").and_then(Value::as_array) {
-            cfg.session_turn_counts = v.iter().filter_map(Value::as_i64).collect();
+            let turns: Vec<i64> = v.iter().filter_map(Value::as_i64).collect();
+            if turns.len() > MAX_SPEC_SESSIONS {
+                return Err(AgentSessionBenchError::InvalidArgument(format!(
+                    "session_turn_counts has {} entries; documented ceiling is {MAX_SPEC_SESSIONS}",
+                    turns.len()
+                )));
+            }
+            for (i, &t) in turns.iter().enumerate() {
+                if t > MAX_SPEC_TURNS {
+                    return Err(AgentSessionBenchError::InvalidArgument(format!(
+                        "session_turn_counts[{i}]={t} exceeds documented ceiling {MAX_SPEC_TURNS}"
+                    )));
+                }
+            }
+            cfg.session_turn_counts = turns;
         }
         if let Some(v) = s
             .get("session_arrival_offsets_sec")
@@ -2855,6 +3076,61 @@ mod tests {
             21.0,
         );
         assert_eq!(st.itls_ms, vec![5.0, 6.0]);
+    }
+
+    #[test]
+    fn sse_text_bytes_tracks_accumulation() {
+        // B-M1(3) bookkeeping: every pushed part (content, reasoning,
+        // rendered tool_calls) counts toward the total cap.
+        let mut st = SseState::default();
+        st.process_line(
+            b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"ab\",\"content\":\"cde\",\"tool_calls\":[{\"id\":\"1\"}]}}]}",
+            1.0,
+        );
+        assert_eq!(st.text_bytes, 2 + 3 + r#"[{"id":"1"}]"#.len());
+        assert_eq!(
+            st.text_bytes,
+            st.text_parts.iter().map(|p| p.len()).sum::<usize>()
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::field_reassign_with_default,
+        reason = "test fabricates an over-cap accumulator directly; streaming 32 MiB over a socket to reach it would turn a unit assertion into an integration test"
+    )]
+    fn sse_total_caps_refuse_oversize_state() {
+        // B-M1(3): transport-side total caps on the pure accumulator.
+        let st = SseState::default();
+        assert!(sse_state_within_caps(&st).is_ok());
+        let mut st = SseState::default();
+        st.text_bytes = MAX_SSE_TEXT_BYTES + 1;
+        let e = sse_state_within_caps(&st).unwrap_err();
+        assert!(e.message.contains("cap"), "{e}");
+        let mut st = SseState::default();
+        st.itls_ms = vec![0.0; MAX_ITLS_SAMPLES + 1];
+        let e = sse_state_within_caps(&st).unwrap_err();
+        assert!(e.message.contains("cap"), "{e}");
+    }
+
+    #[test]
+    fn http_seam_host_guard_refuses_injection_class() {
+        // B-N3: the host rides into the Host: header — control bytes or
+        // whitespace (CR/LF request splitting, embedded spaces) refused.
+        assert!(HttpChatCompletionSeam::new("127.0.0.1", 8080).is_ok());
+        assert!(HttpChatCompletionSeam::new("localhost", 8080).is_ok());
+        for bad in [
+            "127.0.0.1\r\nX-Evil: 1",
+            "bad host",
+            "",
+            "host\n",
+            "a\tb",
+            "127.0.0.1\x7f",
+            "local\x00host",
+        ] {
+            let e = HttpChatCompletionSeam::new(bad, 8080).unwrap_err();
+            assert!(e.message.contains("host"), "{bad:?}: {e}");
+        }
     }
 
     #[test]
