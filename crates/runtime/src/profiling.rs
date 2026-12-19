@@ -960,8 +960,13 @@ pub const PULSE_BUDGET: Duration = Duration::from_secs(300);
 /// exhausted, the finally legs (stop / flush / re-gate) still get this
 /// bounded time — the budget can never leave quiesce unrun, and can never
 /// leave it unbounded either. Worst-case window with everything hung:
-/// `budget + 3 × grace + settle` (probe planning stops at the first folded
-/// failure, so only the three finally legs take the floor).
+/// [`PulseConfig::hard_total`] = `budget + 3 × leg_grace + settle` (probe
+/// planning stops at the first folded failure, so only the three finally
+/// legs take the floor). Group-C N5 (owner-side composition): the floor is
+/// a CONFIG knob ([`PulseConfig::leg_grace`]) and the total is ENFORCED —
+/// every leg deadline is capped at `started + hard_total`, so a hung leg
+/// can never stretch the window past the bound the controller pins its
+/// stop deadline to.
 pub const PULSE_LEG_GRACE: Duration = Duration::from_secs(60);
 
 /// Wall-clock + sleep seam for the pulse loop (pattern:
@@ -1063,6 +1068,13 @@ pub struct PulseConfig {
     pub max_probes: usize,
     pub budget: Duration,
     pub settle: Duration,
+    /// Group-C N5 (owner-side composition): the per-leg grace floor the
+    /// finally legs (stop / flush / re-gate) draw once the wall budget is
+    /// exhausted. A config knob — not a fixed constant — so the owner
+    /// composes the worst-case total via [`PulseConfig::hard_total`] and
+    /// pins the controller's stop deadline to it. Default
+    /// [`PULSE_LEG_GRACE`].
+    pub leg_grace: Duration,
 }
 
 impl Default for PulseConfig {
@@ -1076,8 +1088,106 @@ impl Default for PulseConfig {
             max_probes: PULSE_MAX_PROBES,
             budget: PULSE_BUDGET,
             settle: PULSE_SETTLE,
+            leg_grace: PULSE_LEG_GRACE,
         }
     }
+}
+
+impl PulseConfig {
+    /// Group-C N5: the HARD total the whole pulse window can occupy —
+    /// probe budget + the three finally-leg grace floors + settle. The
+    /// runner enforces it (every leg deadline is capped at
+    /// `started + hard_total`, see [`PulseBudgetPlan`]); the controller
+    /// (lifecycle boot) pins its stop deadline to `pulse start +
+    /// hard_total()` so a hung leg can never overrun it.
+    #[must_use]
+    pub fn hard_total(&self) -> Duration {
+        self.budget + 3 * self.leg_grace + self.settle
+    }
+}
+
+/// Group-C N5: the outcome of composing the wall budget with the clock —
+/// either a bounded deadline for the next leg, or the typed exhaustion
+/// verdict (the hard total is spent; the leg is abandoned with a loud
+/// `pulse budget exhausted` failure, never run and never silent).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PulseLegVerdict {
+    /// Run the leg with at most this deadline.
+    Run(Duration),
+    /// The hard total (`budget + 3 × leg_grace + settle`) is exhausted.
+    Exhausted,
+}
+
+/// Group-C N5 owner-side budget composition: one object that turns
+/// (`started`, [`PulseConfig`], clock now) into a per-leg deadline, so
+/// the total pulse activity is bounded at the composition point instead
+/// of per-leg. Degradation mirrors the pre-N5 guard: non-finite clock-seam
+/// values (hostile fakes) fall back to the grace floor rather than
+/// poisoning the `Duration` casts — but the hard-total cap still binds
+/// whenever the clock is sane.
+#[derive(Debug, Clone, Copy)]
+pub struct PulseBudgetPlan {
+    budget_end: f64,
+    hard_end: f64,
+    budget: Duration,
+    leg_grace: Duration,
+    hard: Duration,
+}
+
+impl PulseBudgetPlan {
+    /// Compose the plan at window start (`started_secs` is the clock-seam
+    /// reading at entry — [`run_profile_pulse`] takes it once and never
+    /// re-anchors).
+    #[must_use]
+    pub fn new(cfg: &PulseConfig, started_secs: f64) -> Self {
+        let hard = cfg.hard_total();
+        Self {
+            budget_end: started_secs + cfg.budget.as_secs_f64(),
+            hard_end: started_secs + hard.as_secs_f64(),
+            budget: cfg.budget,
+            leg_grace: cfg.leg_grace,
+            hard,
+        }
+    }
+
+    /// The enforced worst-case total (see [`PulseConfig::hard_total`]).
+    #[must_use]
+    pub fn hard_total(&self) -> Duration {
+        self.hard
+    }
+
+    /// The remaining wall budget while any is left — a hung leg can
+    /// therefore never stretch the window past the budget — floored at
+    /// the configured grace once the budget is exhausted (the finally
+    /// legs still get bounded time), and HARD-CAPPED at the remaining
+    /// total: past `started + hard_total` every leg is [`Exhausted`].
+    #[must_use]
+    pub fn leg(&self, now_secs: f64) -> PulseLegVerdict {
+        let remaining = self.budget_end - now_secs;
+        let base = if remaining.is_finite() && remaining > 0.0 {
+            Duration::from_secs_f64(remaining.min(self.budget.as_secs_f64()).min(86_400.0))
+        } else {
+            self.leg_grace
+        };
+        let hard_left = self.hard_end - now_secs;
+        if !hard_left.is_finite() {
+            // Hostile clock seam: degrade to the floor (pre-N5 parity).
+            return PulseLegVerdict::Run(base);
+        }
+        if hard_left <= 0.0 {
+            return PulseLegVerdict::Exhausted;
+        }
+        PulseLegVerdict::Run(base.min(Duration::from_secs_f64(hard_left.min(86_400.0))))
+    }
+}
+
+/// The typed exhaustion fold at the composition point: fixed vocabulary,
+/// no clock-seam values echoed beyond the bound itself.
+fn exhausted_msg(leg: &str, plan: &PulseBudgetPlan) -> String {
+    format!(
+        "pulse budget exhausted — {leg} abandoned at the {:?} hard total",
+        plan.hard_total()
+    )
 }
 
 /// Pulse window result — the report fields the caller folds into
@@ -1186,20 +1296,10 @@ where
     }
 }
 
-/// Per-leg deadline (M4-delta M4): the remaining wall budget while any is
-/// left — a hung leg can therefore never stretch the window past the
-/// budget — floored at [`PULSE_LEG_GRACE`] once the budget is exhausted, so
-/// the finally legs still get bounded time to run. Non-finite clock-seam
-/// values (hostile fakes) degrade to the floor instead of poisoning the
-/// `Duration` cast.
-fn leg_deadline(budget: Duration, deadline_secs: f64, now_secs: f64) -> Duration {
-    let remaining = deadline_secs - now_secs;
-    if remaining.is_finite() && remaining > 0.0 {
-        Duration::from_secs_f64(remaining.min(budget.as_secs_f64()).min(86_400.0))
-    } else {
-        PULSE_LEG_GRACE
-    }
-}
+// Per-leg deadline composition now lives in [`PulseBudgetPlan::leg`]
+// (group-C N5): remaining wall budget while any is left, floored at the
+// configured grace once the budget is exhausted, and hard-capped at the
+// remaining total — past it every leg is [`PulseLegVerdict::Exhausted`].
 
 /// Run one live profiling pulse window: start → bounded probe sampling →
 /// stop → settle → quiesce barrier (with restart/re-gate recovery on
@@ -1209,6 +1309,14 @@ fn leg_deadline(budget: Duration, deadline_secs: f64, now_secs: f64) -> Duration
 ///
 /// Seams arrive as `Arc`s: every leg runs on a guard thread owning a clone
 /// (M4-delta M4), so an abandoned hung leg can never borrow caller state.
+///
+/// Group-C N5: every leg deadline comes from [`PulseBudgetPlan`] — the
+/// owner-side composition of the wall budget, the configured grace floor,
+/// and the HARD total (`budget + 3 × leg_grace + settle`). Past the hard
+/// total every remaining leg is abandoned with the typed `pulse budget
+/// exhausted` fold (never silent, never run), so the window — and the
+/// controller's stop deadline pinned to `hard_total` — can never be
+/// overrun by a hung leg.
 pub fn run_profile_pulse(
     engine: Arc<dyn PulseEngine>,
     recovery: Arc<dyn PulseRecovery>,
@@ -1216,24 +1324,27 @@ pub fn run_profile_pulse(
     cfg: &PulseConfig,
 ) -> Result<PulseOutcome, PulseError> {
     let started = clock.now_secs();
+    let plan = PulseBudgetPlan::new(cfg, started);
     let mut outcome = PulseOutcome::default();
 
     // :242 — profile_active is set BEFORE start, so a failed start still
     // reaches the stop+quiesce finally block.
     let activities: Vec<&str> = cfg.activities.iter().map(String::as_str).collect();
     let request = hardware_profile_request(&cfg.trace_dir, &activities);
-    // M4-delta M4 — per-leg deadline composition: the deadline is checked
-    // before each probe is planned AND every leg below runs under
-    // `leg_deadline`, so a single hung seam leg cannot block the window.
+    // M4-delta M4 — per-leg deadline composition: the budget deadline is
+    // checked before each probe is planned AND every leg below runs under
+    // the plan's cap, so a single hung seam leg cannot block the window.
     let deadline = started + cfg.budget.as_secs_f64();
     let start_leg = {
         let eng = engine.clone();
-        run_leg_guarded(
-            "start_profile",
-            leg_deadline(cfg.budget, deadline, started),
-            cfg.budget,
-            move || eng.start_profile(&request),
-        )
+        match plan.leg(started) {
+            PulseLegVerdict::Run(d) => run_leg_guarded("start_profile", d, cfg.budget, move || {
+                eng.start_profile(&request)
+            }),
+            PulseLegVerdict::Exhausted => {
+                Err(SeamError::new(exhausted_msg("start_profile", &plan)))
+            }
+        }
     };
     match start_leg {
         Ok(()) => {
@@ -1259,12 +1370,16 @@ pub fn run_profile_pulse(
                     let eng = engine.clone();
                     let owned: Vec<i64> = capped.to_vec();
                     let max_new = cfg.max_new_tokens;
-                    run_leg_guarded(
-                        "pulse_infer",
-                        leg_deadline(cfg.budget, deadline, now),
-                        cfg.budget,
-                        move || eng.pulse_infer(&owned, max_new),
-                    )
+                    match plan.leg(now) {
+                        PulseLegVerdict::Run(d) => {
+                            run_leg_guarded("pulse_infer", d, cfg.budget, move || {
+                                eng.pulse_infer(&owned, max_new)
+                            })
+                        }
+                        PulseLegVerdict::Exhausted => {
+                            Err(SeamError::new(exhausted_msg("pulse_infer", &plan)))
+                        }
+                    }
                 };
                 match infer_leg {
                     Ok(()) => outcome.pulses_completed += 1,
@@ -1284,12 +1399,12 @@ pub fn run_profile_pulse(
     // then the trace-flush settle (:261).
     let stop_leg = {
         let eng = engine.clone();
-        run_leg_guarded(
-            "stop_profile",
-            leg_deadline(cfg.budget, deadline, clock.now_secs()),
-            cfg.budget,
-            move || eng.stop_profile(),
-        )
+        match plan.leg(clock.now_secs()) {
+            PulseLegVerdict::Run(d) => {
+                run_leg_guarded("stop_profile", d, cfg.budget, move || eng.stop_profile())
+            }
+            PulseLegVerdict::Exhausted => Err(SeamError::new(exhausted_msg("stop_profile", &plan))),
+        }
     };
     let _ = stop_leg;
     clock.sleep(cfg.settle);
@@ -1299,12 +1414,12 @@ pub fn run_profile_pulse(
     // between the two cleanup strings — or a raised run (:158).
     let barrier = {
         let eng = engine.clone();
-        run_leg_guarded(
-            "flush_cache",
-            leg_deadline(cfg.budget, deadline, clock.now_secs()),
-            cfg.budget,
-            move || eng.flush_cache(),
-        )
+        match plan.leg(clock.now_secs()) {
+            PulseLegVerdict::Run(d) => {
+                run_leg_guarded("flush_cache", d, cfg.budget, move || eng.flush_cache())
+            }
+            PulseLegVerdict::Exhausted => Err(SeamError::new(exhausted_msg("flush_cache", &plan))),
+        }
     };
     let refused = match &barrier {
         Ok(v) => barrier_refused(v),
@@ -1322,12 +1437,16 @@ pub fn run_profile_pulse(
         });
         let regated = {
             let rec = recovery.clone();
-            run_leg_guarded(
-                "restart_and_regate",
-                leg_deadline(cfg.budget, deadline, clock.now_secs()),
-                cfg.budget,
-                move || rec.restart_and_regate(),
-            )
+            match plan.leg(clock.now_secs()) {
+                PulseLegVerdict::Run(d) => {
+                    run_leg_guarded("restart_and_regate", d, cfg.budget, move || {
+                        rec.restart_and_regate()
+                    })
+                }
+                PulseLegVerdict::Exhausted => {
+                    Err(SeamError::new(exhausted_msg("restart_and_regate", &plan)))
+                }
+            }
         };
         match regated {
             Ok(None) => {
