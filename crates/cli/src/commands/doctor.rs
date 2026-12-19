@@ -971,10 +971,10 @@ mod tests {
             "  [WARN] Engine      : 未在当前 Python 环境中检测到 sglang / vllm / vllm-ascend", // :476-481
             "  [MISS] LLM API     : 未配置 (OPENAI_BASE_URL, OPENAI_API_KEY) — 请先 cp .redrsi.env.example .redrsi.env 并填写", // :490-495
             "  [WARN] Model       : 未传入 --model（启动优化时需指定本地模型目录）", // :505-510
-            "推荐下一步命令:", // :528
-            "  1) 运行 0-GPU 单元测试:", // :529
-            "  2) 无卡交互体验 (TUI / Web 演示):", // :539
-            "启动真实集群 RSI 前还需补齐: gpu_or_npu_accelerator", // :542-545
+            "推荐下一步命令:",                                                       // :528
+            "  1) 运行 0-GPU 单元测试:",                                             // :529
+            "  2) 无卡交互体验 (TUI / Web 演示):",                                   // :539
+            "启动真实集群 RSI 前还需补齐: gpu_or_npu_accelerator",                   // :542-545
         ] {
             assert!(
                 zh.contains(expected),
