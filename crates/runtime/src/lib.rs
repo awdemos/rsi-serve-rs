@@ -201,5 +201,5 @@ pub use workload_observation::{
 pub use workspace::{
     CliFlagSchema, CliSchema, WorkspaceSpec, bootstrap_engine_from_installed_packages,
     clone_independent, detect_engine_kind, extract_cli_schema, prepare_workspace,
-    resolve_clean_source_engine,
+    resolve_clean_source_engine, validate_launch_updates_schema, validate_launch_value_schema,
 };
