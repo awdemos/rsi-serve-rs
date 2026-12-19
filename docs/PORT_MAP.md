@@ -31,11 +31,11 @@ left out of `m1-inner-loop` per the Task 7 brief.
 | Upstream module | Rust target | Status | Notes |
 |---|---|---|---|
 | `__init__.py` | — | dissolved | Package facade; cargo workspace + per-crate `lib.rs` replace it |
-| `agent_session_bench.py` | — (planned `rsi-team::agent_session`, never pinned) | **gap — unruled** | Synthetic multi-turn tool-calling evaluator + numerical gate (1042 ln upstream); zero identifier hits in `crates/` — §9 gap #1 |
+| `agent_session_bench.py` | `rsi-runtime::agent_session_bench` | **M4 done (gap #1)** | Salvage+finish `4583a73`: scripted `ChatCompletionSeam` + real-socket 90s/call parity; +8 integration |
 | `ast_digest.py` | `rsi-governance::ast_digest` | **M1 done** | Tree-sitter-python replaces CPython `ast` for symbol fences (spec risk note); parity cross-checked vs a CPython run (T2, 16/16 tests) |
 | `async_benchmark.py` | `rsi-runtime::async_benchmark` | **M2-B done** | Bounded-concurrency dispatch + speed aggregation (T7a `bc28c79`, 14 tests); transport behind `InferenceSeam` |
 | `board.py` | `rsi-board` (`types`, `store`) | **M0 done** | Typed `SharedBoard` (35 golden keys), atomic tmp+rename writes, `runs/latest` symlink; M1 adds `live.rs` `LiveBoard` (mutex-serialized claims/journal/finalize, T6) |
-| `bootstrap.py` | — | **gap — unruled** | Bounded evidence-driven bring-up recovery arm (441 ln; `initialize_with_recovery`/`next_native_topology` absent from `crates/team`) — §9 gap #2 |
+| `bootstrap.py` | `rsi-runtime::bootstrap` | **M4 done (gap #2)** | `62c7608e`: 441 ln, 97 byte-exact CPython differential goldens, 5 refusal strings verbatim; wired unconditionally into live boot (`8ec3c5b1`) |
 | `compare.py` | `rsi-runtime::compare` | **M3 done** | Matched-budget Latin-square search-arm comparison (gap cluster `2d6a4fd`, +23 tests; landed in **runtime**, not evolution — parity vs read-only importlib execution on synthetic inputs incl. upstream's own reference-pack fixture, IEEE float-threshold probe, 6 `main()` e2e under fake `Popen`; deviations: baseline-0 → INFINITY speedup, compact `--launch-json` (frozen lock)). T11 ablation lows closed same cluster `ff0927d` |
 | `deliverable.py` | `rsi-runtime::deliverable` | **M2-B done** | Self-contained bundle (`engine.patch`, scripts, `VERIFICATION_REPORT.json`) (T7b `15379d0`, 9 tests); additive `MANIFEST.json` sha256 sidecar (documented) |
 | `demo.py` | `rsi-serve` (cli) `::demo` | **M0 done** | 0-GPU synthetic board; strict schema parity vs `fixtures/board_golden.json` |
@@ -45,12 +45,12 @@ left out of `m1-inner-loop` per the Task 7 brief.
 | `doctor.py` | `rsi-serve` (cli) `::doctor` + `rsi-runtime` probes | **M0 done; M2 probe done (T2)** | Golden-schema parity vs `fixtures/doctor_golden.json` (14 keys). §6.1 PLACEHOLDER_KEYS resolved; `--check-api` live probe w/ upstream tri-state semantics — T2 `0e1ad1a` (+`08ed054` gate repair), doctor_probe 12/12 |
 | `engine.py` | `rsi-scheduler::adapter::EngineAdapter` | **M2 done** | Mixin facade dissolves into one adapter trait (improvement #4); trait v2 = full upstream union + `run_transaction` (T7 `f77c25d`, 26 tests); M2-B adds `hot_channel_active()` (T4 `abe867d`). Row drift fixed (§9): the trait lives in `rsi-scheduler::adapter` (`adapter.rs:127`) — there is no runtime re-export (the `adapter.rs:6` doc comment still cites the old target; code-comment follow-up) |
 | `engine_taxonomy.py` | `rsi-runtime::taxonomy` + `taxonomy_tables` | **M2 done** | Tier classification + CPython-ast diff (rustpython-parser) + contract gate + hot-reload patcher; tables byte-verified vs `engine_taxonomy.py` (T5 `5bc70ec`, 25 tests) |
-| `fast_screen.py` | partial: `rsi-team::workflow` | **gap (core) — unruled** | Only `validate_topology_memory_coupling` ported (`workflow.rs:1380`, `dc8286a`); ROI topic selection + three-track `FastScreener` absent (376 ln upstream) — §9 gap #4 |
+| `fast_screen.py` | `rsi-runtime::fast_screen` | **M4 done (gap #4)** | `5396696` (merge `8ac17d5`): ROI topic selection + three-track `FastScreener` + `fast_screen_anchor`; +36 tests |
 | `gui.py` | `rsi-tui` | **M4 done (kanban `24cf315`)** | Frame port (logic/render split): pure `KanbanModel` + ANSI renderer + EN/ZH i18n + sanitize; byte-parity golden frames EN+ZH (5 parity tests + 7 model tests); declared deviations: title brand + pinned wall clock; pure-reader crate (`lib.rs:28`) — CLI `tui` kanban render wiring not on main (unruled); the `control_inbox.jsonl` write path landed as `add-agent` (T17 `837aa77`) |
 | `investigator.py` | `rsi-runtime::investigator` | **M4 done (T14) + seam-deferred (step-2 wiring)** | 597-ln bounded ReAct investigate loop ported with tested seams (`StepRunner`/`MicroProbe`/`SteadyClock`/`CliLauncher`; T14 `9bad38d`/`31e45d8`; 48 tests incl. parity follow-up `0eb941e` + bounds `7aa0fcc`). Crate-placement ruling (inv-parity report §3): stays in **rsi-runtime**, not rsi-team — dependency direction is team → runtime and the module has zero team-specific deps (all externals injected via seams); old §1 target corrected. Open: team's `workflow.rs` does not call it yet (nested step-2 wiring; §6.3-3 budgets inert until then — unruled) |
-| `launch_preflight.py` | — | **gap — unruled** | `NativeLaunchPreflight` CPU rejection filter absent (173 ln upstream); `scheduler/precheck.rs` covers a *different* module (`orchestration/scheduler.py`'s CPU pool), so the old target was misleading — §9 gap #5 |
+| `launch_preflight.py` | `rsi-scheduler::native_preflight` | **M4 done (gap #5)** | `8ac17d5`: behind 4 seam traits, no scheduler→runtime edge, injective canonically-rendered cache key |
 | `measurement.py` | `rsi-runtime::measurement` | **M2 done** | Completeness gate before baseline/win claims (T4 `5c0ffd6`, 13/13) |
-| `native_environment.py` | partial: `rsi-runtime::lifecycle` | **partial port + gap — unruled** | Only `merge_paths` ported (`lifecycle.rs:385` ≡ upstream `:35-42`, wired `:1516`); Ascend driver/HCCL/OPP enrichment (`_read_pid1_environment`, `_discover_vllm_ascend_roots`, `native_environment`) explicitly NOT ported (declared `lifecycle.rs:21-25`); target `rsi-runtime::native_env` never existed; M0 covers only `.redrsi.env` discovery (`envfile`) — §9 gap #7 |
+| `native_environment.py` | `rsi-runtime::native_environment` | **M4 done (gap #7)** | `11b27624`: Ascend enrichment behind `NativeEnvProbe` seam, pod-gated legs inert off-pod; composed into `build_env` before operator overrides (`fe0d8bff`) |
 | `nested_workflow.py` | `rsi-team::workflow` | **M1 done** | 6-step runner, one tokio task **per specialist** — the six steps are sequential `await` points inside each task (improvement #2; T6). M1-inert gaps: §6.3-1/2 closed T1 `664907a`, §6.3-4 closed T12 `dc8286a`; §6.3-3 closed M4 T14 (investigator port `9bad38d`; nested step-2 wiring still open), §6.3-5/6 closed M4 T15 `c661fb6` (hotspot fallback chains + fused-synth parity; merge `cebba6b`) |
 | `operator_probe.py` | `rsi-runtime::operator_probe` | **M2-B done** | Spec validation/identity/preconditions/callback semantics (T7b `15379d0`, 20 tests); GPU body stays engine-side (`orsi_operator_probe.py`); scheduler plumbing = M3 prerequisite |
 | `outer_evolution.py` | `rsi-evolution::outer` | **M3 done** | Trajectory auditor + monotonic Pareto rollback (T6 `3a77baf`): Pareto gate + rollback reason strings byte-parity, probe-golden `summarize`, 561-byte distill golden, self-referential audit JSON; KB-fed auditor prompt via T4/T5's bounded untrusted-data path; CLI `evolve` real (`--run-dir`/`--llm-audit`/`--kb-dir`/`--scenario-id`); `--llm-audit` wired **M4**: `AuditorLlm` client landed `2d16ba0` (rsi-llm, upstream-parity audit pass, 8 tests) and `evolve` injects it (`b8fba19`, sync adapter over rsi-llm) — §6.6-4 closed |
@@ -64,7 +64,7 @@ left out of `m1-inner-loop` per the Task 7 brief.
 | `sglang_hot_hook.py` | — | stays Python | **Not vendored — no `py-hooks/` dir exists** (`git ls-files` at `59f6876`: zero hits, tracked or untracked; §9 ruling); referenced in place from the read-only upstream, runs inside SGLang workers. Rust side: `HookChannel` trait seam + scripted impl T7 `f77c25d`; real nonce-file/HTTP wire impl landed M2-B T5 `006737e` (loopback-proven); 1P1D prefill/decode fan-out + vLLM `_vllm_control` channel landed M3 (`fa3a29c`) behind the `HookPeerTransport` seam — SSH legs typed-not-available pending live wiring (§6.6) |
 | `skills_kb.py` | `rsi-evolution::kb` | **M3 done** | Hardware-scoped experience store (T4 `f6a45ad`: JSONL ledger mirrored — upstream is `scenario_experience.jsonl`, **not** Markdown, deviation recorded; `build_role_context` byte-exact vs frozen-clock goldens; contained joins, O_EXCL atomic writes, 1 MiB/entry · 64 MiB/store · 64 KiB/field · 4096-entry caps) + prompt-injection containment (T5 `0f3382a`: sanitize-before-persist on team rules — stricter C1 fold, provenance `kind`+`ts`+`scenario_id` no fabricated generation, 4096-char context cap, re-sanitized read side) |
 | `source_control.py` | `rsi-runtime::workspace` | **M2 done** | Clone-independent snapshots (`git -c core.hooksPath= clone --no-local`), auto-bootstrap, clean-ref derivation (T8 `44fe907`, 45 tests) |
-| `stagnation_doctor.py` | `rsi-runtime::stagnation_doctor` | **M4 done (T13) + seam-deferred (production adapter)** | LLM stagnation diagnosis on no-gain rounds (`d95ae6c`, merge `504b14a`; 11 tests): last-6-rounds drift rule + byte-exact prompt behind `DiagnosisSeam` + heuristic agent. Row drift fixed (§9): old target `rsi-team` wrong. Open: the production adapter is upstream `workflow_helpers._DeepSeekDoctorAdapter` — unported (gap #6) |
+| `stagnation_doctor.py` | `rsi-runtime::stagnation_doctor` | **M4 done (T13) + seam-deferred (production adapter)** | LLM stagnation diagnosis on no-gain rounds (`d95ae6c`, merge `504b14a`; 11 tests): last-6-rounds drift rule + byte-exact prompt behind `DiagnosisSeam` + heuristic agent. Row drift fixed (§9): old target `rsi-team` wrong. The production adapter is upstream `workflow_helpers._DeepSeekDoctorAdapter` — ported as the `rsi-team::doctor_adapter` seam (gap #6, `11b27624`) |
 | `vllm_entrypoint.py` | — | stays Python | **Not vendored — no `py-hooks/` dir** (`git ls-files`, `59f6876`; §9 ruling); referenced in place from the read-only upstream. Controller-side `_vllm_control` channel landed M3 (`fa3a29c`: flat body, generation bearer, `min(timeout, 65s)`, first-bad-worker fold); lifecycle boot wiring **CLOSED M4 T6** (`ed3dbd4`: `start_inner` builds its own channel from the per-generation bearer, fail-closed, sglang byte-unchanged) |
 | `vllm_worker_extension.py` | — | stays Python | **Not vendored — no `py-hooks/` dir** (`git ls-files`, `59f6876`; §9 ruling); referenced in place from the read-only upstream. Controller-side `_vllm_control` channel landed M3 (`fa3a29c`); lifecycle boot wiring CLOSED M4 T6 (`ed3dbd4`; see `sglang_hot_hook.py` row) |
 | `web_dashboard.py` | `rsi-web` | **M3 done** | Loopback-only axum skeleton + constant-time token auth + Host/Origin gate (T1 `05f85d3`, +15 hostile tests), read-only board JSON API `/api/board` (+ `/api/status` alias) behind T1 gates with 8 MiB in/out caps + fixed 503s (T2 `1f8c9ef`, +17), vendored `observatory.html` served byte-verbatim (sha256-pinned) + hash-only page CSP (T3 `0c14d47`, +14). Open: `_normalize_cluster_payload` fidelity + bearer-carrying fetch (§6.6). CLI `web` wiring LANDED (`a6c52cd`: `--port`/`--run-dir`, fail-closed `REDRSI_WEB_TOKEN`, `web.pid` + `stop` reap, 6 hermetic e2e) |
@@ -88,7 +88,7 @@ left out of `m1-inner-loop` per the Task 7 brief.
 | `orchestration/llm_client.py` | `rsi-llm` | **M1 done** | OpenAI-compatible client (reqwest), JSON proposal extractor w/ repair — 30/30 extractor differential parity vs upstream, machine-verified (T4) |
 | `orchestration/scheduler.py` | `rsi-scheduler` | **M1 done** | Duration-aware SJF + linear aging + CPU precheck pool + tier priors (T3); EMA learns dispatch wall time + protected-env strip/quoting parity fixed in carry-forward `4e16575` |
 | `orchestration/team.py` | `rsi-team` | **M1 done** | Specialist prompts, fleet lifecycle — 42 golden prompts byte-equal vs upstream (T5) |
-| `orchestration/workflow_helpers.py` | — | **gap (D6) — unruled** | Shared policy/diagnostics (461 ln) — deferred in M1 by design (T6 D6: no M1 consumer), "revisit in M2" never happened; it is the named unported production adapter for `stagnation_doctor` (`_DeepSeekDoctorAdapter`); §9 gap #6 |
+| `orchestration/workflow_helpers.py` | `rsi-runtime::workflow_helpers` + `rsi-team::doctor_adapter` | **M4 done (gap #6)** | `11b27624` (merge `4c0e85f7`): policy/diagnostics + `_DeepSeekDoctorAdapter` as generic `LlmClient` seam; seam-preserving byte-identical plan+prompt; no production call site exists, so no swap |
 
 ## 4. `redrsi_serve/runtime/` (7 files)
 
@@ -210,8 +210,9 @@ insertion order (`EvolverState.dead_order` + regression test, ≡ upstream
 Pinned to **M2-B** (M2 plan, *Deferred to M2-B*) — **M4 outcome**: `diagnostics` had
 already been absorbed into `rsi-runtime::lifecycle`; `direct_goal` landed `c1d2e38`,
 `investigator` `9bad38d`, `stagnation_doctor` `d95ae6c`, `workload_observation` `340f9fb`;
-`agent_session_bench`, `bootstrap`, `fast_screen`, `launch_preflight`, and deferred
-`workflow_helpers` (D6, §3) remain **gaps — unruled** (§9).
+`agent_session_bench` `4583a73`, `bootstrap` `62c7608e`, `fast_screen` `5396696`,
+`launch_preflight` `8ac17d5`, and `workflow_helpers` (D6, §3) `11b27624` all **CLOSED at
+M4** (§9) — 0 open gaps.
 
 ### 6.4 M1 report-accuracy corrections (code correct; wording only — Task 7)
 
@@ -433,27 +434,25 @@ brief conflates §7's *test* count with the module count; §8 reconciliation hol
 upstream files lack a row; all drift was row *accuracy*, fixed in this pass.)
 
 **Sweep verdict as written:** 56 → **39 ported** (most parity-tested) / **4 dissolved** /
-**3 stays Python** / **7 genuine gaps**. Row-level recount of the sweep's own 56-row table
+**3 stays Python** / **7 genuine gaps** — **all 7 gaps closed in the M4 close wave** (see
+the `74e55915` table below). Row-level recount of the sweep's own 56-row table
 sums to **41 ported / 5 dissolved / 3 stays-Python / 7 gaps = 56** (the verdict line
 undercounts ported by 2 and dissolved by 1 — partial-port/facade counting; the per-row
-table is authoritative).
+table is authoritative). At M4 close: **47 ported / 5 dissolved / 3 stays-Python / 0 gaps**.
 
-**Update at `main@59f6876`** (this docs pass; the pass then merged `896f160` — auditor
-body-cap + pulse deadline hardening only, code files — gap dispositions unchanged):
-gap #3 (`direct_goal.py`) ported (`c1d2e38`, merge `073099a`) → **40 ported / 5
-dissolved / 3 stays-Python / 6 open gaps** on the recount basis. Every M4 SHA cited is on main; **no branch carries unmerged commits** as of
-this pass (verified per-branch), so nothing below is claimable as "in flight on M4
-branches" — those are **unruled**.
+**Update at `main@74e55915` (M4 close):** ALL SEVEN gaps ported → **47 ported / 5
+dissolved / 3 stays-Python / 0 open gaps** on the recount basis. Every M4 SHA cited is on
+main; no branch carries unmerged commits.
 
-| # | Gap (upstream ln) | Disposition at `59f6876` |
+| # | Gap (upstream ln) | Disposition at `74e55915` |
 |---|---|---|
-| 1 | `agent_session_bench.py` (1042) | **unruled** — largest unclaimed port; bench worktree (`.worktrees/m4sb`) provisioned, zero commits |
-| 2 | `bootstrap.py` (441) | **unruled** — recovery-ladder arm absent; runtime-bootstrap agent working, zero commits |
+| 1 | `agent_session_bench.py` (1042) | **DONE** — `rsi-runtime::agent_session_bench`, scripted `ChatCompletionSeam` + real-`std::net` 90s/call parity, salvage+finish (`4583a73`, merge `4583a73`) |
+| 2 | `bootstrap.py` (441) | **DONE** — `rsi-runtime::bootstrap`, 97 byte-exact CPython differential goldens, recovery ladder max_repairs 8 (`62c7608e`); wired unconditionally into live boot per `run.py:200` (`8ec3c5b1`, merge `f544a10c`) |
 | 3 | `direct_goal.py` (135) | **DONE** — `rsi-runtime::direct_goal`, `c1d2e38` (merge `073099a`), 18 tests |
-| 4 | `fast_screen.py` (376, partial) | **unruled** — ROI + `FastScreener` absent; gap2 worktree (`.worktrees/m4sc`) provisioned, zero commits |
-| 5 | `launch_preflight.py` (173) | **unruled** — `NativeLaunchPreflight` absent; gap2 worktree provisioned, zero commits |
-| 6 | `orchestration/workflow_helpers.py` (461, D6) | **unruled** — blocks the stagnation-doctor production adapter; zero commits |
-| 7 | `native_environment.py` (133, partial) | **unruled** — Ascend-pod-gated; only `merge_paths` ported |
+| 4 | `fast_screen.py` (376, partial) | **DONE** — ROI topic selection + three-track `FastScreener` + `fast_screen_anchor` (`5396696`, merge `8ac17d5`) |
+| 5 | `launch_preflight.py` (173) | **DONE** — `rsi-scheduler::native_preflight` behind 4 seam traits, canonically-rendered injective cache key (`8ac17d5`) |
+| 6 | `orchestration/workflow_helpers.py` (461, D6) | **DONE** — policy/diagnostics + `_DeepSeekDoctorAdapter` as generic `LlmClient` seam in `rsi-team::doctor_adapter` (no production call site exists upstream-equivalent; seam-preserving byte-identical plan+prompt, `11b27624`, merge `4c0e85f7`) |
+| 7 | `native_environment.py` (133, partial) | **DONE** — Ascend enrichment behind `NativeEnvProbe` seam (`11b27624`), composed into `build_env` before operator overrides per upstream order (`fe0d8bff`, merge `f544a10c`); pod-gated legs inert off-pod, nothing synthesized |
 
 **py-hooks ruling:** `py-hooks/` **does not exist** — `git ls-files` at `59f6876` returns
 zero hits (tracked or untracked). The three "stays Python" rows that claimed "vendored

@@ -15,7 +15,7 @@ read-only reference and is never modified from here.
 
 ```bash
 cargo build --release
-./scripts/check.sh                                # fmt + clippy -D warnings + 1171 tests
+./scripts/check.sh                                # fmt + clippy -D warnings + 1442 tests
 cargo run -q -p rsi-serve -- doctor --json        # preflight; read recommended_mode
 cargo run -q -p rsi-serve -- doctor --json --check-api   # M2: live API probe (tri-state reachable)
 cargo run -q -p rsi-serve -- demo --once          # 0-GPU demo -> runs/latest/shared_board.json
@@ -28,7 +28,7 @@ cargo run -q -p rsi-serve -- stop                 # M2: SIGTERM daemon, wait, cl
 Note the package name: the binary crate is **`rsi-serve`** (not `cli`), so `-p rsi-serve`
 is correct everywhere.
 
-## Status — M0 + M1 + M2 + M2-B + M3 complete, M4 in flight (of M0–M4)
+## Status — M0–M4 complete (M0–M4 all shipped)
 
 | Milestone | Scope (from spec) | Status |
 |---|---|---|
@@ -37,7 +37,7 @@ is correct everywhere.
 | **M2** runtime | real `EngineAdapter`s, worktree snapshot, hot-swap routing, lossless gate, lifecycle (end-to-end needs a GPU pod) | ✅ done (`m2-core`, Tasks 1–12; gates green, 465/465 workspace tests; all reviews approved) — runtime core verified at stub level on this 0-GPU host; live-engine E2E waits for a GPU pod (spec resolution #3) |
 | **M2-B** wiring + hardening endgame | golden-gate production wiring, real hook channel, retest/quality_retest, remaining runtime modules, CLI/daemon closeout, spark verification | ✅ done (`m2b`, Tasks 1–9; gates green, 664/664 workspace tests; spark GB10 probe PASS) — [docs/PORT_MAP.md §6.5](docs/PORT_MAP.md); open items re-pinned to M3 |
 | **M3** evolution + observability | outer loop, skills KB, web observatory, `evolve`, live-engine start | ✅ done (`m3`, T1–T7 + 6 prereq/gap clusters; gates green, 864/864 workspace tests) — [docs/PORT_MAP.md §6.6](docs/PORT_MAP.md); `rsi-tui` kanban re-pinned to M4 |
-| **M4** parity hardening | test-intent port, journal + `replay`, `cargo vendor` (air-gap), `ablation` subcommand, docs hardening | 🚧 in flight — kanban, T12–T17, T19/T20, gap #3 (`direct_goal`), anchor hardening + pulse/quality/vLLM boot wiring all landed on main `59f6876` (see *New in M4*; 1171/1171 tests) |
+| **M4** parity hardening | test-intent port, journal + `replay`, `cargo vendor` (air-gap), `ablation` subcommand, docs hardening | ✅ done — kanban, T12–T17, T19/T20, all 7 intent-sweep gap ports, boot wiring (anchor + group-C + bootstrap ladder + native-env), T8 server-side golden tokenization, T10 probe orchestration, security tail (5 reviews, 0 HIGH), air-gap vendor; **1442/1442** workspace tests at `74e55915` (see *New in M4*) |
 
 ### New in M2
 
@@ -110,7 +110,7 @@ is correct everywhere.
   mismatch = hard reject, missing pin = loud `WeakSidecar` (never silent), honest
   anchor-strength stamping in the journal.
 
-### New in M4 (landed on main; docs-pass base `59f6876`)
+### New in M4 (final; head `74e55915`, 1442/1442 tests)
 
 - **Investigator port (T14)** — `investigator.py` (597 ln) → `rsi-runtime::investigator`:
   bounded ReAct investigate loop with tested seams (`9bad38d`/`31e45d8`; 48 tests),
@@ -140,14 +140,38 @@ is correct everywhere.
   (`445d01c`); kb containment F-1 (`d26765f`, merge `955a601`), auditor body caps
   (`87cfb3e`), walker bounds + launcher fence (`7aa0fcc`); daemon/ablation flakes
   (`23f6a7f`, `94c70d5`, `1d97c8e`, `59f6876`).
-- **Gates** — workspace **1171/1171** tests green (verified at the docs-pass head `896f160`,
-  merge of `59f6876` + auditor/pulse hardening); full M4 citation base in [docs/PORT_MAP.md §9](docs/PORT_MAP.md).
-
-**In flight (uncommitted at `59f6876` — placeholders, not claims):** `agent_session_bench`
-(bench worktree `.worktrees/m4sb`), the gap cluster — `bootstrap`/`workflow_helpers`/
-`fast_screen`/`launch_preflight`/`native_environment` (gap2 worktree `.worktrees/m4sc` +
-runtime agents), and cli bootwire/kanban render wiring (worktree `.worktrees/m4sd`). No
-commits exist on any branch yet, so these are *unruled* until they land (PORT_MAP §9).
+- **Gap-cluster module ports (all 7 intent-sweep gaps closed)** — `agent_session_bench`
+  (`agent_session_bench.py` 659 ln, scripted `ChatCompletionSeam` + real-socket 90s/call
+  parity, `4583a73`); `fast_screen` ROI/3-track (`8ac17d5`); `launch_preflight` →
+  `native_preflight` behind 4 seam traits with injective canonically-rendered cache key
+  (`8ac17d5`); `bootstrap.py` (441 ln) → `rsi-runtime::bootstrap` with 97 byte-exact
+  CPython differential goldens + recovery ladder (`62c7608e`), wired UNCONDITIONALLY into
+  live boot per upstream `run.py:200` (`8ec3c5b1`); `workflow_helpers` +
+  `native_environment` Ascend enrichment with seam-preserving `_DeepSeekDoctorAdapter`
+  (`4c0e85f7`) composed into `build_env` before operator overrides (`fe0d8bff`);
+  `direct_goal` zero-leakage control arm (`c1d2e38`).
+- **Golden tokenization, server-side (T8)** — `rsi live` boot now self-calibrates a fresh
+  golden lock without `--reference-pack` (`2393db3`-era T8 lane; ETXTBSY-hardened child
+  spawn `7bbec432`); env-gated real-model verification (`RSI_GOLDEN_TOKENIZE_MODEL`)
+  covers the pod leg.
+- **Probe orchestration (T10)** — engine-side hook + vLLM probe branches, recovery fold,
+  artifact wait (`lifecycle.py:169-224`; `930fd127`, 1121 ln of tests).
+- **T23 parity matrix + bits** — 126 upstream test fns × 24 files adjudicated (COVERED 67,
+  PARTIAL 10, GAP-fixed 9 rows, NO-RUST-COUNTERPART 26, DEFERRED 14; `bd7da76`), then the
+  four unported bits: CLI `choices`/bool validation fence, doctor `--lang en|zh` byte-exact,
+  `engine_internal_only` ACL fence, `static_workflow_lock` freeze semantics (`d0fcad4c`…).
+- **Air-gap** — 231 crates vendored, offline gate verified (`5607e354`).
+- **Security tail** — five adversarial reviews (m4-delta, group-c-wiring, bootwire,
+  gap-modules + independent fix-verification: CLOSED 6 / PARTIAL 0 / REGRESSED 0), 0 HIGH;
+  fixes at the boundary: bounded reads (`drain_stdout_bounded` 1 MiB sinks, 8 MiB
+  `read_board`/`--clusters-json`, framed-body caps), no-follow writes at every runtime sink
+  incl. hotswap's two-layer symlink refusal + `verify_write_acl` subset preflight
+  (`db016d12`, `62fe112f`, `83e9be9`), ssh transport fences + redacting Debug + zombie-free
+  spawn (`30b5cc9`), strict `getrandom(2)` bearer mint with fail-closed refusal (`826a9b6c`),
+  pulse hard-total clamp (`63ba87ce`), `cargo audit` 0 vulns (8 unmaintained warnings,
+  all upstream-mirror deps).
+- **Gates** — workspace **1442/1442** green at `74e55915`; full M4 citation base in
+  [docs/PORT_MAP.md §9](docs/PORT_MAP.md).
 
 ### CLI subcommands (11 total — `crates/cli/src/main.rs`)
 
