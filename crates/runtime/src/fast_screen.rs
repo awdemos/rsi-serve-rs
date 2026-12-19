@@ -48,8 +48,11 @@
 //!   syntax-error MESSAGE text is the parser's own, the line number
 //!   derives from the parse offset exactly like `investigator.rs`.
 //! - `changed_py_sources` iteration order: upstream dicts are insertion-
-//!   ordered; the port's `BTreeMap` is sorted (no `preserve_order` in this
-//!   crate — no new deps). First-failing file may differ; the result
+//!   ordered; the port's parameter is an explicit
+//!   `std::collections::BTreeMap` (sorted) — `serde_json`'s
+//!   `preserve_order` does not apply (it only orders `serde_json::Map`
+//!   values, e.g. nested `cache_telemetry`, which has no byte-exact
+//!   consumer). First-failing file may differ from upstream; the result
 //!   shape is identical.
 //! - Rounding uses the established format-based `py_round` (half-to-even
 //!   on the decimal representation; `ablation.rs`/`roofline.rs` precedent).

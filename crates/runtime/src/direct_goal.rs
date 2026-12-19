@@ -59,11 +59,15 @@
 //!   ensure_ascii=False)` uses `", "`/`": "` separators; the port uses
 //!   `serde_json` compact (structure identical, whitespace differs). The
 //!   history-result leg (`direct_goal.py:63`, `ensure_ascii=True`) IS
-//!   mirrored byte-for-byte by [`py_json_dumps_escaped`] except key order
-//!   (the port's maps are `BTreeMap`-sorted; no `preserve_order` in this
-//!   crate — no new deps).
+//!   mirrored byte-for-byte by [`py_json_dumps_escaped`] except key order:
+//!   maps are insertion-ordered (this crate declares `preserve_order` in
+//!   `runtime/Cargo.toml`; resolver-3 unification makes
+//!   `serde_json::Map` insertion-ordered workspace-wide), NOT
+//!   `BTreeMap`-sorted. No byte-exact consumer exists and dump length is
+//!   order-invariant, so prompt content and truncation-cap decisions are
+//!   stable — impact is cosmetic byte drift only.
 //! - Artifact JSON: `to_string_pretty` vs `json.dumps(indent=2)` — same
-//!   layout family, key order sorted (same reason).
+//!   layout family, insertion-ordered keys (same reason).
 //! - LLM-derived strings (`hypothesis`, `target_scope`, `summary`, and
 //!   history leaves) are passed through
 //!   [`sanitize_untrusted_text`](crate::investigator::sanitize_untrusted_text)
@@ -770,9 +774,11 @@ fn py_list_repr(items: &[&str]) -> String {
 }
 
 /// `json.dumps(value)` with CPython defaults (`direct_goal.py:63`):
-/// `ensure_ascii=True`, `", "`/`": "` separators. Key order is
-/// `BTreeMap`-sorted (documented deviation — no `preserve_order` in this
-/// crate). Non-ASCII and control characters are escaped `\uXXXX`.
+/// `ensure_ascii=True`, `", "`/`": "` separators. Key order follows
+/// `serde_json::Map` insertion order (this crate declares
+/// `preserve_order`; resolver-3 unification makes it workspace-wide) —
+/// NOT `BTreeMap`-sorted; rendered length is order-invariant. Non-ASCII
+/// and control characters are escaped `\uXXXX`.
 fn py_json_dumps_escaped(value: &Value) -> String {
     let mut out = String::new();
     py_dump(value, &mut out);
