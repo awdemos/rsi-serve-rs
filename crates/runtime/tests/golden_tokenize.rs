@@ -510,3 +510,46 @@ fn golden_texts_match_upstream_set() {
     assert!(texts[4].0.ends_with("prevents decode latency spikes:\n"));
     assert!(texts[5].0.contains("BF16"));
 }
+
+/// Real-model verification (M4 T8, pod-gated): leg-1 AutoTokenizer
+/// subprocess against a real checkpoint. Set `RSI_GOLDEN_TOKENIZE_MODEL`
+/// and `RSI_GOLDEN_PYTHON` (a python carrying `transformers`); optional
+/// `RSI_GOLDEN_OUT` dumps texts + real sequences as JSON for independent
+/// cross-check. Leg 2 is a failing seam, so success proves leg 1 only.
+/// Ignored by default (needs a real tokenizer environment).
+#[test]
+#[ignore = "real-model: set RSI_GOLDEN_TOKENIZE_MODEL + RSI_GOLDEN_PYTHON"]
+fn real_model_golden_tokenize_leg1() {
+    let model = PathBuf::from(
+        std::env::var("RSI_GOLDEN_TOKENIZE_MODEL").expect("RSI_GOLDEN_TOKENIZE_MODEL set"),
+    );
+    let python = PathBuf::from(std::env::var("RSI_GOLDEN_PYTHON").expect("RSI_GOLDEN_PYTHON set"));
+    let out = tokenize_golden_texts_via_server(
+        &cfg(&model, &python, Duration::from_secs(120)),
+        &failing_seam(),
+    )
+    .expect("leg-1 real-tokenizer tokenize failed");
+    assert_eq!(out.inputs.len(), 6, "six golden inputs");
+    for gi in &out.inputs {
+        assert!(
+            (6..=1024).contains(&gi.ids.len()),
+            "ids len {} outside [6, 1024]",
+            gi.ids.len()
+        );
+    }
+    if let Ok(path) = std::env::var("RSI_GOLDEN_OUT") {
+        let texts = rsi_runtime::golden_tokenize::golden_natural_texts();
+        let mut dump = String::from("[\n");
+        for (t, gi) in texts.iter().zip(out.inputs.iter()) {
+            dump.push_str(&format!(
+                "{{\"text\": {:?}, \"max_new\": {}, \"ids\": {:?}}},\n",
+                t.0,
+                gi.max_new,
+                gi.ids
+            ));
+        }
+        dump.push_str("]\n");
+        std::fs::write(&path, dump).expect("write RSI_GOLDEN_OUT");
+    }
+}
+
