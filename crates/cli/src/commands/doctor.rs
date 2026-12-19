@@ -154,6 +154,11 @@ pub struct DoctorArgs {
     /// — see `reachability_detail`
     #[arg(long)]
     pub check_api: bool,
+
+    /// Human output language: 'en' or 'zh' (upstream `doctor.py:567`
+    /// `--lang`; ignored with `--json`, which is always machine-readable)
+    #[arg(long, value_parser = ["en", "zh"], default_value = "en")]
+    pub lang: String,
 }
 
 pub fn run(args: DoctorArgs) -> ExitCode {
@@ -161,7 +166,7 @@ pub fn run(args: DoctorArgs) -> ExitCode {
     let rendered = if args.json {
         serde_json::to_string(&report).expect("doctor report always serializes")
     } else {
-        format_human(&report)
+        format_human(&report, &args.lang)
     };
     println!("{rendered}");
     ExitCode::SUCCESS
@@ -614,9 +619,25 @@ fn build_recommended_commands(
     }
 }
 
-/// Plain EN checklist (M0: no bilingual flag yet) — same fields as JSON.
-fn format_human(r: &DoctorReport) -> String {
-    let mut lines = vec!["=== RedRSI-Serve Preflight Doctor (Rust port) ===".to_string()];
+/// Render the preflight report as a terminal checklist.
+///
+/// `lang` selects the human language: `"en"` (default) or `"zh"`, per
+/// upstream `doctor.py:439-546` (`format_doctor_report(report, lang)`) and
+/// the `--lang` CLI flag (`doctor.py:567`). The zh message strings are
+/// byte-exact vs upstream; the surrounding skeleton (tags, field labels,
+/// Python/Accelerator/Disk lines) follows this port's existing EN renderer,
+/// which already deviates slightly from upstream EN (e.g. the
+/// "(Rust port)" title suffix, `control/serving` python line, unconditional
+/// accelerator mem GB) — those deviations predate this change and the EN
+/// path stays byte-identical to them.
+fn format_human(r: &DoctorReport, lang: &str) -> String {
+    let zh = lang == "zh";
+    let title = if zh {
+        "RedRSI-Serve 环境自检与一键启动指引 (doctor)"
+    } else {
+        "RedRSI-Serve Preflight Doctor (Rust port)"
+    };
+    let mut lines = vec![format!("=== {title} ===")];
     lines.push(format!(
         "  [OK]   Python      : {} (control/serving: {})",
         r.python.version, r.python.control_python
@@ -631,6 +652,10 @@ fn format_human(r: &DoctorReport) -> String {
             r.accelerator.arch,
             r.accelerator.mem_gb
         ));
+    } else if zh {
+        lines.push(
+            "  [WARN] Accelerator : 未检测到 GPU/NPU（可运行 0-GPU Demo 与单元测试）".to_string(),
+        );
     } else {
         lines.push(
             "  [WARN] Accelerator : No GPU/NPU detected (0-GPU demo & unit tests available)"
@@ -644,6 +669,11 @@ fn format_human(r: &DoctorReport) -> String {
             r.engines.detected.join(", "),
             r.engines.recommended_engine_kind
         ));
+    } else if zh {
+        lines.push(
+            "  [WARN] Engine      : 未在当前 Python 环境中检测到 sglang / vllm / vllm-ascend"
+                .to_string(),
+        );
     } else {
         lines.push(
             "  [WARN] Engine      : Neither sglang nor vllm/vllm-ascend found in serving Python"
@@ -661,6 +691,11 @@ fn format_human(r: &DoctorReport) -> String {
             } else {
                 String::new()
             }
+        ));
+    } else if zh {
+        lines.push(format!(
+            "  [MISS] LLM API     : 未配置 ({}) — 请先 cp .redrsi.env.example .redrsi.env 并填写",
+            r.llm_api.missing.join(", ")
         ));
     } else {
         lines.push(format!(
@@ -681,6 +716,10 @@ fn format_human(r: &DoctorReport) -> String {
         ));
     } else if r.model.provided {
         lines.push(format!("  [MISS] Model       : {}", r.model.detail));
+    } else if zh {
+        lines.push(
+            "  [WARN] Model       : 未传入 --model（启动优化时需指定本地模型目录）".to_string(),
+        );
     } else {
         lines.push(
             "  [WARN] Model       : Not specified (pass --model /path/to/model when starting)"
@@ -696,24 +735,49 @@ fn format_human(r: &DoctorReport) -> String {
     ));
 
     if r.accelerator_lock.held {
-        lines.push(
-            "  [MISS] Lock        : Active accelerator lock held — run rsi-serve stop first"
-                .to_string(),
-        );
+        if zh {
+            lines.push(
+                "  [MISS] Lock        : 检测到已有 RedRSI-Serve 正在占用加速器，请先执行 ./redrsi-serve stop"
+                    .to_string(),
+            );
+        } else {
+            lines.push(
+                "  [MISS] Lock        : Active accelerator lock held — run rsi-serve stop first"
+                    .to_string(),
+            );
+        }
     }
 
     lines.push(String::new());
-    lines.push("Recommended Next Commands:".to_string());
-    lines.push("  1) Run 0-GPU unit tests:".to_string());
+    if zh {
+        lines.push("推荐下一步命令:".to_string());
+        lines.push("  1) 运行 0-GPU 单元测试:".to_string());
+    } else {
+        lines.push("Recommended Next Commands:".to_string());
+        lines.push("  1) Run 0-GPU unit tests:".to_string());
+    }
     lines.push(format!("     {}", r.recommended_commands.preflight_tests));
     if r.accelerator.has_accelerator {
-        lines.push("  2) Start 30-min Live Autonomous RSI:".to_string());
-        lines.push(format!("     {}", r.recommended_commands.live_rsi_start));
-        lines.push("  3) Inspect progress / stop:".to_string());
-        lines.push(format!(
-            "     {}   |   {}",
-            r.recommended_commands.live_rsi_monitor, r.recommended_commands.live_rsi_stop
-        ));
+        if zh {
+            lines.push("  2) 启动 30 分钟自主优化 (Live RSI):".to_string());
+            lines.push(format!("     {}", r.recommended_commands.live_rsi_start));
+            lines.push("  3) 查看实时进度 / 停止:".to_string());
+            lines.push(format!(
+                "     {}   |   {}",
+                r.recommended_commands.live_rsi_monitor, r.recommended_commands.live_rsi_stop
+            ));
+        } else {
+            lines.push("  2) Start 30-min Live Autonomous RSI:".to_string());
+            lines.push(format!("     {}", r.recommended_commands.live_rsi_start));
+            lines.push("  3) Inspect progress / stop:".to_string());
+            lines.push(format!(
+                "     {}   |   {}",
+                r.recommended_commands.live_rsi_monitor, r.recommended_commands.live_rsi_stop
+            ));
+        }
+    } else if zh {
+        lines.push("  2) 无卡交互体验 (TUI / Web 演示):".to_string());
+        lines.push(format!("     {}", r.recommended_commands.zero_gpu_demo));
     } else {
         lines.push("  2) Run 0-GPU interactive demo:".to_string());
         lines.push(format!("     {}", r.recommended_commands.zero_gpu_demo));
@@ -721,10 +785,17 @@ fn format_human(r: &DoctorReport) -> String {
 
     if !r.missing_for_live_rsi.is_empty() {
         lines.push(String::new());
-        lines.push(format!(
-            "Still needed for Live GPU/NPU RSI: {}",
-            r.missing_for_live_rsi.join(", ")
-        ));
+        if zh {
+            lines.push(format!(
+                "启动真实集群 RSI 前还需补齐: {}",
+                r.missing_for_live_rsi.join(", ")
+            ));
+        } else {
+            lines.push(format!(
+                "Still needed for Live GPU/NPU RSI: {}",
+                r.missing_for_live_rsi.join(", ")
+            ));
+        }
     }
     lines.join("\n")
 }
@@ -805,5 +876,149 @@ mod tests {
         assert!(sec.has_config_json);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// zh surface parity (T23 item 2): `format_human(report, "zh")` must
+    /// carry the byte-exact upstream zh strings from
+    /// `redrsi_serve/doctor.py:444-545`, while the EN path stays
+    /// byte-identical (regression guard) and `--json` is untouched.
+    #[test]
+    fn doctor_human_zh_surface_byte_exact() {
+        fn zero_gpu_report() -> DoctorReport {
+            DoctorReport {
+                schema_version: "1".into(),
+                repo_root: "/tmp".into(),
+                python: PythonSection {
+                    control_python: "python3".into(),
+                    version: "3.11.0".into(),
+                    ok: true,
+                    serving_python: "python3".into(),
+                },
+                accelerator: AcceleratorSection {
+                    has_accelerator: false,
+                    vendor: String::new(),
+                    count: 0,
+                    name: String::new(),
+                    mem_gb: 0.0,
+                    arch: String::new(),
+                },
+                engines: EngineSection {
+                    packages: EnginePackages {
+                        torch: false,
+                        sglang: false,
+                        vllm: false,
+                        vllm_ascend: false,
+                    },
+                    detected: Vec::new(),
+                    recommended_engine_kind: "sglang".into(),
+                    ready: false,
+                },
+                llm_api: LlmApiSection {
+                    configured: false,
+                    api_base: String::new(),
+                    model: String::new(),
+                    is_private_or_local: false,
+                    api_key_set: false,
+                    missing: vec!["OPENAI_BASE_URL".into(), "OPENAI_API_KEY".into()],
+                    reachable: None,
+                    reachability_detail: String::new(),
+                    env_files_found: Vec::new(),
+                },
+                model: ModelSection {
+                    provided: false,
+                    path: String::new(),
+                    valid: false,
+                    has_config_json: false,
+                    model_type: String::new(),
+                    weight_files: 0,
+                    detail: String::new(),
+                },
+                disk: DiskSection {
+                    cwd: "/tmp".into(),
+                    free_gb: 100.0,
+                    ok: true,
+                },
+                accelerator_lock: AcceleratorLockSection {
+                    held: false,
+                    path: String::new(),
+                },
+                available_scenarios: Vec::new(),
+                ready_for: ReadyForSection {
+                    zero_gpu_demo: true,
+                    live_rsi: false,
+                    live_rsi_needs_model_path: false,
+                    ablation_3way: false,
+                },
+                recommended_mode: "0-gpu-demo".into(),
+                missing_for_live_rsi: vec!["gpu_or_npu_accelerator".into()],
+                recommended_commands: RecommendedCommands {
+                    preflight_tests: "cargo test".into(),
+                    zero_gpu_demo: "rsi-serve demo".into(),
+                    live_rsi_start: "rsi-serve start".into(),
+                    live_rsi_monitor: "rsi-serve tui".into(),
+                    live_rsi_stop: "rsi-serve stop".into(),
+                    ablation_3way: "ablation".into(),
+                },
+            }
+        }
+
+        let r = zero_gpu_report();
+        let zh = format_human(&r, "zh");
+        // Every zh message string, byte-exact vs doctor.py (lines cited).
+        for expected in [
+            "=== RedRSI-Serve 环境自检与一键启动指引 (doctor) ===", // :444-449
+            "  [WARN] Accelerator : 未检测到 GPU/NPU（可运行 0-GPU Demo 与单元测试）", // :463-468
+            "  [WARN] Engine      : 未在当前 Python 环境中检测到 sglang / vllm / vllm-ascend", // :476-481
+            "  [MISS] LLM API     : 未配置 (OPENAI_BASE_URL, OPENAI_API_KEY) — 请先 cp .redrsi.env.example .redrsi.env 并填写", // :490-495
+            "  [WARN] Model       : 未传入 --model（启动优化时需指定本地模型目录）", // :505-510
+            "推荐下一步命令:",                                                       // :528
+            "  1) 运行 0-GPU 单元测试:",                                             // :529
+            "  2) 无卡交互体验 (TUI / Web 演示):",                                   // :539
+            "启动真实集群 RSI 前还需补齐: gpu_or_npu_accelerator",                   // :542-545
+        ] {
+            assert!(
+                zh.contains(expected),
+                "zh surface missing byte-exact string {expected:?}"
+            );
+        }
+        // No EN leakage in the zh render.
+        for en in [
+            "Preflight Doctor",
+            "No GPU/NPU detected",
+            "Recommended Next Commands:",
+            "Run 0-GPU unit tests:",
+            "Run 0-GPU interactive demo:",
+            "Still needed for Live GPU/NPU RSI:",
+        ] {
+            assert!(!zh.contains(en), "zh render must not leak EN string {en:?}");
+        }
+
+        // EN regression guard: default/en render keeps the pre-change strings.
+        let en = format_human(&r, "en");
+        assert!(en.contains("=== RedRSI-Serve Preflight Doctor (Rust port) ==="));
+        assert!(en.contains(
+            "  [WARN] Accelerator : No GPU/NPU detected (0-GPU demo & unit tests available)"
+        ));
+        assert!(en.contains("Recommended Next Commands:"));
+        assert!(en.contains("  2) Run 0-GPU interactive demo:"));
+        assert!(en.contains("Still needed for Live GPU/NPU RSI: gpu_or_npu_accelerator"));
+
+        // Lock-held + accelerator-present zh branches (doctor.py:518-524,
+        // :531-537) — exercised on a mutated copy.
+        let mut r2 = zero_gpu_report();
+        r2.accelerator_lock.held = true;
+        r2.accelerator.has_accelerator = true;
+        r2.accelerator.count = 8;
+        r2.accelerator.name = "H800".into();
+        r2.accelerator.vendor = "nvidia".into();
+        r2.accelerator.arch = "hopper".into();
+        r2.accelerator.mem_gb = 80.0;
+        let zh2 = format_human(&r2, "zh");
+        assert!(zh2.contains(
+            "  [MISS] Lock        : 检测到已有 RedRSI-Serve 正在占用加速器，请先执行 ./redrsi-serve stop"
+        ));
+        assert!(zh2.contains("  [OK]   Accelerator : 8x H800 (nvidia/hopper, 80 GB)"));
+        assert!(zh2.contains("  2) 启动 30 分钟自主优化 (Live RSI):"));
+        assert!(zh2.contains("  3) 查看实时进度 / 停止:"));
     }
 }

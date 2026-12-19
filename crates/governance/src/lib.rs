@@ -36,6 +36,6 @@ pub use roofline::{
     HARDWARE_SPECS, HwSpec, RooflineBounds, RooflineInput, compute_roofline_bounds,
 };
 pub use sandbox::{
-    AclViolation, Role, RoleAcl, fn_match, glob_matches, is_foreign_or_unused_file, role_acl,
-    role_write_acls, verify_write_acl,
+    AclViolation, Role, RoleAcl, check_engine_internal_fence, fn_match, glob_matches,
+    is_foreign_or_unused_file, role_acl, role_write_acls, verify_write_acl,
 };
