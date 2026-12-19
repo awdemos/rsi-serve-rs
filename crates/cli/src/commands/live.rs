@@ -811,6 +811,11 @@ fn lifecycle_error_type_name(e: &LifecycleError) -> &'static str {
     match e {
         LifecycleError::Interrupted(_) => "InterruptedError",
         LifecycleError::Startup(_) => "RuntimeError",
+        // M4 T10 probe-orchestration failures: engine-side probe errors
+        // surface as a typed string family (lifecycle.py raises plain
+        // RuntimeError from the probe call sites) — same family label as
+        // Startup, best-effort per the doc comment above.
+        LifecycleError::Probe(_) => "RuntimeError",
         LifecycleError::Spawn(_) | LifecycleError::Io(_) => "OSError",
     }
 }
