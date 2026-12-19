@@ -1075,3 +1075,86 @@ fn oversized_resume_snapshots_are_ignored() {
     assert!(overrides.decode.is_empty());
     assert!(overrides.env.is_empty());
 }
+
+/// CLI-schema choices/bool validation (T23 item 1) — mirrors upstream
+/// `tests/test_concise_system.py:143-159` ("1c. Invalid CLI choice rejected
+/// immediately with exact valid choices list"): a launch value outside the
+/// parsed schema's choices is rejected with the byte-exact
+/// `governance/sandbox.py:693-699` reason string, including the Python list
+/// repr of the valid choices. Hermetic: no engine dir, pure schema maps.
+#[test]
+fn cli_schema_choices_fence_exact_valid_choice_list() {
+    use rsi_runtime::workspace::{
+        CliFlagSchema, CliSchema, validate_launch_updates_schema, validate_launch_value_schema,
+    };
+    use serde_json::{Map, Value, json};
+    use std::collections::BTreeMap;
+
+    // Upstream's exact fixture: choices list from sandbox.py:697 renders as
+    // a Python list repr inside the reason string.
+    let mut schema: CliSchema = BTreeMap::new();
+    schema.insert(
+        "dsa_paged_mqa_logits_backend".to_string(),
+        CliFlagSchema {
+            is_bool: false,
+            choices: Some(vec![
+                "auto".to_string(),
+                "deepgemm".to_string(),
+                "cutedsl".to_string(),
+            ]),
+            help: None,
+        },
+    );
+    schema.insert(
+        "enable_deep_gemm".to_string(),
+        CliFlagSchema {
+            is_bool: true,
+            choices: None,
+            help: None,
+        },
+    );
+
+    // 1c. Bad choice → exact upstream reason (sandbox.py:696-698).
+    let err =
+        validate_launch_value_schema(&schema, "dsa_paged_mqa_logits_backend", &json!("deep_gemm"))
+            .expect_err("typo choice must be rejected");
+    assert_eq!(
+        err,
+        "Invalid enum value 'deep_gemm' for `dsa_paged_mqa_logits_backend`! \
+         Exact valid choices in this engine build: ['auto', 'deepgemm', 'cutedsl']"
+    );
+    // Upstream assert: the message cites a valid choice ("deepgemm").
+    assert!(err.contains("deepgemm"));
+
+    // Valid choices pass; unknown keys and null values skip the fence
+    // (upstream `lv is not None and lk in cli_schema`, :685).
+    assert!(
+        validate_launch_value_schema(&schema, "dsa_paged_mqa_logits_backend", &json!("cutedsl"))
+            .is_ok()
+    );
+    assert!(validate_launch_value_schema(&schema, "no_such_flag", &json!(1)).is_ok());
+    assert!(
+        validate_launch_value_schema(&schema, "dsa_paged_mqa_logits_backend", &Value::Null).is_ok()
+    );
+
+    // Bool-flag fence (sandbox.py:686-692): non-bool value on a bool flag.
+    let err2 =
+        validate_launch_value_schema(&schema, "enable_deep_gemm", &json!("yes")).unwrap_err();
+    assert_eq!(
+        err2,
+        "CLI flag `--enable-deep-gemm` is a boolean flag; pass `true` or `false` (got 'yes')"
+    );
+    // JSON bool passes the bool fence.
+    assert!(validate_launch_value_schema(&schema, "enable_deep_gemm", &json!(true)).is_ok());
+
+    // Map-level validation: first sorted offender wins; clean maps pass.
+    let mut updates: Map<String, Value> = Map::new();
+    updates.insert("zzz_bad".to_string(), json!("x")); // not in schema → skipped
+    updates.insert(
+        "dsa_paged_mqa_logits_backend".to_string(),
+        json!("deep_gemm"),
+    );
+    let err3 = validate_launch_updates_schema(&schema, &updates).unwrap_err();
+    assert!(err3.starts_with("Invalid enum value 'deep_gemm'"), "{err3}");
+    assert!(validate_launch_updates_schema(&schema, &Map::new()).is_ok());
+}
