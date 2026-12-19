@@ -808,7 +808,11 @@ fn executable_at(path: &Path) -> bool {
 /// process group, tears the group down SIGTERM → bounded poll → SIGKILL
 /// (repo stop-leg precedent: `lifecycle.rs` `stop_weight_cache_daemon`,
 /// upstream lifecycle.py:376-397; `spawner.rs` `process_group(0)` +
-/// killpg), and bounds every drain with a hard deadline.
+/// killpg), and bounds every drain with a hard deadline. Each drain is
+/// additionally memory-capped at the 1 MiB sink class (stderr always,
+/// stdout since the M4 fix-verification NEW-1 — upstream kills the child
+/// at the deadline and never buffers past it; this port's detached
+/// drainer does, so the cap is HARDENING, not parity).
 pub struct RealCliLauncher;
 
 /// SIGTERM → poll grace → SIGKILL budgets for the group teardown,
@@ -823,21 +827,73 @@ const CLI_DRAIN_GRACE: Duration = Duration::from_millis(300);
 /// buffers stderr fully (`capture_output=True`); the port caps — stderr
 /// is not part of the decision contract (stdout-only JSON). HARDENED.
 const CLI_STDERR_SINK_CAP: usize = 1 << 20;
+/// Memory ceiling for the CAPTURED stdout sink — same 1 MiB class as
+/// [`CLI_STDERR_SINK_CAP`] (M4 fix-verification NEW-1: the post-exit
+/// stdout drain was time-bounded but memory-uncapped, so a descendant
+/// holding the write end and streaming stdout grew the DETACHED drainer's
+/// buffer without bound while the stderr leg sat behind its cap).
+/// HARDENED vs upstream, label matters: upstream's `subprocess.run(...,
+/// timeout=...)` (investigator.py:562-568) KILLS the child at the
+/// deadline, so upstream never outlives the fence with a buffered stream;
+/// this port detaches a drainer instead (the M2/M3 shape), which makes
+/// the cap the only ceiling once the fence fires. Truncate-never-block
+/// semantics preserved: the cap bounds memory, the grace bounds time.
+const CLI_STDOUT_SINK_CAP: usize = CLI_STDERR_SINK_CAP;
+/// Typed truncation marker appended to captured stdout when the drain hit
+/// [`CLI_STDOUT_SINK_CAP`] — overflow is flagged DURING the read (the
+/// stderr sink's fixed-chunk pattern) and recorded, never a truncated
+/// silent pass over the decision contract. The over-cap path was already
+/// unusable (cut JSON); the marker makes the cut legible. Append-only:
+/// the under-cap success path stays byte-identical.
+const CLI_STDOUT_TRUNCATION_MARKER: &str = "\n[stdout truncated: exceeded 1 MiB sink cap]";
 
-/// Read `reader` to end on a helper thread, waiting at most `grace`.
-/// Returns `None` when the helper outlives the grace — a descendant still
-/// holds the write end (M4-delta M3): the thread is detached and ends
-/// when the holder does; the caller proceeds with truncated output
-/// rather than blocking past the fence.
-fn drain_bounded<R>(mut reader: R, grace: Duration) -> Option<Vec<u8>>
+/// Outcome of one bounded stdout drain: the capped sink plus a typed
+/// truncation flag (overflow detected during the read, not after).
+struct DrainOutcome {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+/// Read `reader` to end on a helper thread, waiting at most `grace`,
+/// accumulating at most [`CLI_STDOUT_SINK_CAP`] bytes. Returns `None`
+/// when the helper outlives the grace — a descendant still holds the
+/// write end (M4-delta M3): the thread is detached and ends when the
+/// holder does; the caller proceeds with truncated output rather than
+/// blocking past the fence. The detached thread's sink is capped
+/// (NEW-1): fixed-chunk accumulation, the way past the cap is DISCARDED
+/// and flagged, so a firehose grows the drainer by the cap, never by the
+/// stream.
+fn drain_bounded<R>(mut reader: R, grace: Duration) -> Option<DrainOutcome>
 where
     R: std::io::Read + Send + 'static,
 {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = reader.read_to_end(&mut buf);
-        let _ = tx.send(buf);
+        // Fixed 8 KiB chunks + saturating accumulation — byte-for-byte the
+        // stderr sink's read pattern (drain cap, not read cap: the stream
+        // is consumed through, only the sink is bounded).
+        let mut outcome = DrainOutcome {
+            bytes: Vec::new(),
+            truncated: false,
+        };
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if outcome.bytes.len() < CLI_STDOUT_SINK_CAP {
+                        let room = CLI_STDOUT_SINK_CAP - outcome.bytes.len();
+                        outcome.bytes.extend_from_slice(&chunk[..n.min(room)]);
+                        if n > room {
+                            outcome.truncated = true;
+                        }
+                    } else {
+                        outcome.truncated = true;
+                    }
+                }
+            }
+        }
+        let _ = tx.send(outcome);
     });
     rx.recv_timeout(grace).ok()
 }
@@ -929,14 +985,24 @@ impl CliLauncher for RealCliLauncher {
                     // Bounded stdout drain: the child is reaped, but a
                     // descendant may still hold the write end; past
                     // CLI_DRAIN_GRACE the (detached) drainer is abandoned
-                    // and the partial output stands (M4-delta M3).
-                    let buf = match child.stdout.take() {
-                        Some(p) => drain_bounded(p, CLI_DRAIN_GRACE).unwrap_or_default(),
-                        None => Vec::new(),
+                    // and the partial output stands (M4-delta M3). The
+                    // drain is also memory-capped (NEW-1): overflow is
+                    // flagged during the read and recorded as the typed
+                    // truncation marker — never a silent cut.
+                    let (buf, stdout_truncated) = match child.stdout.take() {
+                        Some(p) => match drain_bounded(p, CLI_DRAIN_GRACE) {
+                            Some(o) => (o.bytes, o.truncated),
+                            None => (Vec::new(), false),
+                        },
+                        None => (Vec::new(), false),
                     };
+                    let mut stdout = String::from_utf8_lossy(&buf).into_owned();
+                    if stdout_truncated {
+                        stdout.push_str(CLI_STDOUT_TRUNCATION_MARKER);
+                    }
                     return Ok(CliRunOutput {
                         code: status.code().unwrap_or(-1),
-                        stdout: String::from_utf8_lossy(&buf).into_owned(),
+                        stdout,
                     });
                 }
                 Ok(None) => {
