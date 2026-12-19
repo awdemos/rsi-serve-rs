@@ -41,7 +41,7 @@ mod board;
 mod config;
 mod server;
 
-pub use board::{BoardError, read_board_capped};
+pub use board::{BoardError, TextReadError, read_board_capped, read_text_capped};
 pub use collector::{
     ClusterSnapshot, LlmEnv, NoRemoteLeg, ObservatoryCollector, RemoteClusterMeta, RemoteLeg,
     Snapshot, parse_remote_clusters,
