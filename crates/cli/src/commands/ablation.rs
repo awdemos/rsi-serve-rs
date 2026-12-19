@@ -1059,6 +1059,11 @@ mod tests {
             let n = sweep_matching(&dir, std::process::id() as i32, SIGTERM, &mut kill);
             assert_eq!(n, 2);
         }
+        // read_dir order is OS-dependent (htree hash over the entry names,
+        // one of which is the per-run test pid): the sweep is a set-kill and
+        // order carries no semantics, so sort before comparing. Production
+        // iteration is untouched (upstream `iterdir()` is OS order too).
+        log.sort();
         assert_eq!(log, vec![(4242, SIGTERM), (4243, SIGTERM)]);
         fs::remove_dir_all(&dir).ok();
     }
