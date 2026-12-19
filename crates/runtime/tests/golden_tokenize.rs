@@ -543,13 +543,10 @@ fn real_model_golden_tokenize_leg1() {
         for (t, gi) in texts.iter().zip(out.inputs.iter()) {
             dump.push_str(&format!(
                 "{{\"text\": {:?}, \"max_new\": {}, \"ids\": {:?}}},\n",
-                t.0,
-                gi.max_new,
-                gi.ids
+                t.0, gi.max_new, gi.ids
             ));
         }
         dump.push_str("]\n");
         std::fs::write(&path, dump).expect("write RSI_GOLDEN_OUT");
     }
 }
-
