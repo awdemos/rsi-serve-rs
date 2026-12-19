@@ -19,6 +19,7 @@ pub mod investigator;
 pub mod launch_cfg;
 pub mod lifecycle;
 mod measurement;
+pub mod native_env;
 pub mod operator_probe;
 mod ownership;
 pub mod probe_orchestration;
@@ -30,6 +31,7 @@ pub mod spawner;
 pub mod stagnation_doctor;
 pub mod taxonomy;
 pub mod taxonomy_tables;
+pub mod workflow_helpers;
 pub mod workload_observation;
 pub mod workspace;
 

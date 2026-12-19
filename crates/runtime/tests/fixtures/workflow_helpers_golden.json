@@ -1,0 +1,529 @@
+{
+  "engine_subtracks": [
+    {
+      "id": "kernel_epilogue_prologue_fusion",
+      "label": "算子前后缀融合 (Norm+Quant / QK-RMSNorm / Activation+Quant Triton/原生融合)",
+      "match_keywords": [
+        "layernorm",
+        "rmsnorm",
+        "qk_norm",
+        "quant",
+        "silu",
+        "triton",
+        "engram"
+      ],
+      "focus": "针对真实 Profiler Top 算子，用单个融合核合并相邻访存密集算子，真实减少 HBM 读写往返与 Kernel Launch 数量。"
+    },
+    {
+      "id": "attention_and_linear_attn_metadata",
+      "label": "注意力/MLA/稀疏DSA/线性注意力算子链与跨层元数据复用",
+      "match_keywords": [
+        "attn",
+        "fla",
+        "kda",
+        "mla",
+        "dsa",
+        "indexer",
+        "rope",
+        "mamba"
+      ],
+      "focus": "在多层同构层间缓存并复用相同的序列长度/位置/注意力计划元数据，或融合注意力/门控前后的多步逐元素算子。"
+    },
+    {
+      "id": "comm_and_symmmem_fastpath",
+      "label": "集合通信融合窗口与对称内存快路径 (AllReduce+RMSNorm / SymmMem / EP A2A)",
+      "match_keywords": [
+        "comm",
+        "symmetric_memory",
+        "all_reduce",
+        "allreduce",
+        "reduce_scatter",
+        "dp_attention",
+        "a2a"
+      ],
+      "focus": "扩大 AllReduce+Residual+RMSNorm 融合窗口、命中对称内存快路径，或消除集合通信前冗余的张量克隆与跨流同步。"
+    },
+    {
+      "id": "cpu_scheduler_and_runner_overhead",
+      "label": "静态图外 CPU 调度、PD 传输流水与 Host-Sync 消除",
+      "match_keywords": [
+        "forward_batch",
+        "schedule_batch",
+        "scheduler",
+        "disagg",
+        "mooncake",
+        "pin_memory",
+        "non_blocking"
+      ],
+      "focus": "消除静态图外 `.tolist()`/`.item()`/`.cpu()` 阻塞同步、冗余 H2D 拷贝或 PD KV 传输握手等待。"
+    },
+    {
+      "id": "sampler_and_logits_hotpath",
+      "label": "采样器、投机验证与 Logits 后处理热路径",
+      "match_keywords": [
+        "sampler",
+        "logits",
+        "argmax",
+        "softmax",
+        "top_k",
+        "speculative",
+        "eagle",
+        "mtp",
+        "dfly"
+      ],
+      "focus": "优化采样器快路径、投机解码草稿/验证步图捕获与词表并行通信开销。"
+    }
+  ],
+  "role_default_subtrack": {
+    "schedule": "cpu_scheduler_and_runner_overhead",
+    "pd_kv_transport": "cpu_scheduler_and_runner_overhead",
+    "spec_graph": "sampler_and_logits_hotpath",
+    "comm_compile": "comm_and_symmmem_fastpath",
+    "model_layer": "attention_and_linear_attn_metadata",
+    "kernel_attn": "attention_and_linear_attn_metadata",
+    "kernel_moe": "kernel_epilogue_prologue_fusion",
+    "kernel_norm": "kernel_epilogue_prologue_fusion",
+    "global_coordinator": "comm_and_symmmem_fastpath"
+  },
+  "policy_missing": {
+    "policy_version": "v11.0-universal-nested",
+    "coarse_to_fine_rules": [
+      "Inspect workload_vs_launch_diagnostics and stage_waterfall first.",
+      "Never repeat rejected launch_overrides, env_overrides, or patches in harmful_and_tested_ledger.",
+      "Ground every edit in real Profiler hotspots and verbatim source inspected via read_file_range / INSPECT_SOURCE."
+    ],
+    "coupled_parameter_guards": [],
+    "boundary_warnings": []
+  },
+  "policy_valid": {
+    "policy_version": "vTEST",
+    "coarse_to_fine_rules": [
+      "r1"
+    ]
+  },
+  "policy_broken": {
+    "policy_version": "v11.0-universal-nested",
+    "coarse_to_fine_rules": [
+      "Inspect workload_vs_launch_diagnostics and stage_waterfall first.",
+      "Never repeat rejected launch_overrides, env_overrides, or patches in harmful_and_tested_ledger.",
+      "Ground every edit in real Profiler hotspots and verbatim source inspected via read_file_range / INSPECT_SOURCE."
+    ],
+    "coupled_parameter_guards": [],
+    "boundary_warnings": []
+  },
+  "dims_missing": [],
+  "dims_valid": [
+    {
+      "id": "d1",
+      "label": "L1",
+      "extra": 1
+    },
+    {
+      "id": "d2"
+    }
+  ],
+  "dims_bad_shape": [],
+  "dims_broken": [],
+  "diagnostics": {
+    "admission_online": [
+      "ADMISSION_CAPACITY: workload_mode=online, client_concurrency=16, requests=32, configured_dp=1, per_replica_admission_cap=4, balanced_load_estimate=16. DP routing may be uneven and admission-cap scope must be checked in the installed scheduler. A cap below client concurrency does NOT prove serialized waves or predict a gain from increasing it. Use actual queue/batch traces and the measured bottleneck; continuous batching overlaps requests.",
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=16, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=16 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "admission_offline_num_seqs_fallback": [
+      "ADMISSION_CAPACITY: workload_mode=offline, client_concurrency=10, requests=10, configured_dp=1, per_replica_admission_cap=100, balanced_load_estimate=10. In OFFLINE batch mode all 10 requests arrive at t=0 with zero TTFT/TPOT latency SLO: raising `max_running_requests` / `max_num_seqs` toward 10 and increasing `chunked_prefill_size` / `num_continuous_decode_steps` directly maximizes arithmetic intensity.",
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=10, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=10 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "admission_dp_chain": [
+      "ADMISSION_CAPACITY: workload_mode=online, client_concurrency=24, requests=24, configured_dp=3, per_replica_admission_cap=8, balanced_load_estimate=8. DP routing may be uneven and admission-cap scope must be checked in the installed scheduler. A cap below client concurrency does NOT prove serialized waves or predict a gain from increasing it. Use actual queue/batch traces and the measured bottleneck; continuous batching overlaps requests.",
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=8, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=24 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "admission_max_run_non_int_skipped": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=8, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=8 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "idle_scaling": [
+      "IDLE_ACCELERATOR_SCALING_OPPORTUNITY: Only 2 of 8 visible accelerators are currently active (`tp=2, dp=1` leaves 6 devices 100% idle!). Evaluate scaling `dp_size` / `data_parallel_size` up to `4` (for ~4x concurrent serving capacity) or increasing `tp_size` / `tensor_parallel_size` (and `load_balance_method='total_tokens'` when DP > 1)!",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=4 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "idle_scaling_1p1d_skip": [
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=4 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "macro_topology_kv_lora": [
+      "IDLE_ACCELERATOR_SCALING_OPPORTUNITY: Only 1 of 8 visible accelerators are currently active (`tp=1, dp=1` leaves 7 devices 100% idle!). Evaluate scaling `dp_size` / `data_parallel_size` up to `8` (for ~8x concurrent serving capacity) or increasing `tp_size` / `tensor_parallel_size` (and `load_balance_method='total_tokens'` when DP > 1)!",
+      "MACRO_TOPOLOGY_OPPORTUNITY: Currently single DP replica (`dp=1`, `gpu_count=8`, `n_routed_experts=4`, `kv_lora_rank=512`). For MLA/MoE models under high concurrency, inspect `enable_dp_attention` (`dp_size`/`attn_dp_size` + `ep_size`/`enable_expert_parallel` + `enable_dp_lm_head`) or multi-replica `tp_size × dp_size` resplitting (when model weights fit in smaller TP shards) to slash AllReduce barriers!",
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=64, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump)."
+    ],
+    "macro_topology_experts": [
+      "IDLE_ACCELERATOR_SCALING_OPPORTUNITY: Only 1 of 4 visible accelerators are currently active (`tp=1, dp=1` leaves 3 devices 100% idle!). Evaluate scaling `dp_size` / `data_parallel_size` up to `4` (for ~4x concurrent serving capacity) or increasing `tp_size` / `tensor_parallel_size` (and `load_balance_method='total_tokens'` when DP > 1)!",
+      "MACRO_TOPOLOGY_OPPORTUNITY: Currently single DP replica (`dp=1`, `gpu_count=4`, `n_routed_experts=256`, `kv_lora_rank=None`). For MLA/MoE models under high concurrency, inspect `enable_dp_attention` (`dp_size`/`attn_dp_size` + `ep_size`/`enable_expert_parallel` + `enable_dp_lm_head`) or multi-replica `tp_size × dp_size` resplitting (when model weights fit in smaller TP shards) to slash AllReduce barriers!",
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=64, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump)."
+    ],
+    "kv_cliff_queue": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=16, observed_max_queue=12, current_mem_fraction=0.97, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=16 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "kv_cliff_mem": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=8, observed_max_queue=0, current_mem_fraction=0.5, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=8 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "kv_cliff_ctx_repr": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=8, observed_max_queue=0, current_mem_fraction=None, max_model_len=65536. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=8 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "kv_cliff_str_mem_default": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=8, observed_max_queue=0, current_mem_fraction='0.9', max_model_len='not-int'. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=8 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "two_node_offline": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=8, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "OFFLINE_2NODE_SYMMETRIC_POOL_OPPORTUNITY: Deployment has 2 nodes (`model_weight_gb=12.5`, `single_node_vram_gb=1280.0`), currently in `1P1D` mode where all Prefill GPUs sit idle during the decode tail. Setting `launch_overrides={\"disaggregation_mode\": \"null\"}` switches the 2 nodes into a Symmetric 2-Replica Data-Parallel Worker Pool so ALL 16 GPUs execute both prefill and decode concurrently!",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=8 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "two_node_disagg_skip": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=8, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=8 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "two_node_model_too_big_skip": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=8, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "OFFLINE_2NODE_SYMMETRIC_POOL_OPPORTUNITY: Deployment has 2 nodes (`model_weight_gb=100.0`, `single_node_vram_gb=1280.0`), currently in `1P1D` mode where all Prefill GPUs sit idle during the decode tail. Setting `launch_overrides={\"disaggregation_mode\": \"null\"}` switches the 2 nodes into a Symmetric 2-Replica Data-Parallel Worker Pool so ALL 16 GPUs execute both prefill and decode concurrently!",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=8 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "spec_head": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=8, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "CHECKPOINT_SPECULATIVE_HEAD_AVAILABLE: Model checkpoint embeds native speculative config `{'method': 'NEXTN', 'n': 2}` while speculative decoding is currently OFF. Inspect engine speculative flags (`speculative_algorithm` / `speculative_config`, e.g. `NEXTN`, `DSPARK`, `DFLY`, `mtp`) and verify loader compatibility.",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=8 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "spec_head_active_skip": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=8, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=8 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "ascend_config": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=8, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "ASCEND_NATIVE_CONFIG_CHECK: current `compilation_config=''`, `additional_config=\"{'cudagraph_mode': 'FULL'}\"`. Inspect `vllm_ascend` for `cudagraph_mode` (`FULL_DECODE_ONLY` / `PIECEWISE`), `enable_flashcomm1`, `enable_npugraph_ex`, `multistream_overlap_shared_expert`, `enable_shared_expert_dp`, and `swa_bounded_replay`.",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=8 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "graph_coverage": [
+      "ADMISSION_CAPACITY: workload_mode=online, client_concurrency=16, requests=16, configured_dp=1, per_replica_admission_cap=16, balanced_load_estimate=16. DP routing may be uneven and admission-cap scope must be checked in the installed scheduler. A cap below client concurrency does NOT prove serialized waves or predict a gain from increasing it. Use actual queue/batch traces and the measured bottleneck; continuous batching overlaps requests.",
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=16, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "GRAPH_COVERAGE_CHECK: configured graph max_bs=4, balanced per-replica upper estimate=16; inspect actual captured sizes and batch traces. A flag alone does not prove replay coverage.",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=16 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "graph_coverage_bs_non_int": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=8, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=8 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "dense_hint": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=16, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=16 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "dense_hint_disabled_skip": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=16, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump)."
+    ],
+    "prefill_chunk": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=8, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=8 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。",
+      "PREFILL_CHUNK_INFO: 平均单请求输入 input_tokens=4096，当前 chunked_prefill_size=2048。"
+    ],
+    "prefill_chunk_1p1d": [
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=8, observed_max_queue=0, current_mem_fraction=None, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=8 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。",
+      "PREFILL_CHUNK_INFO: 平均单请求输入 input_tokens=4096，当前 chunked_prefill_size=2048 (1P1D 分离模式下可使用 prefill_launch_updates / decode_launch_updates 分阶段独立调优)。"
+    ],
+    "bool_dp_and_max_run": [
+      "ADMISSION_CAPACITY: workload_mode=online, client_concurrency=4, requests=4, configured_dp=True, per_replica_admission_cap=True, balanced_load_estimate=4. DP routing may be uneven and admission-cap scope must be checked in the installed scheduler. A cap below client concurrency does NOT prove serialized waves or predict a gain from increasing it. Use actual queue/batch traces and the measured bottleneck; continuous batching overlaps requests.",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=4 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。"
+    ],
+    "all_notes_together": [
+      "ADMISSION_CAPACITY: workload_mode=online, client_concurrency=16, requests=16, configured_dp=1, per_replica_admission_cap=16, balanced_load_estimate=16. DP routing may be uneven and admission-cap scope must be checked in the installed scheduler. A cap below client concurrency does NOT prove serialized waves or predict a gain from increasing it. Use actual queue/batch traces and the measured bottleneck; continuous batching overlaps requests.",
+      "IDLE_ACCELERATOR_SCALING_OPPORTUNITY: Only 1 of 8 visible accelerators are currently active (`tp=1, dp=1` leaves 7 devices 100% idle!). Evaluate scaling `dp_size` / `data_parallel_size` up to `8` (for ~8x concurrent serving capacity) or increasing `tp_size` / `tensor_parallel_size` (and `load_balance_method='total_tokens'` when DP > 1)!",
+      "MACRO_TOPOLOGY_OPPORTUNITY: Currently single DP replica (`dp=1`, `gpu_count=8`, `n_routed_experts=0`, `kv_lora_rank=512`). For MLA/MoE models under high concurrency, inspect `enable_dp_attention` (`dp_size`/`attn_dp_size` + `ep_size`/`enable_expert_parallel` + `enable_dp_lm_head`) or multi-replica `tp_size × dp_size` resplitting (when model weights fit in smaller TP shards) to slash AllReduce barriers!",
+      "KV_ADMISSION_CLIFF_EXPERIENCE: per_replica_concurrency=16, observed_max_queue=3, current_mem_fraction=0.5, max_model_len=None. When KV cache blocks fall even 1-2% short of holding all concurrent requests simultaneously, the scheduler serializes the wave into 2-3 sequential waves! Even if memory fraction is already 0.88-0.95, probing `gpu_memory_utilization` / `mem_fraction_static` upward toward `0.95-0.96` (within safe cap <=0.96) or right-sizing `max_model_len` to free KV blocks can unlock single-wave execution (+50% to +170% step jump).",
+      "CHECKPOINT_SPECULATIVE_HEAD_AVAILABLE: Model checkpoint embeds native speculative config `{'method': 'MTP'}` while speculative decoding is currently OFF. Inspect engine speculative flags (`speculative_algorithm` / `speculative_config`, e.g. `NEXTN`, `DSPARK`, `DFLY`, `mtp`) and verify loader compatibility.",
+      "ASCEND_NATIVE_CONFIG_CHECK: current `compilation_config=''`, `additional_config=''`. Inspect `vllm_ascend` for `cudagraph_mode` (`FULL_DECODE_ONLY` / `PIECEWISE`), `enable_flashcomm1`, `enable_npugraph_ex`, `multistream_overlap_shared_expert`, `enable_shared_expert_dp`, and `swa_bounded_replay`.",
+      "GRAPH_COVERAGE_CHECK: configured graph max_bs=4, balanced per-replica upper estimate=16; inspect actual captured sizes and batch traces. A flag alone does not prove replay coverage.",
+      "DENSE_CUDA_GRAPH_BS_HINT: 当前并发度 concurrency=16 属于中小批形状，稀疏静态图档位可能向上 padding 浪费算力。",
+      "PREFILL_CHUNK_INFO: 平均单请求输入 input_tokens=4096，当前 chunked_prefill_size=2048。"
+    ]
+  },
+  "breakers_kernel_attn": {
+    "ExplorationDimensions": [
+      {
+        "id": "d1",
+        "label": "L1"
+      }
+    ],
+    "recommended_engine_subtrack": {
+      "id": "attention_and_linear_attn_metadata",
+      "label": "注意力/MLA/稀疏DSA/线性注意力算子链与跨层元数据复用",
+      "match_keywords": [
+        "attn",
+        "fla",
+        "kda",
+        "mla",
+        "dsa",
+        "indexer",
+        "rope",
+        "mamba"
+      ],
+      "focus": "在多层同构层间缓存并复用相同的序列长度/位置/注意力计划元数据，或融合注意力/门控前后的多步逐元素算子。"
+    },
+    "failed_attempt_counts_by_key": {
+      "a": 1,
+      "e": 1
+    },
+    "failed_attempt_counts_by_file": {
+      "python/foo.py": 1
+    },
+    "proven_gain_keys": [
+      "a",
+      "b"
+    ],
+    "accepted_keys": [
+      "a",
+      "b",
+      "c",
+      "d"
+    ],
+    "interpretation": "Failures apply to tested patches/configurations, not entire files or knobs. Exploit a demonstrated gain with new values or coupled changes when evidence supports it; diversify when evidence weakens. All candidates still pass the same transactional gate."
+  },
+  "breakers_unknown_role": {
+    "ExplorationDimensions": [
+      {
+        "id": "d1",
+        "label": "L1"
+      }
+    ],
+    "recommended_engine_subtrack": {
+      "id": "kernel_epilogue_prologue_fusion",
+      "label": "算子前后缀融合 (Norm+Quant / QK-RMSNorm / Activation+Quant Triton/原生融合)",
+      "match_keywords": [
+        "layernorm",
+        "rmsnorm",
+        "qk_norm",
+        "quant",
+        "silu",
+        "triton",
+        "engram"
+      ],
+      "focus": "针对真实 Profiler Top 算子，用单个融合核合并相邻访存密集算子，真实减少 HBM 读写往返与 Kernel Launch 数量。"
+    },
+    "failed_attempt_counts_by_key": {
+      "a": 1,
+      "e": 1
+    },
+    "failed_attempt_counts_by_file": {
+      "python/foo.py": 1
+    },
+    "proven_gain_keys": [
+      "a",
+      "b"
+    ],
+    "accepted_keys": [
+      "a",
+      "b",
+      "c",
+      "d"
+    ],
+    "interpretation": "Failures apply to tested patches/configurations, not entire files or knobs. Exploit a demonstrated gain with new values or coupled changes when evidence supports it; diversify when evidence weakens. All candidates still pass the same transactional gate."
+  },
+  "breakers_empty_board": {
+    "ExplorationDimensions": [
+      {
+        "id": "d1",
+        "label": "L1"
+      }
+    ],
+    "recommended_engine_subtrack": {
+      "id": "cpu_scheduler_and_runner_overhead",
+      "label": "静态图外 CPU 调度、PD 传输流水与 Host-Sync 消除",
+      "match_keywords": [
+        "forward_batch",
+        "schedule_batch",
+        "scheduler",
+        "disagg",
+        "mooncake",
+        "pin_memory",
+        "non_blocking"
+      ],
+      "focus": "消除静态图外 `.tolist()`/`.item()`/`.cpu()` 阻塞同步、冗余 H2D 拷贝或 PD KV 传输握手等待。"
+    },
+    "failed_attempt_counts_by_key": {},
+    "failed_attempt_counts_by_file": {},
+    "proven_gain_keys": [],
+    "accepted_keys": [],
+    "interpretation": "Failures apply to tested patches/configurations, not entire files or knobs. Exploit a demonstrated gain with new values or coupled changes when evidence supports it; diversify when evidence weakens. All candidates still pass the same transactional gate."
+  },
+  "launch_reuse": {
+    "hot_fast": {
+      "eval_mode": "hot_graph",
+      "launch_overrides": {
+        "max_running_requests": 64
+      },
+      "summary": "s"
+    },
+    "hot_graph": {
+      "eval_mode": "hot_graph",
+      "launch_overrides": {
+        "max_running_requests": 64,
+        "cuda_graph_max_bs": 8
+      },
+      "summary": "s"
+    },
+    "cold_restart": {
+      "eval_mode": "cold_restart",
+      "launch_overrides": {
+        "tp_size": 2
+      },
+      "summary": "s"
+    },
+    "wrong_action": null,
+    "no_summary": null,
+    "extra_field": null,
+    "unknown_key": null,
+    "no_keys": null,
+    "stage_without_support": null,
+    "stage_with_support": null,
+    "proposal_eval_mode_overrides": {
+      "eval_mode": "hot_fast",
+      "launch_overrides": {
+        "tp_size": 2
+      },
+      "summary": "s"
+    },
+    "not_dict": null
+  },
+  "parse_targets": {
+    "plain": [
+      {
+        "file": "python/sglang/srt/managers/scheduler.py",
+        "symbol": "Scheduler.run_batch"
+      }
+    ],
+    "no_symbol": [
+      {
+        "file": "vllm_ascend/platform.py",
+        "symbol": ""
+      }
+    ],
+    "strip_chars": [],
+    "cuda_excluded": [
+      {
+        "file": "kernels/a.py",
+        "symbol": "g"
+      }
+    ],
+    "path_regex_dedup": [
+      {
+        "file": "python/sglang/srt/x.py",
+        "symbol": "a"
+      },
+      {
+        "file": "python/sglang/srt/y.py",
+        "symbol": ""
+      }
+    ],
+    "vllm_path": [
+      {
+        "file": "vllm/engine/llm_engine.py",
+        "symbol": "LLMEngine.step"
+      },
+      {
+        "file": "vllm_ascend/worker.py",
+        "symbol": "W.run"
+      }
+    ],
+    "empty": [],
+    "cap_five": [
+      {
+        "file": "f0.py",
+        "symbol": "m0"
+      },
+      {
+        "file": "f1.py",
+        "symbol": "m1"
+      },
+      {
+        "file": "f2.py",
+        "symbol": "m2"
+      },
+      {
+        "file": "f3.py",
+        "symbol": "m3"
+      },
+      {
+        "file": "f4.py",
+        "symbol": "m4"
+      }
+    ],
+    "colon_variants": [
+      {
+        "file": "a.py",
+        "symbol": "A.b.c"
+      },
+      {
+        "file": "b.py",
+        "symbol": ""
+      }
+    ]
+  },
+  "spans": {
+    "top_level": {
+      "pkg/mod.py::top_fn (L1-L11)": "import os\n\n@decorator\ndef top_fn(x):\n    y = x + 1\n    return y\n\nclass Klass:\n    def method(self):\n        pass\n"
+    },
+    "class_method": {
+      "pkg/mod.py::Klass.method (L4-L15)": "def top_fn(x):\n    y = x + 1\n    return y\n\nclass Klass:\n    def method(self):\n        pass\n\nasync def afunc():\n    return 1\n\ndef top_fn_shadow():"
+    },
+    "missing_class": {
+      "pkg/mod.py": "import os\n\n@decorator\ndef top_fn(x):\n    y = x + 1\n    return y\n\nclass Klass:\n    def method(self):\n        pass\n\nasync def afunc():\n    return 1\n\ndef top_fn_shadow():\n    pass\n\nclass Outer:\n    def inner(self):\n        def top_fn():\n            pass\n"
+    },
+    "async_fn": {
+      "pkg/mod.py::afunc (L7-L18)": "\nclass Klass:\n    def method(self):\n        pass\n\nasync def afunc():\n    return 1\n\ndef top_fn_shadow():\n    pass\n\nclass Outer:"
+    },
+    "no_symbol": {
+      "pkg/mod.py": "import os\n\n@decorator\ndef top_fn(x):\n    y = x + 1\n    return y\n\nclass Klass:\n    def method(self):\n        pass\n\nasync def afunc():\n    return 1\n\ndef top_fn_shadow():\n    pass\n\nclass Outer:\n    def inner(self):\n        def top_fn():\n            pass\n"
+    },
+    "python_fallback": {
+      "python/sglang/s.py::sfn (L1-L2)": "def sfn():\n    return 2"
+    },
+    "missing_file": {},
+    "empty_file_field": {},
+    "syntax_error_file": {
+      "broken.py": "def (:\n"
+    },
+    "leading_slash": {
+      "pkg/mod.py::top_fn (L1-L11)": "import os\n\n@decorator\ndef top_fn(x):\n    y = x + 1\n    return y\n\nclass Klass:\n    def method(self):\n        pass\n"
+    },
+    "truncation": {
+      "pkg/mod.py::top_fn (L1-L11)": "import os\n\n@decorator\ndef top_fn(x):\n    y = x + 1\n    retur\n# ... [truncated: use read_file_range or narrower INSPECT_SOURCE symbol]"
+    },
+    "dotted_symbol": {
+      "pkg/mod.py::Outer.inner (L14-L21)": "\ndef top_fn_shadow():\n    pass\n\nclass Outer:\n    def inner(self):\n        def top_fn():\n            pass"
+    }
+  },
+  "spans_budget": {
+    "big.py": "def big_fn():\n    return 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\nz\n"
+  },
+  "adapter": {
+    "calls": [
+      {
+        "system": "You are RedRSI-Serve's self_heal_doctor architect. Output a single valid JSON object only.",
+        "user": "PROMPT",
+        "temperature": 0.25,
+        "kw": {}
+      }
+    ],
+    "obj": {
+      "diagnosis": "d",
+      "next_round_directive": "n"
+    },
+    "usage": {
+      "input_tokens": 0,
+      "output_tokens": 0,
+      "cached_input_tokens": 0
+    },
+    "class_name": "_DeepSeekDoctorAdapter"
+  }
+}
