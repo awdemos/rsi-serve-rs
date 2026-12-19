@@ -3,6 +3,7 @@
 pub mod ablation;
 pub mod agent_session_bench;
 pub mod async_benchmark;
+pub mod bootstrap;
 pub mod compare;
 pub mod deliverable;
 pub mod device_observer;
@@ -49,6 +50,13 @@ pub use async_benchmark::{
     BenchClock, BenchItem, BenchOutput, BenchRow, BenchTelemetry, MonotonicClock, SpeedBenchmark,
     WARMUP_LABEL, WarmupPlan, build_inference_request, run_requests, run_speed_benchmark,
     speed_sample_from_rows,
+};
+pub use bootstrap::{
+    BootstrapBoard, BootstrapClock, BootstrapEngine, BootstrapError, BootstrapGit, BootstrapLlm,
+    BootstrapPreflight, EngineBootFailure, EngineFacts, LlmResponseFailure, PreflightOutcome,
+    RecoveryOptions, SystemClock, SystemGit, initialize_with_recovery,
+    next_guaranteed_minimal_baseline, next_native_topology, read_source_window,
+    validate_bootstrap_preservation,
 };
 pub use compare::{
     ARMS, AttemptRow, COMPARISON_SCOPE, CompareConfig, CompareError, ComparisonOutcome,
