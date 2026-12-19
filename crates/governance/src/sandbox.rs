@@ -335,7 +335,15 @@ pub enum AclViolation {
     /// Native C++/CUDA extension submitted by a role whose ACL bars
     /// `allow_cuda_ext` (sec-hardening: the field was declared but inert).
     CudaExtNotAllowed { role: String, ext_name: String },
+    /// Engine-Internal Optimization Mode rejected external CLI launch / env
+    /// overrides (upstream `verify_role_write_acl_and_hygiene`,
+    /// `governance/sandbox.py:623-631`).
+    EngineInternalMode,
 }
+
+/// Byte-exact upstream reject reason for [`AclViolation::EngineInternalMode`]
+/// (`governance/sandbox.py:626-630`, string-literal concatenation joined).
+const ENGINE_INTERNAL_MODE_REASON: &str = "Engine-Internal Optimization Mode is active (`--engine-internal-only`): external CLI `launch_overrides` and `env_overrides` MUST remain empty `{}`! Implement optimizations directly inside the inference engine source/Triton/CUDA/Ascend kernels (`search_replace_blocks` / `edits` / `cuda_extension`) so the patched engine works out-of-the-box with zero external flag changes.";
 
 impl fmt::Display for AclViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -383,11 +391,47 @@ impl fmt::Display for AclViolation {
                  (allow_cuda_ext = false for this role; drop `cuda_extension` \
                  and propose a Python-level change)"
             ),
+            AclViolation::EngineInternalMode => {
+                write!(f, "{ENGINE_INTERNAL_MODE_REASON}")
+            }
         }
     }
 }
 
 impl std::error::Error for AclViolation {}
+
+/// Engine-Internal Optimization Mode fence (upstream
+/// `verify_role_write_acl_and_hygiene`, `governance/sandbox.py:623-631`):
+/// when `engine_internal_only` is set and this is not the initial `startup`
+/// patch, any external CLI launch override (any of the three launch maps)
+/// or env override is rejected — optimizations must live in engine source
+/// (`edits` / `cuda_extension`), which stay allowed.
+///
+/// Single enforcement seam mirroring [`check_cuda_ext_permission`]: the
+/// dispatch gate (scheduler CPU precheck) and the team workflow preflight
+/// both call this so the two layers can never disagree.
+///
+/// HARDENED vs upstream: upstream gates on `merged_launch_checks or
+/// req.env_updates` truthiness of the *merged* dict; the Rust port checks
+/// the three maps directly (same semantics — a merged dict is non-empty
+/// iff any source map is). Upstream also threads `startup` through; kept
+/// here so the initial controller patch is exempt, per `sandbox.py:623`.
+pub fn check_engine_internal_fence(
+    engine_internal_only: bool,
+    startup: bool,
+    patch: &PatchRequest,
+) -> Result<(), AclViolation> {
+    if !engine_internal_only || startup {
+        return Ok(());
+    }
+    let launch_any = !patch.launch_updates.is_empty()
+        || !patch.prefill_launch_updates.is_empty()
+        || !patch.decode_launch_updates.is_empty();
+    if launch_any || !patch.env_updates.is_empty() {
+        return Err(AclViolation::EngineInternalMode);
+    }
+    Ok(())
+}
 
 /// Enforce the role ACL's `allow_cuda_ext` fence (adversarial-review fix,
 /// 2026-12-17 HIGH-1): the field existed per role in `ROLE_WRITE_ACLS` but
