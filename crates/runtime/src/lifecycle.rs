@@ -2661,6 +2661,12 @@ pub struct LifecyclePulseEngineConfig {
     pub infer_timeout: Duration,
     pub stop_timeout: Duration,
     pub flush_timeout: Duration,
+    /// Group-C N5 defense-in-depth (openitems report, 0fe5d888): the
+    /// runner-side [`PulseBudgetPlan`] already caps every leg at
+    /// `min(leg, remaining, hard-cap)`; this adapter-side clamp bounds a
+    /// single leg by the window's HARD total even if the adapter is ever
+    /// used outside the guarded runner. `None` = today's behavior.
+    pub hard_total: Option<Duration>,
 }
 
 impl Default for LifecyclePulseEngineConfig {
@@ -2673,6 +2679,7 @@ impl Default for LifecyclePulseEngineConfig {
             infer_timeout: Duration::from_secs(60),
             stop_timeout: Duration::from_secs(30),
             flush_timeout: Duration::from_secs(90),
+            hard_total: None,
         }
     }
 }
@@ -2707,6 +2714,16 @@ impl LifecyclePulseEngine {
         })
     }
 
+    /// Group-C N5: bound every leg by the pulse window's HARD total
+    /// (`PulseConfig::hard_total()` at the boot wiring point). Defense-in-
+    /// depth on top of the runner's [`PulseBudgetPlan`](
+    /// crate::profiling::PulseBudgetPlan) composition.
+    #[must_use]
+    pub fn with_hard_total(mut self, hard: Duration) -> Self {
+        self.cfg.hard_total = Some(hard);
+        self
+    }
+
     fn post(
         &self,
         path: &str,
@@ -2714,6 +2731,14 @@ impl LifecyclePulseEngine {
         admin: bool,
         timeout: Duration,
     ) -> Result<Value, SeamError> {
+        // Group-C N5 adapter-side clamp (defense-in-depth): a single leg
+        // can never outlast the window's HARD total, even outside the
+        // guarded runner. The runner's PulseBudgetPlan remains the
+        // authoritative per-leg composition.
+        let timeout = match self.cfg.hard_total {
+            Some(hard) => timeout.min(hard),
+            None => timeout,
+        };
         // M1: `http_post_to` takes the FULL `Authorization` header VALUE
         // (it builds `Authorization: {auth}` — hook_channel.rs:437-445);
         // every other caller prepends the scheme (hook_channel.rs:403,

@@ -250,7 +250,11 @@ pub fn group_c_boot(
         let lc = lifecycle
             .lock()
             .map_err(|_| "lifecycle state poisoned".to_string())?;
-        pulse = LifecyclePulseEngine::from_lifecycle(lc.engine());
+        pulse = LifecyclePulseEngine::from_lifecycle(lc.engine())
+            // Group-C N5: the boot wiring point pins every pulse leg to
+            // the window's HARD total (PulseConfig::hard_total = budget +
+            // 3×leg_grace + settle), on top of the runner-side plan.
+            .with_hard_total(rsi_runtime::profiling::PulseConfig::default().hard_total());
         quality_seam = QualityHttpSeam::from_config(
             &quality_seam_config_boot(lc.engine(), served_model).map_err(|e| e.message)?,
         )
