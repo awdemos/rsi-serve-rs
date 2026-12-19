@@ -1,0 +1,2636 @@
+{
+  "native_topology": [
+    {
+      "name": "no-match-error",
+      "error": "RuntimeError: something else",
+      "schema": [
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {},
+      "out": null
+    },
+    {
+      "name": "padding-word",
+      "error": "padding is invalid",
+      "schema": [
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {},
+      "out": {
+        "tensor_parallel_size": 4,
+        "data_parallel_size": 2,
+        "enable_expert_parallel": true
+      }
+    },
+    {
+      "name": "divisible-word",
+      "error": "tensor is not divisible",
+      "schema": [
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {},
+      "out": {
+        "tensor_parallel_size": 4,
+        "data_parallel_size": 2,
+        "enable_expert_parallel": true
+      }
+    },
+    {
+      "name": "partition-word",
+      "error": "partition_size mismatch",
+      "schema": [
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {},
+      "out": {
+        "tensor_parallel_size": 4,
+        "data_parallel_size": 2,
+        "enable_expert_parallel": true
+      }
+    },
+    {
+      "name": "invalid-for-input",
+      "error": "Invalid for input of size 4096",
+      "schema": [
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {},
+      "out": {
+        "tensor_parallel_size": 4,
+        "data_parallel_size": 2,
+        "enable_expert_parallel": true
+      }
+    },
+    {
+      "name": "mixed-case",
+      "error": "PADDING detected",
+      "schema": [
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {},
+      "out": {
+        "tensor_parallel_size": 4,
+        "data_parallel_size": 2,
+        "enable_expert_parallel": true
+      }
+    },
+    {
+      "name": "sglang-8-devices",
+      "error": "padding",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {},
+      "out": {
+        "tp_size": 4,
+        "dp_size": 2,
+        "ep_size": 1
+      }
+    },
+    {
+      "name": "sglang-heads-constrain",
+      "error": "padding",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 12
+      },
+      "launch_cfg": {},
+      "out": {
+        "tp_size": 4,
+        "dp_size": 2,
+        "ep_size": 1
+      }
+    },
+    {
+      "name": "sglang-launch-tp-override",
+      "error": "padding",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {
+        "tp_size": 4
+      },
+      "out": {
+        "tp_size": 2,
+        "dp_size": 4,
+        "ep_size": 1
+      }
+    },
+    {
+      "name": "sglang-launch-tp-zero-fallback",
+      "error": "padding",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {
+        "tp_size": 0
+      },
+      "out": {
+        "tp_size": 4,
+        "dp_size": 2,
+        "ep_size": 1
+      }
+    },
+    {
+      "name": "vllm-ep-on",
+      "error": "padding",
+      "schema": [
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {},
+      "out": {
+        "tensor_parallel_size": 4,
+        "data_parallel_size": 2,
+        "enable_expert_parallel": true
+      }
+    },
+    {
+      "name": "vllm-ep-off",
+      "error": "padding",
+      "schema": [
+        "data_parallel_size",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {},
+      "out": {
+        "tensor_parallel_size": 4,
+        "data_parallel_size": 2
+      }
+    },
+    {
+      "name": "vllm-1-device",
+      "error": "padding",
+      "schema": [
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 1,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {},
+      "out": null
+    },
+    {
+      "name": "no-heads-zero",
+      "error": "padding",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {},
+      "launch_cfg": {},
+      "out": {
+        "tp_size": 4,
+        "dp_size": 2,
+        "ep_size": 1
+      }
+    },
+    {
+      "name": "text-config-nested",
+      "error": "padding",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "text_config": {
+          "num_attention_heads": 6
+        }
+      },
+      "launch_cfg": {},
+      "out": {
+        "tp_size": 2,
+        "dp_size": 4,
+        "ep_size": 1
+      }
+    },
+    {
+      "name": "empty-schema",
+      "error": "padding",
+      "schema": [],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {},
+      "out": null
+    },
+    {
+      "name": "no-valid-tp",
+      "error": "padding",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 7
+      },
+      "launch_cfg": {},
+      "out": {
+        "tp_size": 1,
+        "dp_size": 8,
+        "ep_size": 1
+      }
+    },
+    {
+      "name": "gpu-zero-or-one",
+      "error": "padding",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 0,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {},
+      "out": null
+    },
+    {
+      "name": "launch-tp-str",
+      "error": "padding",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "launch_cfg": {
+        "tp_size": "2"
+      },
+      "out": {
+        "tp_size": 1,
+        "dp_size": 8,
+        "ep_size": 1
+      }
+    }
+  ],
+  "minimal_baseline": [
+    {
+      "name": "vllm-basic",
+      "error": "some failure",
+      "schema": [
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp8_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 8,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp4_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 4,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp2_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 2,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp1_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 1,
+            "data_parallel_size": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "vllm-engram",
+      "error": "some failure",
+      "schema": [
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "engram_config",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32,
+        "engram": true
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true,
+            "engram_config": "{\"cpu_offload\":true,\"dp_shared_memory\":false,\"embedding_across_dp\":false}"
+          }
+        },
+        {
+          "label": "minimal_vllm_tp8_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 8,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true,
+            "engram_config": "{\"cpu_offload\":true,\"dp_shared_memory\":false,\"embedding_across_dp\":false}"
+          }
+        },
+        {
+          "label": "minimal_vllm_tp4_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 4,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true,
+            "engram_config": "{\"cpu_offload\":true,\"dp_shared_memory\":false,\"embedding_across_dp\":false}"
+          }
+        },
+        {
+          "label": "minimal_vllm_tp2_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 2,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true,
+            "engram_config": "{\"cpu_offload\":true,\"dp_shared_memory\":false,\"embedding_across_dp\":false}"
+          }
+        },
+        {
+          "label": "minimal_vllm_tp1_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 1,
+            "data_parallel_size": 1,
+            "engram_config": "{\"cpu_offload\":true,\"dp_shared_memory\":false,\"embedding_across_dp\":false}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "vllm-moe-cutlass",
+      "error": "cutlass kernel failed",
+      "schema": [
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp8_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 8,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp4_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 4,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp2_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 2,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp1_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 1,
+            "data_parallel_size": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "vllm-moe-marlin",
+      "error": "marlin backend error",
+      "schema": [
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp8_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 8,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp4_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 4,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp2_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 2,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp1_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 1,
+            "data_parallel_size": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "sglang-basic",
+      "error": "some failure",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep8",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 8
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep4",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 4
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep2",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 2
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp1_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 1,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "sglang-moe-triton",
+      "error": "triton compile failed",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep8",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 8
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep4",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 4
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep2",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 2
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp1_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 1,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "sglang-flashinfer",
+      "error": "flashinfer not found",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep8",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 8
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep4",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 4
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep2",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 2
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp1_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 1,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "weight-pressure",
+      "error": "oom",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [
+        53687091200
+      ],
+      "mem_gb": 24.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep8",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 8
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep4",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 4
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "weight-pressure-dp",
+      "error": "oom",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [
+        21474836480
+      ],
+      "mem_gb": 8.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep8",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 8
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep4",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 4
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "no-fallback-schema",
+      "error": "oom",
+      "schema": [],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": []
+    },
+    {
+      "name": "heads-constrained",
+      "error": "oom",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 2
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep2",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 2
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp1_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 1,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "empty-error",
+      "error": "",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 4,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep4",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 4
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep2",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 2
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp1_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 1,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "vllm-moe-schema",
+      "error": "cutlass alignment error",
+      "schema": [
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "moe_backend",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp8_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 8,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp4_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 4,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp2_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 2,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp1_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 1,
+            "data_parallel_size": 1
+          }
+        },
+        {
+          "label": "native_moe_backend_marlin",
+          "updates": {
+            "__reset_overrides__": true,
+            "moe_backend": "marlin"
+          }
+        },
+        {
+          "label": "native_moe_backend_triton",
+          "updates": {
+            "__reset_overrides__": true,
+            "moe_backend": "triton"
+          }
+        },
+        {
+          "label": "native_moe_backend_cutlass",
+          "updates": {
+            "__reset_overrides__": true,
+            "moe_backend": "cutlass"
+          }
+        },
+        {
+          "label": "native_moe_backend_auto",
+          "updates": {
+            "__reset_overrides__": true,
+            "moe_backend": "auto"
+          }
+        }
+      ]
+    },
+    {
+      "name": "sglang-rung34",
+      "error": "triton kernel blew up",
+      "schema": [
+        "disable_cuda_graph",
+        "dp_size",
+        "ep_size",
+        "moe_runner_backend",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep8",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 8
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep4",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 4
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep2",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 2
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp1_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 1,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "native_moe_runner_triton",
+          "updates": {
+            "__reset_overrides__": true,
+            "moe_runner_backend": "triton"
+          }
+        },
+        {
+          "label": "native_moe_runner_flashinfer_cutlass",
+          "updates": {
+            "__reset_overrides__": true,
+            "moe_runner_backend": "flashinfer_cutlass"
+          }
+        },
+        {
+          "label": "native_moe_runner_deep_gemm",
+          "updates": {
+            "__reset_overrides__": true,
+            "moe_runner_backend": "deep_gemm"
+          }
+        },
+        {
+          "label": "native_moe_runner_auto",
+          "updates": {
+            "__reset_overrides__": true,
+            "moe_runner_backend": "auto"
+          }
+        },
+        {
+          "label": "guaranteed_eager_baseline",
+          "updates": {
+            "__reset_overrides__": true,
+            "disable_cuda_graph": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "vllm-rung4-compilation-config",
+      "error": "cuda graph capture failed",
+      "schema": [
+        "compilation_config",
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp8_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 8,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp4_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 4,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp2_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 2,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp1_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 1,
+            "data_parallel_size": 1
+          }
+        },
+        {
+          "label": "guaranteed_eager_baseline",
+          "updates": {
+            "__reset_overrides__": true,
+            "compilation_config": "{\"cudagraph_mode\":\"NONE\"}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "vllm-rung4-enforce-eager",
+      "error": "graph capture crashed",
+      "schema": [
+        "data_parallel_size",
+        "enable_expert_parallel",
+        "enforce_eager",
+        "tensor_parallel_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp8_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 8,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp4_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 4,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp2_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 2,
+            "data_parallel_size": 1,
+            "enable_expert_parallel": true
+          }
+        },
+        {
+          "label": "minimal_vllm_tp1_dp1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tensor_parallel_size": 1,
+            "data_parallel_size": 1
+          }
+        },
+        {
+          "label": "guaranteed_eager_baseline",
+          "updates": {
+            "__reset_overrides__": true,
+            "enforce_eager": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "dp-pressure-band",
+      "error": "oom",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [
+        26843545600
+      ],
+      "mem_gb": 16.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep8",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 8
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep4",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 4
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp4_ep2",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 4,
+            "ep_size": 2
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp4_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 4,
+            "ep_size": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "gpu-count-none",
+      "error": "oom",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": null,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_sglang_tp1_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 1,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "gpu-count-str",
+      "error": "oom",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": "4",
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep4",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 4
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep2",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 2
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp1_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 1,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        }
+      ]
+    },
+    {
+      "name": "moe-word-no-schema",
+      "error": "moe expert failed",
+      "schema": [
+        "dp_size",
+        "ep_size",
+        "tp_size"
+      ],
+      "gpu_count": 8,
+      "config": {
+        "num_attention_heads": 32
+      },
+      "safetensors_bytes": [],
+      "mem_gb": 64.0,
+      "seq": [
+        {
+          "label": "minimal_clean_envelope",
+          "updates": {
+            "__reset_overrides__": true
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep8",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 8
+          }
+        },
+        {
+          "label": "minimal_sglang_tp8_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 8,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep4",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 4
+          }
+        },
+        {
+          "label": "minimal_sglang_tp4_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 4,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep2",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 2
+          }
+        },
+        {
+          "label": "minimal_sglang_tp2_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 2,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        },
+        {
+          "label": "minimal_sglang_tp1_dp1_ep1",
+          "updates": {
+            "__reset_overrides__": true,
+            "tp_size": 1,
+            "dp_size": 1,
+            "ep_size": 1
+          }
+        }
+      ]
+    }
+  ],
+  "preservation": [
+    {
+      "name": "clean",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "disable-cuda-graph",
+      "launch_updates": {
+        "disable_cuda_graph": true
+      },
+      "edits": [],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Disabling graphs is a diagnostic fallback, not a qualified startup reference"
+      }
+    },
+    {
+      "name": "enforce-eager",
+      "launch_updates": {
+        "enforce_eager": true
+      },
+      "edits": [],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Disabling graphs is a diagnostic fallback, not a qualified startup reference"
+      }
+    },
+    {
+      "name": "launch-eager-false-passes",
+      "launch_updates": {
+        "enforce_eager": false
+      },
+      "edits": [],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "models-path-edit",
+      "launch_updates": {},
+      "edits": [
+        {
+          "file_path": "src/models/l.py",
+          "symbol_name": "",
+          "search_code": "",
+          "replace_code": ""
+        }
+      ],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Model compute changes or arithmetic fallbacks cannot establish their own baseline oracle; resolve native dependencies or validate against an independent reference first"
+      }
+    },
+    {
+      "name": "layers-path-edit",
+      "launch_updates": {},
+      "edits": [
+        {
+          "file_path": "src/layers/l.py",
+          "symbol_name": "",
+          "search_code": "",
+          "replace_code": ""
+        }
+      ],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Model compute changes or arithmetic fallbacks cannot establish their own baseline oracle; resolve native dependencies or validate against an independent reference first"
+      }
+    },
+    {
+      "name": "kernels-path-edit",
+      "launch_updates": {},
+      "edits": [
+        {
+          "file_path": "engine/kernels/x.py",
+          "symbol_name": "",
+          "search_code": "",
+          "replace_code": ""
+        }
+      ],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Model compute changes or arithmetic fallbacks cannot establish their own baseline oracle; resolve native dependencies or validate against an independent reference first"
+      }
+    },
+    {
+      "name": "ops-path-edit",
+      "launch_updates": {},
+      "edits": [
+        {
+          "file_path": "a/ops/b.py",
+          "symbol_name": "",
+          "search_code": "",
+          "replace_code": ""
+        }
+      ],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Model compute changes or arithmetic fallbacks cannot establish their own baseline oracle; resolve native dependencies or validate against an independent reference first"
+      }
+    },
+    {
+      "name": "device-path-edit",
+      "launch_updates": {},
+      "edits": [
+        {
+          "file_path": "rt/device/x.py",
+          "symbol_name": "",
+          "search_code": "",
+          "replace_code": ""
+        }
+      ],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Model compute changes or arithmetic fallbacks cannot establish their own baseline oracle; resolve native dependencies or validate against an independent reference first"
+      }
+    },
+    {
+      "name": "quantization-path-edit",
+      "launch_updates": {},
+      "edits": [
+        {
+          "file_path": "src/quantization/q.py",
+          "symbol_name": "",
+          "search_code": "",
+          "replace_code": ""
+        }
+      ],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Weight decoding/layout changes require an independent reference test pack before baseline creation; inspect supported launch/topology alternatives"
+      }
+    },
+    {
+      "name": "model-loader-path-edit",
+      "launch_updates": {},
+      "edits": [
+        {
+          "file_path": "src/model_loader/w.py",
+          "symbol_name": "",
+          "search_code": "",
+          "replace_code": ""
+        }
+      ],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Weight decoding/layout changes require an independent reference test pack before baseline creation; inspect supported launch/topology alternatives"
+      }
+    },
+    {
+      "name": "load-weights-symbol",
+      "launch_updates": {},
+      "edits": [
+        {
+          "file_path": "src/util.py",
+          "symbol_name": "load_weights",
+          "search_code": "",
+          "replace_code": ""
+        }
+      ],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Weight decoding/layout changes require an independent reference test pack before baseline creation; inspect supported launch/topology alternatives"
+      }
+    },
+    {
+      "name": "process-weights-symbol",
+      "launch_updates": {},
+      "edits": [
+        {
+          "file_path": "src/util.py",
+          "symbol_name": "process_weights_after_loading",
+          "search_code": "",
+          "replace_code": ""
+        }
+      ],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Weight decoding/layout changes require an independent reference test pack before baseline creation; inspect supported launch/topology alternatives"
+      }
+    },
+    {
+      "name": "null-quant-added",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "def f():\n    x = load(q, quant_config=None)\n"
+      },
+      "before_files": {
+        "m.py": "def f():\n    x = load(q)\n"
+      },
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Cannot silently bypass checkpoint quantization while establishing its reference"
+      }
+    },
+    {
+      "name": "null-quant-existing-equal",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "def f():\n    x = load(q, quant_config=None)\n"
+      },
+      "before_files": {
+        "m.py": "def f():\n    x = load(q, quant_config=None)\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "null-quant-method-added",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "load(q, quant_method=None)\n"
+      },
+      "before_files": {
+        "m.py": "load(q)\n"
+      },
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Cannot silently bypass checkpoint quantization while establishing its reference"
+      }
+    },
+    {
+      "name": "null-quant-qconfig-added",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "load(q, quantization_config=None)\n"
+      },
+      "before_files": {
+        "m.py": "load(q)\n"
+      },
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Cannot silently bypass checkpoint quantization while establishing its reference"
+      }
+    },
+    {
+      "name": "null-quant-nested-call",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "def f():\n    return g(load(q, quant_config=None))\n"
+      },
+      "before_files": {
+        "m.py": "def f():\n    return g(load(q))\n"
+      },
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Cannot silently bypass checkpoint quantization while establishing its reference"
+      }
+    },
+    {
+      "name": "null-quant-value-not-none",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "load(q, quant_config='fp8')\n"
+      },
+      "before_files": {
+        "m.py": "load(q)\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "null-quant-kwargs-splat",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "load(q, **kw)\n"
+      },
+      "before_files": {
+        "m.py": "load(q)\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "assert-removed",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "def forward(self, x):\n    return x\n"
+      },
+      "before_files": {
+        "m.py": "def forward(self, x):\n    assert x.shape == 4\n    return x\n"
+      },
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Startup shape/semantic assertions cannot be removed or weakened to manufacture a baseline"
+      }
+    },
+    {
+      "name": "assert-weakened",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "def forward(self, x):\n    assert x.shape == 8\n    return x\n"
+      },
+      "before_files": {
+        "m.py": "def forward(self, x):\n    assert x.shape == 4\n    return x\n"
+      },
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Startup shape/semantic assertions cannot be removed or weakened to manufacture a baseline"
+      }
+    },
+    {
+      "name": "assert-kept",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "def forward(self, x):\n    assert x.shape == 4\n    return x\n"
+      },
+      "before_files": {
+        "m.py": "def forward(self, x):\n    assert x.shape == 4\n    return x\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "assert-added",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "def forward(self, x):\n    assert x.shape == 4\n    return x\n    # extra\nassert True\n"
+      },
+      "before_files": {
+        "m.py": "def forward(self, x):\n    assert x.shape == 4\n    return x\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "assert-msg-kept",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "assert x.shape == 4, 'shape'\n"
+      },
+      "before_files": {
+        "m.py": "assert x.shape == 4, 'shape'\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "assert-nested-before",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "def f(x):\n    if x:\n        assert x == 1\n    for i in x:\n        assert i >= 0\n    return x\n"
+      },
+      "before_files": {
+        "m.py": "def f(x):\n    if x:\n        assert x == 1\n    for i in x:\n        assert i >= 0\n    return x\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "assert-nested-before-lost",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "def f(x):\n    if x:\n        pass\n    return x\n"
+      },
+      "before_files": {
+        "m.py": "def f(x):\n    if x:\n        assert x == 1\n    return x\n"
+      },
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Startup shape/semantic assertions cannot be removed or weakened to manufacture a baseline"
+      }
+    },
+    {
+      "name": "assert-in-try-finally",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "try:\n    assert 1\nfinally:\n    assert 2\n"
+      },
+      "before_files": {
+        "m.py": "try:\n    assert 1\nfinally:\n    assert 2\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "assert-in-except",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "try:\n    pass\nexcept E:\n    assert 1\n"
+      },
+      "before_files": {
+        "m.py": "try:\n    pass\nexcept E:\n    assert 1\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "assert-in-with",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "with open('f') as fh:\n    assert fh\n"
+      },
+      "before_files": {
+        "m.py": "with open('f') as fh:\n    assert fh\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "assert-in-class-method",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "class A:\n    def m(self):\n        assert self.x\n"
+      },
+      "before_files": {
+        "m.py": "class A:\n    def m(self):\n        assert self.x\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "assert-in-decorated-fn",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "@deco\ndef f():\n    assert x\n"
+      },
+      "before_files": {
+        "m.py": "@deco\ndef f():\n    assert x\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "assert-in-comprehension-guard-fn",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "def ok(z):\n    assert z\n    return z\ny = [ok(z) for z in xs]\n"
+      },
+      "before_files": {
+        "m.py": "def ok(z):\n    assert z\n    return z\ny = [ok(z) for z in xs]\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "assert-in-while",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "while x:\n    assert x\n    x -= 1\n"
+      },
+      "before_files": {
+        "m.py": "while x:\n    assert x\n    x -= 1\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "assert-in-async-fn",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "async def f():\n    assert x\n    async with g():\n        assert y\n"
+      },
+      "before_files": {
+        "m.py": "async def f():\n    assert x\n    async with g():\n        assert y\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "assert-in-else-branch-lost",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "if x:\n    pass\nelse:\n    pass\n"
+      },
+      "before_files": {
+        "m.py": "if x:\n    pass\nelse:\n    assert x\n"
+      },
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Startup shape/semantic assertions cannot be removed or weakened to manufacture a baseline"
+      }
+    },
+    {
+      "name": "assert-in-match-case",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "match x:\n    case 1:\n        assert y\n"
+      },
+      "before_files": {
+        "m.py": "match x:\n    case 1:\n        assert y\n"
+      },
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "syntax-error-after",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "def f(:\n"
+      },
+      "before_files": {
+        "m.py": "x = 1\n"
+      },
+      "out": {
+        "verdict": "reject",
+        "type": "SyntaxError",
+        "message": "invalid syntax (<unknown>, line 1)"
+      }
+    },
+    {
+      "name": "toplevel-quantization-not-matched",
+      "launch_updates": {},
+      "edits": [
+        {
+          "file_path": "quantization/q.py",
+          "symbol_name": "",
+          "search_code": "",
+          "replace_code": ""
+        }
+      ],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "accept"
+      }
+    },
+    {
+      "name": "symbol-substring-load-weights",
+      "launch_updates": {},
+      "edits": [
+        {
+          "file_path": "src/util.py",
+          "symbol_name": "load_weights_safetensors",
+          "search_code": "",
+          "replace_code": ""
+        }
+      ],
+      "sources": {},
+      "before_files": {},
+      "out": {
+        "verdict": "reject",
+        "type": "ValueError",
+        "message": "Weight decoding/layout changes require an independent reference test pack before baseline creation; inspect supported launch/topology alternatives"
+      }
+    },
+    {
+      "name": "missing-before-file",
+      "launch_updates": {},
+      "edits": [],
+      "sources": {
+        "m.py": "pass\n"
+      },
+      "before_files": {},
+      "out": {
+        "verdict": "reject",
+        "type": "FileNotFoundError",
+        "message": "[Errno 2] No such file or directory: '<tmp>/m.py'"
+      }
+    }
+  ],
+  "read_window": [
+    {
+      "name": "head-window",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n"
+      },
+      "path": "src.py",
+      "start": 1,
+      "count": 65,
+      "out": {
+        "ok": {
+          "path": "src.py",
+          "start_line": 1,
+          "source": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65"
+        }
+      }
+    },
+    {
+      "name": "default-count",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n"
+      },
+      "path": "src.py",
+      "start": 1,
+      "count": 5,
+      "out": {
+        "ok": {
+          "path": "src.py",
+          "start_line": 1,
+          "source": "line1\nline2\nline3\nline4\nline5"
+        }
+      }
+    },
+    {
+      "name": "tail-clamp",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n"
+      },
+      "path": "src.py",
+      "start": 250,
+      "count": 200,
+      "out": {
+        "ok": {
+          "path": "src.py",
+          "start_line": 250,
+          "source": "line250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300"
+        }
+      }
+    },
+    {
+      "name": "count-zero",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n"
+      },
+      "path": "src.py",
+      "start": 10,
+      "count": 0,
+      "out": {
+        "ok": {
+          "path": "src.py",
+          "start_line": 10,
+          "source": "line10"
+        }
+      }
+    },
+    {
+      "name": "count-negative",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n"
+      },
+      "path": "src.py",
+      "start": 10,
+      "count": -5,
+      "out": {
+        "ok": {
+          "path": "src.py",
+          "start_line": 10,
+          "source": "line10"
+        }
+      }
+    },
+    {
+      "name": "start-zero",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n"
+      },
+      "path": "src.py",
+      "start": 0,
+      "count": 10,
+      "out": {
+        "ok": {
+          "path": "src.py",
+          "start_line": 1,
+          "source": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10"
+        }
+      }
+    },
+    {
+      "name": "start-negative",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n"
+      },
+      "path": "src.py",
+      "start": -3,
+      "count": 10,
+      "out": {
+        "ok": {
+          "path": "src.py",
+          "start_line": 1,
+          "source": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10"
+        }
+      }
+    },
+    {
+      "name": "single-line",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n"
+      },
+      "path": "sub/deep.py",
+      "start": 2,
+      "count": 1,
+      "out": {
+        "ok": {
+          "path": "sub/deep.py",
+          "start_line": 2,
+          "source": "b"
+        }
+      }
+    },
+    {
+      "name": "past-end",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n"
+      },
+      "path": "sub/deep.py",
+      "start": 99,
+      "count": 10,
+      "out": {
+        "ok": {
+          "path": "sub/deep.py",
+          "start_line": 99,
+          "source": ""
+        }
+      }
+    },
+    {
+      "name": "parent-escape",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n"
+      },
+      "path": "../outside/evil.py",
+      "start": 1,
+      "count": 10,
+      "out": {
+        "err": "ValueError: Read is limited to Python source inside the isolated engine"
+      }
+    },
+    {
+      "name": "absolute-outside",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n"
+      },
+      "path": "<tmp>/evil.py",
+      "start": 1,
+      "count": 10,
+      "out": {
+        "err": "ValueError: Read is limited to Python source inside the isolated engine"
+      }
+    },
+    {
+      "name": "non-py",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n"
+      },
+      "path": "notes.txt",
+      "start": 1,
+      "count": 10,
+      "out": {
+        "err": "ValueError: Read is limited to Python source inside the isolated engine"
+      }
+    },
+    {
+      "name": "missing",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n"
+      },
+      "path": "nope.py",
+      "start": 1,
+      "count": 10,
+      "out": {
+        "err": "ValueError: Read is limited to Python source inside the isolated engine"
+      }
+    },
+    {
+      "name": "directory",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n"
+      },
+      "path": "sub",
+      "start": 1,
+      "count": 10,
+      "out": {
+        "err": "ValueError: Read is limited to Python source inside the isolated engine"
+      }
+    },
+    {
+      "name": "symlink-planted-outside",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n",
+        "planted.py": {
+          "__symlink__": "<tmp>/evil.py"
+        }
+      },
+      "path": "planted.py",
+      "start": 1,
+      "count": 10,
+      "out": {
+        "err": "ValueError: Read is limited to Python source inside the isolated engine"
+      }
+    },
+    {
+      "name": "symlink-inside-ok",
+      "files": {
+        "src.py": "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\nline11\nline12\nline13\nline14\nline15\nline16\nline17\nline18\nline19\nline20\nline21\nline22\nline23\nline24\nline25\nline26\nline27\nline28\nline29\nline30\nline31\nline32\nline33\nline34\nline35\nline36\nline37\nline38\nline39\nline40\nline41\nline42\nline43\nline44\nline45\nline46\nline47\nline48\nline49\nline50\nline51\nline52\nline53\nline54\nline55\nline56\nline57\nline58\nline59\nline60\nline61\nline62\nline63\nline64\nline65\nline66\nline67\nline68\nline69\nline70\nline71\nline72\nline73\nline74\nline75\nline76\nline77\nline78\nline79\nline80\nline81\nline82\nline83\nline84\nline85\nline86\nline87\nline88\nline89\nline90\nline91\nline92\nline93\nline94\nline95\nline96\nline97\nline98\nline99\nline100\nline101\nline102\nline103\nline104\nline105\nline106\nline107\nline108\nline109\nline110\nline111\nline112\nline113\nline114\nline115\nline116\nline117\nline118\nline119\nline120\nline121\nline122\nline123\nline124\nline125\nline126\nline127\nline128\nline129\nline130\nline131\nline132\nline133\nline134\nline135\nline136\nline137\nline138\nline139\nline140\nline141\nline142\nline143\nline144\nline145\nline146\nline147\nline148\nline149\nline150\nline151\nline152\nline153\nline154\nline155\nline156\nline157\nline158\nline159\nline160\nline161\nline162\nline163\nline164\nline165\nline166\nline167\nline168\nline169\nline170\nline171\nline172\nline173\nline174\nline175\nline176\nline177\nline178\nline179\nline180\nline181\nline182\nline183\nline184\nline185\nline186\nline187\nline188\nline189\nline190\nline191\nline192\nline193\nline194\nline195\nline196\nline197\nline198\nline199\nline200\nline201\nline202\nline203\nline204\nline205\nline206\nline207\nline208\nline209\nline210\nline211\nline212\nline213\nline214\nline215\nline216\nline217\nline218\nline219\nline220\nline221\nline222\nline223\nline224\nline225\nline226\nline227\nline228\nline229\nline230\nline231\nline232\nline233\nline234\nline235\nline236\nline237\nline238\nline239\nline240\nline241\nline242\nline243\nline244\nline245\nline246\nline247\nline248\nline249\nline250\nline251\nline252\nline253\nline254\nline255\nline256\nline257\nline258\nline259\nline260\nline261\nline262\nline263\nline264\nline265\nline266\nline267\nline268\nline269\nline270\nline271\nline272\nline273\nline274\nline275\nline276\nline277\nline278\nline279\nline280\nline281\nline282\nline283\nline284\nline285\nline286\nline287\nline288\nline289\nline290\nline291\nline292\nline293\nline294\nline295\nline296\nline297\nline298\nline299\nline300\n",
+        "sub/deep.py": "a\nb\nc\n",
+        "notes.txt": "secret-ish\n",
+        "alias.py": {
+          "__symlink__": "src.py"
+        }
+      },
+      "path": "alias.py",
+      "start": 1,
+      "count": 3,
+      "out": {
+        "ok": {
+          "path": "src.py",
+          "start_line": 1,
+          "source": "line1\nline2\nline3"
+        }
+      }
+    },
+    {
+      "name": "crlf-splitlines",
+      "files": {
+        "w.py": "a\r\nb\rc\n"
+      },
+      "path": "w.py",
+      "start": 1,
+      "count": 10,
+      "out": {
+        "ok": {
+          "path": "w.py",
+          "start_line": 1,
+          "source": "a\nb\nc"
+        }
+      }
+    }
+  ]
+}

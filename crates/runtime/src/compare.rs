@@ -21,11 +21,13 @@
 //!   has no `start_new_session`, so the seam is called with
 //!   `new_session=false`. Env/cwd are inherited (the seam's `env_clear` +
 //!   full var passthrough nets to CPython's inherit behaviour).
-//! - `--launch-json` is re-serialized by serde_json: compact separators and
-//!   BTreeMap key order instead of CPython `json.dumps` insertion order
-//!   (the runtime crate's serde_json lacks `preserve_order` and Cargo is
-//!   frozen). Token structure is identical; the payload is semantically
-//!   the same JSON.
+//! - `--launch-json` is re-serialized by serde_json: compact separators
+//!   instead of CPython `json.dumps` defaults. Key order is the parsed
+//!   document's insertion order (this crate declares `preserve_order` in
+//!   `runtime/Cargo.toml`, and resolver-3 unification makes
+//!   `serde_json::Map` insertion-ordered workspace-wide — NOT
+//!   `BTreeMap`-sorted). Token structure is identical; the payload is
+//!   semantically the same JSON and no golden pins these bytes.
 //! - Numeric int-ness is not tracked: upstream can yield Python `int`s
 //!   (e.g. `time_to_gain_sec` on integer timestamps); this port computes
 //!   in `f64` throughout. Values compare equal (`20 == 20.0`); re-serialized

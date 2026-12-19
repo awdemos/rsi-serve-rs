@@ -42,7 +42,9 @@
 //! - Python `hash(str(run_dir))` for the wc socket prefix is per-process
 //!   salted upstream; here a stable hasher is used (same uniqueness
 //!   intent, deterministic across restarts).
-//! - `secrets.token_hex` uses `/dev/urandom` (no rand crate available).
+//! - `secrets.token_hex` uses `/dev/urandom` (no rand crate available);
+//!   live secrets mint STRICTLY (urandom → getrandom(2), no LCG fallback)
+//!   — see [`read_random_strict`] / the N2 ruling.
 //! - The wc kill-switch env is read from `spec.base_env` (upstream reads
 //!   `os.environ`; the controller env is the caller-provided base).
 
@@ -674,9 +676,22 @@ pub fn frame_window(frames: &[SourceFrame]) -> Vec<SourceFrame> {
 
 /// `secrets.token_hex` substitute (no rand crate; Cargo.toml frozen):
 /// 2*n hex chars from `/dev/urandom`, LCG fallback on read failure.
+/// N2 ruling: this is the LENIENT variant — for NON-SECRET identity
+/// markers only (the per-boot generation id; the control token while the
+/// vLLM control channel is disabled, where the boot selector refuses the
+/// channel and the token is never presented). The fallback is
+/// `nanos ^ pid`-seeded and predictable, so anything that is a live
+/// bearer mints via [`token_hex_strict`] instead.
 #[must_use]
 pub fn token_hex(bytes_len: usize) -> String {
-    const HEX: &[u8] = b"0123456789abcdef";
+    hex_encode(&urandom_or_lcg(bytes_len))
+}
+
+/// `/dev/urandom` read with the historical LCG fallback (see
+/// [`token_hex`]). Never call for a secret — the fallback is guessable
+/// from the process start time and pid.
+#[must_use]
+fn urandom_or_lcg(bytes_len: usize) -> Vec<u8> {
     let mut buf = vec![0u8; bytes_len];
     let ok = std::fs::File::open("/dev/urandom")
         .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
@@ -694,12 +709,80 @@ pub fn token_hex(bytes_len: usize) -> String {
             *b = (state >> 33) as u8;
         }
     }
-    let mut out = String::with_capacity(bytes_len * 2);
-    for b in &buf {
+    buf
+}
+
+/// Lowercase hex of `bytes` (2 chars per byte).
+#[must_use]
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0xf) as usize] as char);
     }
     out
+}
+
+/// STRICT entropy read for secrets (N2): `/dev/urandom` first, then the
+/// `getrandom(2)` syscall via the crate's existing libc dependency (a
+/// second, independent source — it needs no `/dev` node, covering
+/// chroots and minimal images where `/dev/urandom` is absent). NEVER the
+/// LCG fallback: when no source is available this fails (Err) so the
+/// caller can refuse loudly — a guessable token is worse than no token.
+pub fn read_random_strict(bytes_len: usize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; bytes_len];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
+        .is_ok()
+    {
+        return Ok(buf);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut filled = 0usize;
+        while filled < bytes_len {
+            // SAFETY: `libc::syscall` is a thin wrapper (ownership.rs
+            // precedent); the buffer is this call's own allocation, the
+            // length is the caller's, and flags 0 is getrandom's default
+            // (block until the pool is ready, never the weak RNG).
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_getrandom,
+                    buf[filled..].as_mut_ptr(),
+                    bytes_len - filled,
+                    0u32,
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Err(io::Error::other("getrandom returned 0 bytes"));
+            }
+            filled += rc as usize;
+        }
+        Ok(buf)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "strict entropy source unavailable on this platform",
+        ))
+    }
+}
+
+/// STRICT token (N2): hex from [`read_random_strict`]; Err when no
+/// source is available — never the LCG. The vLLM control-channel bearer
+/// mints through this (boot refuses when it fails and the channel is
+/// enabled); see [`token_hex`] for the lenient variant.
+pub fn token_hex_strict(bytes_len: usize) -> io::Result<String> {
+    Ok(hex_encode(&read_random_strict(bytes_len)?))
 }
 
 /// NO_PROXY value (lifecycle.py:106-107).
@@ -1268,6 +1351,10 @@ pub struct EngineLifecycle {
     pub ipc_weight_cache_blacklisted: bool,
     hook_supported: bool,
     server_dirty: bool,
+    /// N2 seam: the STRICT entropy reader minting the control-channel
+    /// bearer (default [`read_random_strict`]: `/dev/urandom` →
+    /// `getrandom(2)`, never the LCG). Tests force failure here.
+    entropy: Box<dyn Fn(usize) -> io::Result<Vec<u8>> + Send>,
     // M4 T18 ruling: the `+ Send` bound makes `EngineLifecycle` genuinely
     // `Send` (every other field already is — `ProcHandle` via its
     // `ProcInner: Send` supertrait), so the cli controller's
@@ -1299,8 +1386,22 @@ impl EngineLifecycle {
             ipc_weight_cache_blacklisted: false,
             hook_supported: false,
             server_dirty: false,
+            entropy: Box::new(read_random_strict),
             kill: Box::new(os_kill),
         }
+    }
+
+    /// Replace the strict entropy reader minting the control-channel
+    /// bearer (N2 test seam — mirrors [`EngineLifecycle::with_kill`]; the
+    /// production default is [`read_random_strict`]). A failure here with
+    /// `vllm_control_enabled` refuses boot — fail closed beats a
+    /// guessable bearer.
+    pub fn with_entropy(
+        mut self,
+        entropy: Box<dyn Fn(usize) -> io::Result<Vec<u8>> + Send>,
+    ) -> Self {
+        self.entropy = entropy;
+        self
     }
 
     /// Replace the signal delivery used by `terminate_owned` (tests record
@@ -1867,8 +1968,28 @@ impl EngineLifecycle {
         self.stop_server(keep_wc)?;
 
         let t_boot = Instant::now();
+        // N2: the generation id is a per-boot identity marker, NOT a
+        // secret — the lenient token_hex (LCG fallback on entropy
+        // failure) stays for it. The control token IS a live bearer once
+        // the vLLM control channel is enabled (T6), so it mints STRICTLY
+        // (urandom → getrandom(2)) and boot REFUSES when no source is
+        // available: a nanos^pid-seeded bearer is guessable offline.
         self.generation_id = token_hex(16);
-        self.control_token = token_hex(32);
+        if self.spec.vllm_control_enabled {
+            let entropy = &self.entropy;
+            let buf = entropy(32).map_err(|_| {
+                LifecycleError::Startup(
+                    "vllm_control_enabled requires a strict entropy source for the control token — none available, refusing boot"
+                        .to_owned(),
+                )
+            })?;
+            self.control_token = hex_encode(&buf);
+        } else {
+            // Inert bearer: the boot selector refuses the channel while
+            // vllm_control_enabled is false and the token is never
+            // presented anywhere — keep the historical lenient path.
+            self.control_token = token_hex(32);
+        }
         let mut env = self.build_env();
         let ts = unix_ts();
         self.active_log_paths = Vec::new();
@@ -2577,13 +2698,47 @@ impl GoldenRegate for DeferredGoldenRegate {
 /// and the timeout pins the 300s upstream parity (quality_retest.py:133 —
 /// the port's `HttpSeam::new` default of 120s would cut quality runs
 /// short).
-#[must_use]
-pub fn quality_seam_config_for(lifecycle: &EngineLifecycle) -> HttpSeamConfig {
-    HttpSeamConfig {
+///
+/// N3: the served-model name RESOLVES here (upstream evaluation.py:123 —
+/// `served_model_name || model || model_path`, Python truthiness: empty
+/// strings skip) and an all-absent spec is a TYPED REFUSAL — an empty
+/// model can never reach a live seam (a vLLM engine 400s every quality
+/// call on `"model": ""`). Boot-side patchers (the CLI's
+/// `quality_seam_config_boot`) may still OVERRIDE the resolved name;
+/// they cannot widen this contract.
+pub fn quality_seam_config_for(lifecycle: &EngineLifecycle) -> Result<HttpSeamConfig, SeamError> {
+    let model = resolve_served_model(&lifecycle.spec).ok_or_else(|| {
+        SeamError::new(
+            "quality seam refused: no served model name \
+             (served_model_name || model || model_path all absent)",
+        )
+    })?;
+    Ok(HttpSeamConfig {
         engine_kind: lifecycle.spec.engine_kind.clone(),
         base_url: format!("http://127.0.0.1:{}", lifecycle.spec.port),
         token: None,
-        model: String::new(),
+        model,
         timeout: Duration::from_secs(300),
-    }
+    })
+}
+
+/// The upstream `or`-chain (evaluation.py:123) over the lifecycle spec:
+/// `launch_cfg["served_model_name"]` → `launch_cfg["model"]` →
+/// `model_path`, skipping falsy (empty) values exactly like Python `or`.
+/// `None` only when ALL THREE sources are absent/empty.
+#[must_use]
+fn resolve_served_model(spec: &LifecycleSpec) -> Option<String> {
+    let cfg_str = |key: &str| {
+        spec.launch_cfg
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    cfg_str("served_model_name")
+        .or_else(|| cfg_str("model"))
+        .or_else(|| {
+            let p = spec.model_path.to_string_lossy();
+            (!p.is_empty()).then(|| p.into_owned())
+        })
 }

@@ -18,18 +18,19 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rsi_runtime::agent_session_bench::{
     ScriptedChatCompletionSeam, ScriptedImageServer, make_audit_lines,
 };
 use rsi_runtime::{
-    AgentSessionBenchError, AgentSessionSuite, DEFAULT_IMAGE_SPECS, ImageCacheServer,
-    LoopbackImageServer, StreamTurnResult, SuiteClock, SuiteConfig, SuiteTelemetry,
-    build_agent_tools_schema, build_collapsed_tool_history, build_deterministic_rgb_png,
-    build_session_turns, ensure_image_cache_files,
+    AgentSessionBenchError, AgentSessionSuite, ChatCompletionSeam, DEFAULT_IMAGE_SPECS,
+    HttpChatCompletionSeam, ImageCacheServer, LoopbackImageServer, StreamTurnResult, SuiteClock,
+    SuiteConfig, SuiteTelemetry, build_agent_tools_schema, build_collapsed_tool_history,
+    build_deterministic_rgb_png, build_session_turns, ensure_image_cache_files,
 };
 use serde_json::{Value, json};
 
@@ -687,5 +688,267 @@ fn spec_file_merge_overrides_known_keys_only() {
         Err(AgentSessionBenchError::Spec(_)) => {}
         other => panic!("expected typed Spec error, got {other:?}"),
     }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// ---------------------------------------------------------------------------
+// Hostile-engine transport hardening (gap-modules review B-M1/B-M2/B-L1/B-N3)
+//
+// The first real-socket tests in this file: the chat seam's HTTP transport
+// against a fake engine that lies, stalls, trickles, or streams garbage.
+// Server side is write-timeout-bounded so a client that stops reading can
+// never pin the fake-engine thread; the test's own allocations stay bounded
+// (64 KiB step buffers, never multi-GB).
+// ---------------------------------------------------------------------------
+
+/// Bind an ephemeral loopback fake engine, serve exactly one connection
+/// with `serve`, return the port. The listener drops once the connection is
+/// accepted (or the thread ends).
+fn spawn_fake_engine(serve: impl FnOnce(&mut TcpStream) + Send + 'static) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            // Bound the server side: a client that errors out and stops
+            // reading must not wedge this thread on a full socket buffer.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            serve(&mut stream);
+        }
+    });
+    port
+}
+
+fn http_seam(port: u16) -> HttpChatCompletionSeam {
+    HttpChatCompletionSeam::new("127.0.0.1", port).unwrap()
+}
+
+/// B-N3: the host rides verbatim into the `Host:` request header, so a
+/// control-byte/whitespace host (request splitting) must be refused at
+/// construction — typed error, no seam ever built.
+#[test]
+fn seam_host_with_control_bytes_or_whitespace_refused() {
+    for bad in ["127.0.0.1\r\nX-Evil: 1", "bad host", "", "host\n", "a\tb"] {
+        let e = HttpChatCompletionSeam::new(bad, 8080).unwrap_err();
+        assert!(e.message.contains("host"), "{bad:?}: {e}");
+    }
+    assert!(HttpChatCompletionSeam::new("127.0.0.1", 8080).is_ok());
+}
+
+/// B-M1(1): buffer-before-cap on the non-chunked body path. The fake engine
+/// declares `Content-Length: 1_000_000_000`, streams 9 MiB, then stalls
+/// WITHOUT closing. The seam must refuse at the 8 MiB cap + 1 probe byte
+/// (typed error) long before the announced body — or the stall — can matter;
+/// the old read-then-check path buffered the whole body and only then
+/// compared to the cap.
+#[test]
+fn hostile_engine_oversized_content_length_refused_at_cap() {
+    let port = spawn_fake_engine(|stream| {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
+            1_000_000_000usize
+        );
+        let _ = stream.write_all(head.as_bytes());
+        // 9 MiB in 64 KiB steps — bounded test-side allocation, and > the
+        // 8 MiB seam cap, so the cap (not EOF/timeout) is what must fire.
+        let step = [0x41u8; 64 * 1024];
+        let mut sent = 0usize;
+        while sent < 9 * 1024 * 1024 {
+            if stream.write_all(&step).is_err() {
+                break;
+            }
+            sent += step.len();
+        }
+        // Stall past any sane client timeout WITHOUT closing: a
+        // read-to-end-then-check transport would block here (or buffer the
+        // full 9 MiB first); the capped transport never needs to.
+        std::thread::sleep(Duration::from_secs(6));
+    });
+    let seam = http_seam(port);
+    let t0 = Instant::now();
+    let res = seam.post_json(&json!({"model": "m"}), Duration::from_secs(2));
+    let elapsed = t0.elapsed();
+    match res {
+        Ok(v) => panic!("oversized body must be refused, got {v}"),
+        Err(e) => assert!(
+            e.message.contains("cap"),
+            "expected typed cap refusal, got: {}",
+            e.message
+        ),
+    }
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "must refuse at the cap without waiting on the stall, took {elapsed:?}"
+    );
+}
+
+/// B-M1(2): the streaming chunk-size line had no length cap while the
+/// non-streaming parser caps at 32 chars. Endless `\r`-free bytes must hit
+/// the typed 32-char cap instead of growing the String without bound.
+#[test]
+fn hostile_engine_endless_chunk_size_line_refused() {
+    let port = spawn_fake_engine(|stream| {
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n",
+        );
+        let step = [b'a'; 64 * 1024];
+        for _ in 0..128 {
+            if stream.write_all(&step).is_err() {
+                break;
+            }
+        }
+    });
+    let seam = http_seam(port);
+    let res = seam.stream_chat_completion(
+        &json!({"model": "m", "max_tokens": 8}),
+        Duration::from_secs(5),
+    );
+    match res {
+        Ok(r) => panic!("endless chunk-size line must be refused, got {r:?}"),
+        Err(e) => assert!(
+            e.message.contains("chunk size line too long"),
+            "expected the 32-char cap error, got: {}",
+            e.message
+        ),
+    }
+}
+
+/// B-M1(3): `line_buf` accumulated 4 MiB chunks until a `\n` arrived with
+/// no total bound. Newline-free 4 MiB chunks forever must die on the typed
+/// total cap (32 MiB class), not grow.
+#[test]
+fn hostile_engine_newline_free_stream_refused_at_total_cap() {
+    let port = spawn_fake_engine(|stream| {
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n",
+        );
+        let chunk = vec![b'x'; 4 * 1024 * 1024];
+        for _ in 0..64 {
+            if stream.write_all(b"400000\r\n").is_err() {
+                break; // 0x400000 = 4 MiB
+            }
+            if stream.write_all(&chunk).is_err() {
+                break;
+            }
+            if stream.write_all(b"\r\n").is_err() {
+                break;
+            }
+        }
+    });
+    let seam = http_seam(port);
+    let t0 = Instant::now();
+    let res = seam.stream_chat_completion(
+        &json!({"model": "m", "max_tokens": 8}),
+        Duration::from_secs(10),
+    );
+    let elapsed = t0.elapsed();
+    match res {
+        Ok(r) => panic!("newline-free stream must be refused, got {r:?}"),
+        Err(e) => assert!(
+            e.message.contains("cap"),
+            "expected typed total-cap refusal, got: {}",
+            e.message
+        ),
+    }
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "cap must fire well before the stream ends, took {elapsed:?}"
+    );
+}
+
+/// B-M2: per-read-only timeout composition. Upstream bounds each whole
+/// exchange with `asyncio.wait_for` (agent_session_bench.py:421); the port's
+/// per-read timeout resets on every byte, so a 1-byte-per-(timeout-ε)
+/// trickle can keep a leg alive forever. The call runs on a watchdog thread:
+/// the exchange must abort (typed error) within a bounded total even while
+/// the engine keeps trickling.
+#[test]
+fn hostile_engine_slow_trickle_aborts_within_exchange_deadline() {
+    let port = spawn_fake_engine(|stream| {
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\nContent-Type: application/json\r\n\r\n",
+        );
+        // One body byte per 200 ms — each read stays "fresh" under a
+        // per-read-only timeout, forever (40 s window; watchdog ends it).
+        let byte = [b'x'; 1];
+        for _ in 0..200 {
+            if stream.write_all(&byte).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    });
+    let seam = http_seam(port);
+    let timeout = Duration::from_millis(500);
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = seam.post_json(&json!({"model": "m"}), timeout);
+        let _ = tx.send(res);
+    });
+    let t0 = Instant::now();
+    let res = rx
+        .recv_timeout(Duration::from_secs(8))
+        .expect("exchange must abort on its own deadline, not trickle forever");
+    let elapsed = t0.elapsed();
+    assert!(res.is_err(), "trickle must not succeed: {res:?}");
+    let msg = res.unwrap_err().message;
+    assert!(
+        msg.contains("timed out") || msg.contains("deadline"),
+        "expected timeout/deadline abort, got: {msg}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "exchange must abort near its own deadline, took {elapsed:?}"
+    );
+}
+
+/// B-L1: spec-file numerics unbounded upstream (`cfg.update(loaded)`, :453).
+/// A typo'd/hostile `--agent-session-spec` must be refused with a typed
+/// InvalidArgument at the documented ceilings instead of building unbounded
+/// audit strings or one thread per array entry.
+#[test]
+fn spec_numerics_above_documented_ceilings_refused() {
+    let tmp = unique_tmpdir("clamps");
+    // 10^6 lines: make_audit_lines would spin/OOM building the prefix.
+    let spec = tmp.join("spec.json");
+    fs::write(
+        &spec,
+        serde_json::to_string(&json!({"shared_sys_lines": 10_000_000})).unwrap(),
+    )
+    .unwrap();
+    match SuiteConfig::load(spec.to_str().unwrap()) {
+        Err(AgentSessionBenchError::InvalidArgument(m)) => {
+            assert!(m.contains("shared_sys_lines"), "{m}");
+        }
+        other => panic!("expected typed InvalidArgument refusal, got {other:?}"),
+    }
+    // Session-count ceiling: run_full_suite spawns one thread per entry.
+    let spec2 = tmp.join("spec2.json");
+    fs::write(
+        &spec2,
+        serde_json::to_string(&json!({"session_turn_counts": vec![3i64; 65]})).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            SuiteConfig::load(spec2.to_str().unwrap()),
+            Err(AgentSessionBenchError::InvalidArgument(_))
+        ),
+        "65 sessions must be refused"
+    );
+    // Within ceilings still loads (no over-clamping of legitimate specs).
+    let spec3 = tmp.join("spec3.json");
+    fs::write(
+        &spec3,
+        serde_json::to_string(&json!({
+            "shared_sys_lines": 1360,
+            "session_turn_counts": vec![3i64; 64],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let cfg = SuiteConfig::load(spec3.to_str().unwrap()).unwrap();
+    assert_eq!(cfg.shared_sys_lines, 1360);
+    assert_eq!(cfg.session_turn_counts.len(), 64);
     let _ = fs::remove_dir_all(&tmp);
 }

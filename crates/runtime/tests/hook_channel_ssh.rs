@@ -17,12 +17,14 @@
 //!   <q(status)>` with a 10s budget.
 
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rsi_runtime::hook_channel::{
-    HookPeerTransport, RealSshBackend, SshLegBackend, SshTransport, SshTransportConfig,
-    peer_fetch_remove_cmd, peer_stage_remote_cmd, ssh_base_argv, ssh_clean_env, validate_ssh_host,
+    ChildSpawner, HookPeerTransport, RealSshBackend, SshLegBackend, SshTransport,
+    SshTransportConfig, peer_fetch_remove_cmd, peer_stage_remote_cmd, ssh_base_argv, ssh_clean_env,
+    validate_ssh_host,
 };
 
 // ---------------------------------------------------------------------------
@@ -673,4 +675,379 @@ fn ensure_control_dir_creates_0700_and_refuses_plantable_dirs() {
     let md = std::fs::metadata(&dcfg.control_dir).expect("default md");
     assert_eq!(md.permissions().mode() & 0o777, 0o700);
     std::fs::remove_dir(&dcfg.control_dir).ok(); // clean the test side effect
+}
+
+// ---------------------------------------------------------------------------
+// 8. M4 group-C LOW/NOTE fixes — scripted SPAWN seam (L1 reap ordering,
+//    L2 bounded stdout cap, N4 tar argv fence). Still NO `ssh` is ever
+//    spawned: the fake resolves the `ssh` program name to a scripted
+//    outcome and hands back harmless local helper children (`sleep`,
+//    `head`) in its place; the `tar` leg really spawns (local file
+//    archiver, hermetic).
+// ---------------------------------------------------------------------------
+
+/// The 1 MiB status cap (`MAX_PEER_STATUS_BYTES`, private) — mirrored here
+/// so the boundary tests pin the DECLARED ceiling.
+const PEER_STATUS_CAP: usize = 1024 * 1024;
+
+#[derive(Clone, PartialEq)]
+enum SshScript {
+    /// The spawn fails outright (ssh missing / not executable).
+    FailSpawn,
+    /// A real local child that never exits on its own (killed at the
+    /// deadline): `exec sleep 30` — single pid, no orphan pipe holders.
+    Hang,
+    /// Writes `n` bytes to stdout, then HANGS (over-cap flood + stall).
+    Flood(usize),
+    /// Writes `n` bytes to stdout, then exits 0 (boundary tests).
+    FloodExit(usize),
+    /// Exits non-zero with no output.
+    ExitFail,
+}
+
+/// One recorded spawn: (program, args) — the argv the production code
+/// attempted to launch.
+type SpawnRecord = (String, Vec<String>);
+
+#[derive(Clone)]
+struct ScriptedSpawner {
+    log: Arc<Mutex<Vec<SpawnRecord>>>,
+    ssh: Arc<Mutex<SshScript>>,
+}
+
+impl ScriptedSpawner {
+    fn new(ssh: SshScript) -> Self {
+        Self {
+            log: Arc::new(Mutex::new(Vec::new())),
+            ssh: Arc::new(Mutex::new(ssh)),
+        }
+    }
+
+    /// Every spawn the production code attempted: (program, args).
+    fn spawns(&self) -> Vec<SpawnRecord> {
+        self.log.lock().expect("log poisoned").clone()
+    }
+}
+
+impl ChildSpawner for ScriptedSpawner {
+    fn spawn(&self, cmd: &mut Command) -> std::io::Result<Child> {
+        let program = cmd.get_program().to_string_lossy().into_owned();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        self.log
+            .lock()
+            .expect("log poisoned")
+            .push((program.clone(), args));
+        if program != "ssh" {
+            // The tar leg (and anything else non-ssh): really spawn.
+            return cmd.spawn();
+        }
+        match &*self.ssh.lock().expect("script poisoned") {
+            SshScript::FailSpawn => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "scripted: no ssh",
+            )),
+            // The helper's stdio mirrors the leg the production code wires
+            // (piped stdout/stderr, null stdin): run_remote/stage_tar take
+            // the pipes off the RETURNED child, so the helper must own
+            // them — inheriting the test binary's stdout would leak the
+            // flood bytes into the harness and starve the leg.
+            SshScript::Hang => Command::new("sh")
+                .arg("-c")
+                .arg("exec sleep 30")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn(),
+            SshScript::Flood(n) => Command::new("sh")
+                .arg("-c")
+                .arg(format!("head -c {n} /dev/zero; exec sleep 30"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn(),
+            SshScript::FloodExit(n) => Command::new("sh")
+                .arg("-c")
+                .arg(format!("head -c {n} /dev/zero"))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn(),
+            SshScript::ExitFail => Command::new("sh")
+                .arg("-c")
+                .arg("exit 3")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn(),
+        }
+    }
+}
+
+fn backend_cfg(dir: &Path) -> SshTransportConfig {
+    SshTransportConfig {
+        control_dir: dir.join("ssh-ctl"),
+        ..Default::default()
+    }
+}
+
+fn backend(spawner: ScriptedSpawner, dir: &Path) -> RealSshBackend {
+    RealSshBackend::with_spawner(backend_cfg(dir), Arc::new(spawner))
+}
+
+/// PIDs of ZOMBIE `tar` children of THIS test process (state `Z`,
+/// ppid == self, comm == "tar"). A killed-but-unwaited child lingers
+/// here until reaped — L1's exact failure mode (repeated staging
+/// failures accumulate zombies until controller exit). The comm filter
+/// keeps the count immune to OTHER tests' transient helper children
+/// (the suite runs tests in parallel threads); only the stage_tar legs
+/// ever spawn `tar`.
+fn zombie_tar_pids() -> Vec<i32> {
+    let me = std::process::id() as i64;
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<i64>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // comm may carry spaces/parens — state/ppid follow the LAST ')'.
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let comm = stat
+            .split_once('(')
+            .and_then(|(_, r)| r.split_once(')'))
+            .map(|(c, _)| c)
+            .unwrap_or("");
+        let mut rest = stat[close + 1..].split_whitespace();
+        let state = rest.next().unwrap_or("");
+        let ppid = rest
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(-1);
+        if state == "Z" && ppid == me && comm == "tar" {
+            out.push(pid as i32);
+        }
+    }
+    out
+}
+
+/// Serializes the two zombie-scanning tests: the /proc scan is
+/// process-global, and while the suite runs tests in parallel threads,
+/// the OTHER L1 test's transient (synchronously-reaped) tar children
+/// could be caught mid-flight. Each test's own children are reaped
+/// inside `stage_tar`, so serialized the delta is deterministic.
+static L1_ZOMBIE_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn stage_tar_ssh_spawn_failure_reaps_the_tar_child() {
+    // L1 hostile regression: pre-fix the spawn-failure path did
+    // `let _ = tar.kill();` with NO wait — every failed staging left a
+    // zombie until controller exit. Loop the failure (the review's test
+    // idea): the zombie count must not grow.
+    let _guard = L1_ZOMBIE_LOCK.lock().expect("L1 zombie scan serialized");
+    let dir = TempDir::new("l1-spawnfail");
+    let local = dir.path().join("orsi_cmd_1.json");
+    std::fs::write(&local, b"{}").expect("seed");
+    let b = backend(ScriptedSpawner::new(SshScript::FailSpawn), dir.path());
+
+    let before = zombie_tar_pids().len();
+    for _ in 0..5 {
+        let err = b
+            .stage_tar(
+                "decode-host-1",
+                &dir.path().to_string_lossy(),
+                dir.path(),
+                "orsi_cmd_1.json",
+                Duration::from_secs(5),
+            )
+            .expect_err("scripted spawn failure");
+        assert_eq!(err.message, "hook peer staging failed");
+    }
+    // tar exits on its own within ms (EPIPE/kill); give it a moment, then
+    // the zombie count must be UNCHANGED — every killed child reaped.
+    std::thread::sleep(Duration::from_millis(300));
+    let after = zombie_tar_pids().len();
+    assert_eq!(
+        before, after,
+        "killed-but-unreaped tar zombies accumulated (L1)"
+    );
+}
+
+#[test]
+fn stage_tar_ssh_timeout_reaps_the_tar_child() {
+    // L1 hostile regression, deadline path: pre-fix `tar.kill()` then an
+    // immediate Err — the bounded tar wait ran ONLY on the success path.
+    // The typed timeout error is preserved.
+    let _guard = L1_ZOMBIE_LOCK.lock().expect("L1 zombie scan serialized");
+    let dir = TempDir::new("l1-timeout");
+    let local = dir.path().join("orsi_cmd_1.json");
+    std::fs::write(&local, b"{}").expect("seed");
+    let b = backend(ScriptedSpawner::new(SshScript::Hang), dir.path());
+
+    let before = zombie_tar_pids().len();
+    for _ in 0..3 {
+        let err = b
+            .stage_tar(
+                "decode-host-1",
+                &dir.path().to_string_lossy(),
+                dir.path(),
+                "orsi_cmd_1.json",
+                Duration::from_millis(200),
+            )
+            .expect_err("scripted ssh hang");
+        assert_eq!(err.message, "hook peer staging timed out");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let after = zombie_tar_pids().len();
+    assert_eq!(
+        before, after,
+        "killed-but-unreaped tar zombies accumulated (L1)"
+    );
+}
+
+#[test]
+fn run_remote_over_cap_stdout_is_a_typed_cap_error_not_a_timeout() {
+    // L2 hostile regression: pre-fix stdout was read only AFTER the wait —
+    // a remote writing more than the ~64 KiB pipe buffer blocked on write
+    // before exiting, nobody drained, the deadline fired: "timed out"
+    // instead of the cap error, and the 1 MiB cap branch was unreachable
+    // dead code. The fix drains stdout CONCURRENTLY through a bounded
+    // reader: the typed cap outcome wins, delivered at the deadline —
+    // never a stall past it.
+    let dir = TempDir::new("l2-cap");
+    let b = backend(
+        ScriptedSpawner::new(SshScript::Flood(2 * PEER_STATUS_CAP)),
+        dir.path(),
+    );
+    let started = std::time::Instant::now();
+    let err = b
+        .run_remote("decode-host-1", "cat /r/s.json", Duration::from_millis(500))
+        .expect_err("over-cap flood");
+    let elapsed = started.elapsed();
+    assert_eq!(err.message, "hook peer status too large");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "leg took {elapsed:?} — the cap outcome must arrive at the deadline, not a stall past it"
+    );
+}
+
+#[test]
+fn run_remote_stdout_boundary_is_the_declared_cap() {
+    // The cap semantics are unchanged (one byte over is the overflow):
+    // exactly-cap is a legal status payload; cap+1 is not.
+    let dir = TempDir::new("l2-boundary");
+    let b = backend(
+        ScriptedSpawner::new(SshScript::FloodExit(PEER_STATUS_CAP)),
+        dir.path(),
+    );
+    let out = b
+        .run_remote("decode-host-1", "cat /r/s.json", Duration::from_secs(5))
+        .expect("exactly-cap status is legal");
+    assert_eq!(out.len(), PEER_STATUS_CAP);
+
+    let b2 = backend(
+        ScriptedSpawner::new(SshScript::FloodExit(PEER_STATUS_CAP + 1)),
+        dir.path(),
+    );
+    let err = b2
+        .run_remote("decode-host-1", "cat /r/s.json", Duration::from_secs(5))
+        .expect_err("one byte over the cap");
+    assert_eq!(err.message, "hook peer status too large");
+}
+
+#[test]
+fn run_remote_small_stdout_and_exit_codes_are_unchanged() {
+    // Success + non-zero-exit legs keep their typed shapes (the concurrent
+    // drain must not perturb the happy path or the exit-status fold).
+    let dir = TempDir::new("l2-basic");
+    let b = backend(ScriptedSpawner::new(SshScript::FloodExit(12)), dir.path());
+    let out = b
+        .run_remote("decode-host-1", "cat /r/s.json", Duration::from_secs(5))
+        .expect("small status ok");
+    assert_eq!(out.len(), 12);
+
+    let b2 = backend(ScriptedSpawner::new(SshScript::ExitFail), dir.path());
+    let err = b2
+        .run_remote("decode-host-1", "cat /r/s.json", Duration::from_secs(5))
+        .expect_err("non-zero ssh exit");
+    assert_eq!(err.message, "hook peer transport failed");
+}
+
+#[test]
+fn hostile_stage_file_names_are_refused_before_any_spawn() {
+    // N4 hostile regression: the seam is `pub` — `tar -cf - <file_name>`
+    // with a leading `-` parses as a TAR OPTION (GNU tar), and `/`/`..`-
+    // bearing names escape the local_dir the seam is contracted to
+    // archive. The in-repo caller stages an internally-minted basename,
+    // but the boundary enforces it: refuse BEFORE the spawn (pre-fix the
+    // hostile name reached tar).
+    let dir = TempDir::new("n4-names");
+    let local = dir.path().join("orsi_cmd_1.json");
+    std::fs::write(&local, b"{}").expect("seed");
+    for name in [
+        "-x",
+        "-cf",
+        "",
+        "sub/file",
+        "../esc",
+        "a/..",
+        "-oProxyCommand=x",
+    ] {
+        let spawner = ScriptedSpawner::new(SshScript::FailSpawn);
+        let b = backend(spawner.clone(), dir.path());
+        let err = b
+            .stage_tar(
+                "decode-host-1",
+                &dir.path().to_string_lossy(),
+                dir.path(),
+                name,
+                Duration::from_secs(1),
+            )
+            .expect_err(name);
+        assert_eq!(err.message, "hook peer staging failed");
+        assert!(
+            spawner.spawns().is_empty(),
+            "hostile name {name:?} reached the spawn boundary"
+        );
+    }
+}
+
+#[test]
+fn stage_tar_argv_terminates_tar_options_before_the_file() {
+    // Shares the L1 zombie-scan lock: this test spawns `tar` too (through
+    // the real spawner), and its transient pre-reap zombie could land
+    // inside an L1 test's /proc snapshot.
+    let _guard = L1_ZOMBIE_LOCK.lock().expect("L1 zombie scan serialized");
+    // N4: `--` before the basename — even a future relaxed name rule
+    // cannot re-open GNU-tar option injection (workspace.py:122-126
+    // parity + the documented `--` deviation).
+    let dir = TempDir::new("n4-argv");
+    let local = dir.path().join("orsi_cmd_1.json");
+    std::fs::write(&local, b"{}").expect("seed");
+    let spawner = ScriptedSpawner::new(SshScript::FailSpawn);
+    let b = backend(spawner.clone(), dir.path());
+    let err = b
+        .stage_tar(
+            "decode-host-1",
+            &dir.path().to_string_lossy(),
+            dir.path(),
+            "orsi_cmd_1.json",
+            Duration::from_secs(1),
+        )
+        .expect_err("scripted ssh failure");
+    assert_eq!(err.message, "hook peer staging failed");
+    let tar_call = spawner
+        .spawns()
+        .into_iter()
+        .find(|(p, _)| p == "tar")
+        .expect("tar leg attempted");
+    assert_eq!(tar_call.1, vec!["-cf", "-", "--", "orsi_cmd_1.json"]);
 }

@@ -196,19 +196,21 @@ impl PulseRestart for LifecycleRestartLeg {
     }
 }
 
-/// Boot quality-seam config (m4-wiring §6.8 boot-side fix): the runtime's
-/// [`quality_seam_config_for`] leaves `model` EMPTY for vLLM kinds (the
-/// served-model name is boot state the runtime cannot see — an empty model
-/// 400s at the vLLM engine). The boot owner supplies the served name when
-/// known; an empty/unknown name keeps the runtime default (documented
-/// residual, never fabricated).
-#[must_use]
-pub fn quality_seam_config_boot(lifecycle: &EngineLifecycle, served_model: &str) -> HttpSeamConfig {
-    let mut cfg = quality_seam_config_for(lifecycle);
+/// Boot quality-seam config (m4-wiring §6.8 boot-side fix). The runtime's
+/// [`quality_seam_config_for`] resolves the served model from the lifecycle
+/// spec (N3: `served_model_name || model || model_path`, typed refusal when
+/// all absent — an empty model can never reach a live seam); the boot owner
+/// may still OVERRIDE the resolved name with the served name it knows. An
+/// empty/unknown boot input keeps the runtime resolution (never fabricated).
+pub fn quality_seam_config_boot(
+    lifecycle: &EngineLifecycle,
+    served_model: &str,
+) -> std::result::Result<HttpSeamConfig, SeamError> {
+    let mut cfg = quality_seam_config_for(lifecycle)?;
     if !served_model.is_empty() {
         cfg.model = served_model.to_string();
     }
-    cfg
+    Ok(cfg)
 }
 
 /// The group-C boot composition (m4-wiring §7.1) — constructed ONCE after
@@ -249,9 +251,10 @@ pub fn group_c_boot(
             .lock()
             .map_err(|_| "lifecycle state poisoned".to_string())?;
         pulse = LifecyclePulseEngine::from_lifecycle(lc.engine());
-        quality_seam =
-            QualityHttpSeam::from_config(&quality_seam_config_boot(lc.engine(), served_model))
-                .map_err(|e| e.message)?;
+        quality_seam = QualityHttpSeam::from_config(
+            &quality_seam_config_boot(lc.engine(), served_model).map_err(|e| e.message)?,
+        )
+        .map_err(|e| e.message)?;
     }
     let recovery = Arc::new(LifecyclePulseRecovery::new(
         LifecycleRestartLeg::new(lifecycle, hooks),
@@ -377,7 +380,26 @@ mod tests {
         for bad in ["", "   ", "relative/path", "/trav/../etc", "/a/.."] {
             let e = resolve_boot_anchor_with(root, Some(bad)).unwrap_err();
             assert!(e.contains(ANCHOR_DIR_ENV), "refusal must name the key: {e}");
+            // M3 (bootwire adv-review L1): the value is NEVER echoed — an
+            // env value may carry operator data; the refusal names the KEY
+            // (the actual anchor-resolver precedent, finally true).
+            if !bad.is_empty() {
+                assert!(!e.contains(bad), "refusal must not echo the value: {e}");
+            }
         }
+        // M2 (bootwire adv-review M2): an override lexically INSIDE the
+        // repo is plantable-in-clone — the exact case BootCwdImplicit
+        // exists to warn about; loud, never silent.
+        let e_diag = resolve_boot_anchor_with(root, Some("/repo-root-xyz/.redrsi/evil"))
+            .expect("shape-valid override resolves");
+        assert_eq!(e_diag.source, AnchorDirSource::EnvOverride);
+        let diag = e_diag
+            .diagnostic
+            .as_deref()
+            .expect("in-repo override must be loud");
+        assert!(diag.contains("plantable"), "{diag}");
+        assert!(diag.contains(ANCHOR_DIR_ENV), "{diag}");
+        assert!(diag.contains("/repo-root-xyz/.redrsi/evil"), "{diag}");
     }
 
     /// The process-env path end-to-end (the exact call `execute_live`
@@ -394,17 +416,31 @@ mod tests {
         let a = resolve_boot_anchor(tmp.path()).expect("implicit fallback");
         assert_eq!(a.source, AnchorDirSource::BootCwdImplicit);
         assert!(a.diagnostic.is_some(), "unset must stay loud");
-        // (b) override → honored end-to-end (dir + provenance + silence).
-        let trusted = tmp.path().join("trusted-anchors");
+        // (b) override OUTSIDE the repo → honored (dir + provenance +
+        // silence: an operator-chosen trusted root is the close-out).
+        let outside = TempDir::new("anchor-outside");
+        let trusted = outside.path().join("trusted-anchors");
         unsafe { std::env::set_var(ANCHOR_DIR_ENV, &trusted) };
         let a = resolve_boot_anchor(tmp.path()).expect("override accepted");
         assert_eq!(a.source, AnchorDirSource::EnvOverride);
         assert_eq!(a.dir, trusted);
         assert!(a.diagnostic.is_none());
+        // (b2) override lexically INSIDE the repo root → still honored
+        // but LOUD (M2: plantable-in-clone, never silent).
+        let in_repo = tmp.path().join("in-repo-anchors");
+        unsafe { std::env::set_var(ANCHOR_DIR_ENV, &in_repo) };
+        let a = resolve_boot_anchor(tmp.path()).expect("override accepted");
+        assert_eq!(a.dir, in_repo);
+        assert!(
+            a.diagnostic.is_some(),
+            "in-repo override must carry the residual-risk diagnostic"
+        );
         // (c) malformed override → typed refusal through the env path.
         unsafe { std::env::set_var(ANCHOR_DIR_ENV, "not-absolute") };
         let e = resolve_boot_anchor(tmp.path()).unwrap_err();
         assert!(e.contains(ANCHOR_DIR_ENV), "{e}");
+        // M3: the refusal never echoes the supplied value.
+        assert!(!e.contains("not-absolute"), "{e}");
         unsafe { std::env::remove_var(ANCHOR_DIR_ENV) };
     }
 
@@ -733,7 +769,7 @@ mod tests {
         let run_dir = tmp.path().join("run");
         std::fs::create_dir_all(&run_dir).expect("run dir");
         let lc = EngineLifecycle::new(spec("sglang", 31337, &run_dir));
-        let cfg = quality_seam_config_boot(&lc, "served-model-x");
+        let cfg = quality_seam_config_boot(&lc, "served-model-x").expect("spec resolves");
         // §6.8 fix: the served name rides (an empty model 400s at vLLM).
         assert_eq!(cfg.model, "served-model-x");
         // 300s parity (quality_retest.py:133) — not the 120s default.
@@ -744,14 +780,15 @@ mod tests {
         assert!(QualityHttpSeam::from_config(&cfg).is_ok());
         // vLLM kind: same fix applies (the kind the bug bit).
         let lcv = EngineLifecycle::new(spec("vllm", 31338, &run_dir));
-        let cfgv = quality_seam_config_boot(&lcv, "served-v");
+        let cfgv = quality_seam_config_boot(&lcv, "served-v").expect("spec resolves");
         assert_eq!(cfgv.model, "served-v");
         assert_eq!(cfgv.engine_kind, "vllm");
         assert!(QualityHttpSeam::from_config(&cfgv).is_ok());
-        // Unknown served name: runtime default (empty) kept — documented
-        // residual, never fabricated.
-        let cfg2 = quality_seam_config_boot(&lc, "");
-        assert_eq!(cfg2.model, "");
+        // Unknown served name (empty boot input): the RUNTIME resolution
+        // stands (N3 — spec's model_path; the boot layer can no longer
+        // ship an empty model even if the runtime regressed).
+        let cfg2 = quality_seam_config_boot(&lc, "").expect("model_path resolves");
+        assert_eq!(cfg2.model, run_dir.join("model").to_string_lossy());
     }
 
     struct RestartOk;

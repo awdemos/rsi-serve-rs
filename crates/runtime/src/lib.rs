@@ -3,6 +3,7 @@
 pub mod ablation;
 pub mod agent_session_bench;
 pub mod async_benchmark;
+pub mod bootstrap;
 pub mod compare;
 pub mod deliverable;
 pub mod device_observer;
@@ -10,6 +11,7 @@ pub mod direct_goal;
 mod envfile;
 pub mod fast_screen;
 pub mod golden;
+pub mod golden_tokenize;
 mod hardware;
 pub mod hook_channel;
 pub mod hotswap;
@@ -51,6 +53,13 @@ pub use async_benchmark::{
     WARMUP_LABEL, WarmupPlan, build_inference_request, run_requests, run_speed_benchmark,
     speed_sample_from_rows,
 };
+pub use bootstrap::{
+    BootstrapBoard, BootstrapClock, BootstrapEngine, BootstrapError, BootstrapGit, BootstrapLlm,
+    BootstrapPreflight, EngineBootFailure, EngineFacts, LlmResponseFailure, PreflightOutcome,
+    RecoveryOptions, SystemClock, SystemGit, initialize_with_recovery,
+    next_guaranteed_minimal_baseline, next_native_topology, read_source_window,
+    validate_bootstrap_preservation,
+};
 pub use compare::{
     ARMS, AttemptRow, COMPARISON_SCOPE, CompareConfig, CompareError, ComparisonOutcome,
     DEFAULT_CONCURRENCY, DEFAULT_MINUTES, DEFAULT_REPLICATES, DEFAULT_REQUESTS,
@@ -84,9 +93,13 @@ pub use golden::{
     WorkloadContract, calibrate_tolerances, compute_tf_divergence, load_reference_pack,
     lock_verified_golden_reference, pack_payload_digest, run_golden_accuracy, save_reference_pack,
 };
+pub use golden_tokenize::{
+    DEFAULT_TOKENIZE_TIMEOUT, ServerTokenizeConfig, ServerTokenizeWorkload, TokenizeError,
+    TokenizedGolden, golden_natural_texts, tokenize_golden_texts_via_server,
+};
 pub use hardware::{
-    AcceleratorInfo, EngineInfo, accelerator_lock_path, detect_accelerators, detect_engines,
-    disk_free_gb,
+    AcceleratorInfo, EngineInfo, NvidiaSmiRunner, RealNvidiaSmiRunner, accelerator_lock_path,
+    detect_accelerators, detect_engines, detect_nvidia_with, disk_free_gb,
 };
 pub use hook_channel::{
     HookChannel, HookCmd, HookError, HookPeerTransport, HookReply, LoopbackPeerTransport,
