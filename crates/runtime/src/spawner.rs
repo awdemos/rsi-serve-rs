@@ -120,6 +120,58 @@ fn exit_code(status: &std::process::ExitStatus) -> i32 {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RealSpawner;
 
+/// Open the child log for writing without ever following a symlink at the
+/// final component and without blocking on a planted FIFO (M4 write-sites
+/// closure; same pattern as `rsi-web`'s `board::open_no_follow`, M3
+/// adv-review M-3). `O_NOFOLLOW` fails the open with `ELOOP` on a symlink;
+/// `O_NONBLOCK` keeps a FIFO open from waiting for a reader — the fstat
+/// regular-file gate then refuses it. `libc` is a pre-existing dependency of
+/// this crate (same edge the web crate's pattern uses).
+fn open_log_no_follow(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Friendly typed refusal for the common plant (diagnostic quality); the
+    // atomic O_NOFOLLOW open below is the actual authority, so a swap between
+    // this check and the open can only make the open fail, never redirect.
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to open log: path is a symlink",
+        ));
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path);
+    let file = match file {
+        Ok(file) => file,
+        Err(e) => {
+            // ENXIO on open: the path is a FIFO with no reader — the same
+            // plant class as the symlink, refused with the same typed
+            // message (O_NONBLOCK already kept this from hanging).
+            if e.raw_os_error() == Some(libc::ENXIO) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing to open log: not a regular file (FIFO with no reader)",
+                ));
+            }
+            return Err(e);
+        }
+    };
+    // fstat ON THE OPENED FD: the type check applies to the inode we hold,
+    // closing the check/open TOCTOU.
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to open log: not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 impl ProcessSpawner for RealSpawner {
     fn spawn(
         &self,
@@ -134,7 +186,13 @@ impl ProcessSpawner for RealSpawner {
                 message: "spawn: empty argv".to_owned(),
             });
         };
-        let log = std::fs::File::create(log_path).map_err(|e| SpawnError {
+        // HARDENED vs upstream (lifecycle.py:663-669 / :465-481 open the
+        // log plainly via `Popen(stdout=log)`): the log open is
+        // O_NOFOLLOW|O_NONBLOCK with an fstat regular-file gate — a plant in
+        // the run dir must not redirect the child's stdout into a victim
+        // (symlink) or hang the spawner (FIFO, no reader). Regular-file
+        // behavior (create + truncate + merged stdout/stderr) is unchanged.
+        let log = open_log_no_follow(log_path).map_err(|e| SpawnError {
             message: format!("spawn: cannot open log {}: {e}", log_path.display()),
         })?;
         let mut cmd = Command::new(program);
@@ -366,4 +424,147 @@ pub trait ProcessSpawner: Send + Sync {
         log_path: &Path,
         new_session: bool,
     ) -> Result<ProcHandle, SpawnError>;
+}
+
+// ---------------------------------------------------------------------------
+// M4 write-sites hardening (task-residuals.md Observations): RealSpawner's
+// log open. Hostile tests first (RED), then the O_NOFOLLOW|O_NONBLOCK fix.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "rsi-spawner-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn argv(program: &str, rest: &[&str]) -> Vec<String> {
+        let mut v = vec![program.to_owned()];
+        v.extend(rest.iter().map(|s| s.to_string()));
+        v
+    }
+
+    /// Poll until the child exits (bounded — /bin/echo is instant).
+    fn reap(handle: &mut ProcHandle) -> Option<i32> {
+        for _ in 0..500 {
+            if let Some(code) = handle.poll() {
+                return Some(code);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("child did not exit within 5s");
+    }
+
+    #[test]
+    fn real_spawner_refuses_planted_log_symlink_and_victim_intact() {
+        let dir = tmpdir("plant");
+        let victim = dir.join("victim.log");
+        std::fs::write(&victim, "PRECIOUS").unwrap();
+        let link = dir.join("engine.log");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let err = RealSpawner
+            .spawn(&argv("/bin/echo", &["hi"]), &[], &dir, &link, false)
+            .expect_err("a planted log symlink must be refused, not written through");
+        assert!(
+            err.message.contains("symlink"),
+            "typed refusal must say symlink: {}",
+            err.message
+        );
+        // Victim byte-intact (no truncate, no child output), link untouched.
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "PRECIOUS");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_spawner_refuses_dangling_log_symlink() {
+        let dir = tmpdir("dangling");
+        let link = dir.join("engine.log");
+        std::os::unix::fs::symlink(dir.join("no-such-target.log"), &link).unwrap();
+
+        let err = RealSpawner
+            .spawn(&argv("/bin/echo", &["hi"]), &[], &dir, &link, false)
+            .expect_err("a dangling log symlink must be refused");
+        assert!(
+            err.message.contains("symlink"),
+            "typed refusal must say symlink: {}",
+            err.message
+        );
+        // The refusal must not have materialized the link target.
+        assert!(!dir.join("no-such-target.log").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_spawner_refuses_log_fifo_without_blocking() {
+        let dir = tmpdir("fifo");
+        let fifo = dir.join("engine.log");
+        let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: mkfifo is a thin syscall wrapper on a fresh unique path.
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o644) };
+        assert_eq!(rc, 0, "mkfifo failed");
+
+        // Pre-fix `File::create` on a FIFO blocks forever (O_WRONLY with no
+        // reader); the hardened open carries O_NONBLOCK and refuses on fstat.
+        // Drive it on a thread with a timed receive so the pre-fix hang is a
+        // clean test failure instead of a frozen suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir2 = dir.clone();
+        let fifo2 = fifo.clone();
+        std::thread::spawn(move || {
+            let _ =
+                tx.send(RealSpawner.spawn(&argv("/bin/echo", &["hi"]), &[], &dir2, &fifo2, false));
+        });
+        let spawned = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("spawn must not hang on a planted FIFO");
+        let err = match spawned {
+            Ok(_) => panic!("a planted log FIFO must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            err.message.contains("regular"),
+            "typed refusal must say not-a-regular-file: {}",
+            err.message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_spawner_regular_log_keeps_create_truncate_and_output_parity() {
+        // Upstream parity pin (lifecycle.py:663-669 `Popen(stdout=log)` with
+        // a plain truncated open): regular-file behavior is byte-identical —
+        // pre-existing content truncated, child stdout lands in the log.
+        let dir = tmpdir("regular");
+        let log = dir.join("engine.log");
+        std::fs::write(&log, "STALE-CONTENT").unwrap();
+
+        let mut handle = RealSpawner
+            .spawn(&argv("/bin/echo", &["hi"]), &[], &dir, &log, true)
+            .expect("regular log path must spawn");
+        assert_eq!(reap(&mut handle), Some(0));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "hi\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

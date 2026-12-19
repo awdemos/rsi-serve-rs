@@ -9,7 +9,9 @@ mod store;
 mod types;
 
 pub use crate::live::{JOURNAL_LOSSLESS_STAMP_VERSION, LiveBoard, LosslessStamp};
-pub use crate::store::{ensure_latest_link, read_board, write_atomic};
+pub use crate::store::{
+    BoardReadError, MAX_BOARD_READ, ensure_latest_link, read_board, read_board_capped, write_atomic,
+};
 pub use crate::types::{
     AgentEntry, FleetEvent, GpuLock, Hotspot, LedgerEntry, ReadyRequest, RejectedEntry, Roofline,
     Scheduler, SchedulerProfile, SharedBoard, WorkflowEvolution,

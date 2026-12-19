@@ -751,6 +751,10 @@ impl Phases {
 /// path content back into a transaction result.
 const SOURCE_ESCAPE_MSG: &str = "candidate source path escapes engine directory";
 
+/// Fixed violation message for a symlinked final component (no
+/// attacker-controlled content echoed back).
+const SOURCE_SYMLINK_MSG: &str = "candidate source path is a symlink";
+
 /// Mechanical write containment for caller/LLM-supplied candidate-source
 /// keys: `engine_dir.join(rel_p)` alone discards `engine_dir` for absolute
 /// keys and honours `..` escapes, turning the transaction's
@@ -758,8 +762,9 @@ const SOURCE_ESCAPE_MSG: &str = "candidate source path escapes engine directory"
 /// absolute paths and any `..` component, then require the resolved target
 /// (nearest existing parent canonicalized + remainder appended, so even
 /// not-yet-created paths are checked) to stay inside the canonicalized
-/// `engine_dir` — including the final component when it already exists (a
-/// planted symlink must not redirect the write). Fixed message on `Err`;
+/// `engine_dir` — including the final component when it already exists: a
+/// symlinked final component is refused outright (in-base or not), so a
+/// planted link can never redirect the write. Fixed message on `Err`;
 /// callers must not touch the filesystem on `Err`.
 fn resolve_engine_rel(engine_dir: &Path, rel_p: &str) -> Result<PathBuf> {
     let rel = Path::new(rel_p);
@@ -798,15 +803,23 @@ fn resolve_engine_rel(engine_dir: &Path, rel_p: &str) -> Result<PathBuf> {
     if !full.starts_with(&base) {
         bail!(SOURCE_ESCAPE_MSG);
     }
-    // Existing final component: `fs::write` follows symlinks (and a broken
-    // one would create its target on the next write), so it must resolve
-    // inside `base` as well.
-    if full.symlink_metadata().is_ok() {
-        let canon = full
-            .canonicalize()
-            .map_err(|_| anyhow!(SOURCE_ESCAPE_MSG))?;
-        if !canon.starts_with(&base) {
-            bail!(SOURCE_ESCAPE_MSG);
+    // Unresolved final component: HARDENED vs upstream (`hotswap.py:380-383`
+    // writes `engine_dir / rel` plainly, following links) and vs the
+    // original MEDIUM-1 fix (which only required an in-base link to resolve
+    // inside `base`): a symlink at the sink is refused outright, whatever it
+    // points to. The check MUST run on the unresolved `target` join —
+    // canonicalizing first would launder the link into its target's path
+    // (an in-base link would then look like a plain file and the write
+    // would land on the victim). `symlink_metadata` does not follow the
+    // link, so the refusal is exact; a dangling or escaping link keeps the
+    // escape message (its target cannot be shown to stay in base — can only
+    // be an attack or a bug either way).
+    if let Ok(meta) = target.symlink_metadata()
+        && meta.file_type().is_symlink()
+    {
+        match target.canonicalize() {
+            Ok(canon) if canon.starts_with(&base) => bail!(SOURCE_SYMLINK_MSG),
+            _ => bail!(SOURCE_ESCAPE_MSG),
         }
     }
     Ok(full)
@@ -1294,7 +1307,14 @@ where
         if let Some(parent) = fp.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        fs::write(&fp, new_src.as_bytes())?;
+        // HARDENED vs upstream (hotswap.py:380-383 writes plainly): two
+        // layers — `resolve_engine_rel` refuses symlinked final components
+        // at the trust boundary (an in-base link would otherwise let the
+        // write land on the link's target), and this sink is
+        // `write_no_follow` so a link swapped in between resolve and write
+        // still cannot redirect the bytes (M3 residual-closure precedent,
+        // hotswap.rs rollback restores).
+        write_no_follow(&fp, new_src.as_bytes())?;
     }
     if (!ctx.state.decode_host.is_empty() || ctx.state.has_peers()) && !sources_map.is_empty() {
         let rels: Vec<String> = sources_map.keys().cloned().collect();
@@ -1844,12 +1864,18 @@ where
             "scope": "fast 16-tok micro-warmup",
             "result": sample_to_json(&warmup),
         });
-        let _ = fs::write(
-            warmup_dir.join(format!("{}.json", &digest[..16.min(digest.len())])),
+        // HARDENED vs upstream (hotswap.py:697-706 writes plainly): the
+        // artifact name is a digest of `req_id`, so it is predictable —
+        // a plant in the run dir would otherwise get a controlled-clobber
+        // primitive. No-follow sink keeps the best-effort `let _ =`
+        // semantics (refusal changes no outcome).
+        let _ = write_no_follow(
+            &warmup_dir.join(format!("{}.json", &digest[..16.min(digest.len())])),
             format!(
                 "{}\n",
                 serde_json::to_string_pretty(&artifact).unwrap_or_default()
-            ),
+            )
+            .as_bytes(),
         );
     }
 
