@@ -18,10 +18,13 @@
 //!   tests shrink them instead of sleeping minutes.
 //!   `boot_timeout_override` bypasses the formula for the timeout-path
 //!   test only (the formula itself is a pure, separately tested function).
-//! - `native_environment` (Ascend driver/OPP enrichment, a separate
-//!   upstream module) is NOT ported: `build_env` starts from the caller's
-//!   `base_env` (which upstream takes from `os.environ` via that helper);
-//!   on non-Ascend hosts upstream's enrichment is the identity.
+//! - `native_environment` (Ascend driver/OPP enrichment) IS composed into
+//!   `build_env` — into the base BEFORE the `env_overrides` loop (upstream
+//!   lifecycle.py:80: the engine's `_native_environment` (engine.py:142) is
+//!   the base env; operator overrides win below) — behind the
+//!   [`NativeEnvProbe`](crate::native_env::NativeEnvProbe) seam. On
+//!   non-Ascend hosts upstream's enrichment is the identity (inert by
+//!   construction; nothing is synthesized off-pod).
 //! - CUDA-compat `LD_LIBRARY_PATH` prepend (lifecycle.py:95-100, needs the
 //!   `_find_cuda_compat`/`_cuda_compat_needed` subprocess probes) is
 //!   deferred: nvidia-only, no observable effect on this 0-GPU host.
@@ -62,6 +65,7 @@ use crate::hook_channel::{
     real_hook_channel_for_lifecycle, real_vllm_control_channel_for_lifecycle,
 };
 use crate::launch_cfg::LaunchCfg;
+use crate::native_env::{NativeEnvProbe, NativeEnvRequest, RealNativeEnvProbe, native_environment};
 use crate::ownership::{KillSignal, os_kill, owned_processes, terminate_owned};
 use crate::profiling::{PulseEngine, PulseRecovery};
 use crate::seam::{HttpSeamConfig, SeamError};
@@ -1371,6 +1375,10 @@ pub struct EngineLifecycle {
     /// field exists so tests shrink the sleeps, same convention as
     /// `timing`).
     pub probe_timing: crate::probe_orchestration::ProbeTiming,
+    /// Native-env probe seam for `build_env`'s pre-override enrichment
+    /// (default [`RealNativeEnvProbe`]; tests inject fakes — the pod-gated
+    /// legs stay inert off-pod, nothing is synthesized).
+    native_probe: Box<dyn NativeEnvProbe>,
     // M4 T18 ruling: the `+ Send` bound makes `EngineLifecycle` genuinely
     // `Send` (every other field already is — `ProcHandle` via its
     // `ProcInner: Send` supertrait), so the cli controller's
@@ -1404,8 +1412,18 @@ impl EngineLifecycle {
             server_dirty: false,
             entropy: Box::new(read_random_strict),
             probe_timing: crate::probe_orchestration::ProbeTiming::default(),
+            native_probe: Box::new(RealNativeEnvProbe),
             kill: Box::new(os_kill),
         }
+    }
+
+    /// Replace the native-env probe used by `build_env`'s pre-override
+    /// enrichment (test seam — mirrors [`EngineLifecycle::with_entropy`];
+    /// the production default is [`RealNativeEnvProbe`], whose pod-gated
+    /// legs make the enrichment the identity off-Ascend).
+    pub fn with_native_probe(mut self, probe: Box<dyn NativeEnvProbe>) -> Self {
+        self.native_probe = probe;
+        self
     }
 
     /// Replace the strict entropy reader minting the control-channel
@@ -1711,6 +1729,25 @@ impl EngineLifecycle {
                 .to_owned();
             env_setdefault(&mut env, "NCCL_SOCKET_IFNAME", &ifname);
             env_setdefault(&mut env, "SGLANG_NUMA_BIND_V2", "0");
+        }
+        // Native enrichment BEFORE operator overrides (upstream
+        // lifecycle.py:80 — the engine's `_native_environment`
+        // (engine.py:142) IS the base env; the override loop below wins).
+        // Pod-gated behind the probe seam: off-Ascend `native_environment`
+        // returns its input unchanged, so this is the identity and the
+        // 0-GPU/mock env stays byte-identical.
+        let env_map: BTreeMap<String, String> = env.iter().cloned().collect();
+        let native = native_environment(NativeEnvRequest {
+            environment: &env_map,
+            engine_kind: &s.engine_kind,
+            engine_root: &s.engine_dir,
+            pid1_environment: None,
+            package_roots: None,
+            ascend_present: None,
+            probe: self.native_probe.as_ref(),
+        });
+        for (k, v) in &native {
+            env_set(&mut env, k, v.clone());
         }
         for (ek, ev) in &s.env_overrides {
             if matches!(
