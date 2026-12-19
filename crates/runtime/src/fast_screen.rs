@@ -59,7 +59,9 @@
 //!   and length-capped before composition (upstream composes raw; clean
 //!   inputs are byte-identical). Caps: 400 for the microbench tail (the
 //!   upstream `[-400:]` slice), 240 for probe strings (team
-//!   `GUARDRAIL_SOURCE_CAP` family).
+//!   `GUARDRAIL_SOURCE_CAP` family). `candidate_id` and the AST-precheck
+//!   reason (`rel_path` + raw parser text) get the same treatment at
+//!   `FastScreenResult` construction (F-L1 hardening).
 //! - Seam errors (spawn/IO/probe failures — states upstream reaches only
 //!   as raised exceptions) map to typed [`FastScreenError`] or, inside the
 //!   result-shaped screener, to failure results with a port-labelled
@@ -540,7 +542,11 @@ pub struct FastScreenResult {
 impl FastScreenResult {
     fn new(candidate_id: &str, category: &str, passed: bool) -> Self {
         Self {
-            candidate_id: candidate_id.to_owned(),
+            // HARDENED vs upstream (F-L1): candidate_id rides verbatim
+            // into every result and `to_dict` — sanitize + cap it here,
+            // the single construction point. Upstream passes it raw;
+            // clean inputs are byte-identical.
+            candidate_id: hardened_result_field(candidate_id),
             category: category.to_owned(),
             passed,
             screen_score: 0.0,
@@ -678,7 +684,12 @@ impl FastScreener {
                 let line = syntax_error_line(src, &err);
                 let mut r = FastScreenResult::new(candidate_id, "kernel_op", false);
                 r.stage_failed = "cpu_ast_precheck".to_owned();
-                r.reason = format!("{rel_path}:{line}: {}", err.error);
+                // HARDENED vs upstream (F-L1): rel_path is an
+                // agent-supplied changed_py_sources key and the
+                // rustpython text is raw — sanitize + cap the composed
+                // reason at the construction site. Clean inputs are
+                // byte-identical.
+                r.reason = hardened_result_field(&format!("{rel_path}:{line}: {}", err.error));
                 r.wall_sec = wall();
                 return r;
             }
@@ -901,6 +912,16 @@ fn cap_probe_string(s: String) -> String {
         .into_iter()
         .rev()
         .collect()
+}
+
+/// F-L1 hardening (both sinks at one place): agent/seam-supplied strings
+/// that ride into every result (`candidate_id`) or into a failure reason
+/// (AST-precheck `rel_path` + raw parser text) are ANSI/control-
+/// sanitized and length-capped (tail-preserving, [`PROBE_STRING_CAP`])
+/// before they are stored. Upstream composes raw; clean inputs are
+/// byte-identical.
+fn hardened_result_field(s: &str) -> String {
+    cap_probe_string(sanitize_untrusted_text(s))
 }
 
 // ---------------------------------------------------------------------------

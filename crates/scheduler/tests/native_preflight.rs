@@ -344,7 +344,7 @@ fn check_guard_rejects_non_pure_launch_changes() {
         profile: nvidia_profile(),
     };
     let board = MockBoard {
-        commit: "abc123".to_owned(),
+        commit: "abc1234".to_owned(),
         launch: json!({"tp_size": 8}).as_object().unwrap().clone(),
         ..Default::default()
     };
@@ -407,7 +407,7 @@ fn check_single_stage_happy_path_and_env_hygiene() {
         profile: nvidia_profile(),
     };
     let board = MockBoard {
-        commit: "abc123".to_owned(),
+        commit: "abc1234".to_owned(),
         launch: json!({"tp_size": 8}).as_object().unwrap().clone(),
         ..Default::default()
     };
@@ -426,7 +426,7 @@ fn check_single_stage_happy_path_and_env_hygiene() {
 
     // :91-92 record shape.
     assert_eq!(rec["status"], "valid");
-    assert_eq!(rec["source_commit"], "abc123");
+    assert_eq!(rec["source_commit"], "abc1234");
     assert_eq!(rec["reason"], "");
     let stages = rec["stages"].as_array().unwrap();
     assert_eq!(stages.len(), 1);
@@ -485,7 +485,7 @@ fn check_record_env_captured() {
             profile: nvidia_profile(),
         },
         MockBoard {
-            commit: "c".to_owned(),
+            commit: "c0ffee1".to_owned(),
             launch: Map::new(),
             ..Default::default()
         },
@@ -515,7 +515,7 @@ fn check_invalid_proposal_and_baseline_unavailable() {
         profile: nvidia_profile(),
     };
     let mkb = || MockBoard {
-        commit: "c".to_owned(),
+        commit: "c0ffee1".to_owned(),
         launch: json!({"tp_size": 8}).as_object().unwrap().clone(),
         ..Default::default()
     };
@@ -574,7 +574,7 @@ fn check_invalid_proposal_and_baseline_unavailable() {
         profile: nvidia_profile(),
     };
     let board = MockBoard {
-        commit: "c".to_owned(),
+        commit: "c0ffee1".to_owned(),
         launch: Map::new(),
         drifted: true,
         ..Default::default()
@@ -608,7 +608,7 @@ fn check_decode_host_stage_construction() {
     launch.insert("tp_size".to_owned(), json!(8));
     launch.insert("decode_attention_backend".to_owned(), json!("flashinfer")); // decode-only key
     let board = MockBoard {
-        commit: "c".to_owned(),
+        commit: "c0ffee1".to_owned(),
         launch,
         ..Default::default()
     };
@@ -637,7 +637,7 @@ fn check_snapshot_clone_guard_and_typed_clone_failure() {
     // :39-43 — clone only when .git absent; cloner failure is typed.
     let root = temp_root("clone");
     // Existing snapshot (.git present) => cloner not invoked.
-    let snap = root.join("native_preflight/source/abc");
+    let snap = root.join("native_preflight/source/abc1234");
     std::fs::create_dir_all(snap.join(".git")).unwrap();
     let p = build(
         MockEngine {
@@ -648,7 +648,7 @@ fn check_snapshot_clone_guard_and_typed_clone_failure() {
             profile: nvidia_profile(),
         },
         MockBoard {
-            commit: "abc".to_owned(),
+            commit: "abc1234".to_owned(),
             launch: Map::new(),
             ..Default::default()
         },
@@ -674,7 +674,7 @@ fn check_snapshot_clone_guard_and_typed_clone_failure() {
             profile: nvidia_profile(),
         },
         MockBoard {
-            commit: "zzz".to_owned(),
+            commit: "2eeee01".to_owned(),
             launch: Map::new(),
             ..Default::default()
         },
@@ -707,7 +707,7 @@ fn check_result_cache_hit_skips_child() {
     // canonical rendering (build-invariant) — recomputed here independently:
     // sorted top-level keys config/engine_root/hardware, sorted hardware
     // keys.
-    let engine_root = format!("{}/native_preflight/source/c", root.display());
+    let engine_root = format!("{}/native_preflight/source/c0ffee1", root.display());
     use rsi_governance::contracts::sha256_hex;
     let quoted_root = serde_json::Value::String(engine_root).to_string();
     let mut canonical = String::from("{\"config\":{},\"engine_root\":");
@@ -752,7 +752,7 @@ fn check_result_cache_hit_skips_child() {
             profile: nvidia_profile(),
         },
         MockBoard {
-            commit: "c".to_owned(),
+            commit: "c0ffee1".to_owned(),
             launch: Map::new(),
             ..Default::default()
         },
@@ -792,7 +792,7 @@ fn check_record_file_symlink_refused() {
             profile: nvidia_profile(),
         },
         MockBoard {
-            commit: "c".to_owned(),
+            commit: "c0ffee1".to_owned(),
             launch: Map::new(),
             ..Default::default()
         },
@@ -816,7 +816,7 @@ fn check_stages_file_applied_and_hostile_stages_capped() {
     // :44-45 — orsi_accepted_stage_overrides.json merges into both configs;
     // hostile oversized file is a typed error, never unbounded.
     let root = temp_root("stages");
-    let snap = root.join("native_preflight/source/c");
+    let snap = root.join("native_preflight/source/c0ffee1");
     std::fs::create_dir_all(snap.join(".git")).unwrap();
     // Normal stages file.
     std::fs::write(
@@ -833,7 +833,7 @@ fn check_stages_file_applied_and_hostile_stages_capped() {
             profile: nvidia_profile(),
         },
         MockBoard {
-            commit: "c".to_owned(),
+            commit: "c0ffee1".to_owned(),
             launch: Map::new(),
             ..Default::default()
         },
@@ -854,7 +854,7 @@ fn check_stages_file_applied_and_hostile_stages_capped() {
             profile: nvidia_profile(),
         },
         MockBoard {
-            commit: "c".to_owned(),
+            commit: "c0ffee1".to_owned(),
             launch: Map::new(),
             ..Default::default()
         },
@@ -869,5 +869,54 @@ fn check_stages_file_applied_and_hostile_stages_capped() {
         ),
         "{err:?}"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn check_refuses_non_hex_commit_before_snapshot_paths() {
+    // NP-L1 (hardening, documented deviation): the locked commit shapes
+    // the snapshot path (and, at wiring time, a future git argv) — require
+    // /^[0-9a-f]{7,64}$/ at check() entry with a typed refusal otherwise;
+    // upstream joins/forwards the raw board string.
+    let root = temp_root("hexcommit");
+    for hostile in [
+        "../../../evil", // traversal out of run_dir
+        "../../x",       // traversal within run_dir
+        "-flag",         // option injection at git-wiring time
+        "abc123",        // too short (< 7)
+        "ABCDEF1",       // uppercase hex
+        "deadbeefg",     // non-hex char
+        "",              // empty
+    ] {
+        let p = build(
+            MockEngine {
+                kind: "sglang".to_owned(),
+                decode_host: false,
+                run_dir: root.clone(),
+                engine_dir: root.join("engine"),
+                profile: nvidia_profile(),
+            },
+            MockBoard {
+                commit: hostile.to_owned(),
+                launch: Map::new(),
+                ..Default::default()
+            },
+            MockCloner::default(),
+            MockValidator::new(json!({"status": "valid"}), json!({"status": "valid"})),
+        );
+        let err = p.check(&launch_req(Map::new())).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                rsi_scheduler::native_preflight::NativePreflightError::Clone(_)
+            ),
+            "commit {hostile:?} must be refused, got {err}"
+        );
+    }
+    // Refusal happens BEFORE any directory work: no snapshot tree under
+    // run_dir, and nothing materialized outside it either.
+    assert!(!root.join("native_preflight").exists());
+    let parent = root.parent().unwrap();
+    assert!(!parent.join("evil").exists());
     let _ = std::fs::remove_dir_all(&root);
 }
