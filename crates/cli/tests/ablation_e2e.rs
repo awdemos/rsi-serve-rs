@@ -316,3 +316,110 @@ fn ablation_missing_scenario_and_required_flags() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+// ---------------------------------------------------------------------------
+// M4 write-sites hand-off (task-writesites.md rows 1-2): hostile plants at
+// the two remaining plain-write sinks. Upstream opens both plainly
+// (`run_3way_ablation.py:316-319` `out_p.write_text`, `:185-188`
+// `log_path.open("w")` + Popen stdout/stderr redirect) — a symlink planted
+// at either path must be a typed refusal, never a truncate/write-through
+// into the link target.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ablation_report_write_refuses_planted_symlink() {
+    let dir = TempDir::new("hostile-out");
+    let scenario = unique("fake-scenario");
+    plant_engines(&dir.0, &[&scenario]);
+    let proc_root = dir.0.join("proc");
+    fs::create_dir_all(&proc_root).unwrap();
+    let mode_file = dir.0.join("fake-mode.txt");
+
+    // Victim + symlink planted at the report output path.
+    let victim = dir.0.join("victim.json");
+    fs::write(&victim, b"PRECIOUS").unwrap();
+    let out_json = dir.0.join("report").join("ablation_result.json");
+    fs::create_dir_all(out_json.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&victim, &out_json).unwrap();
+
+    let out = rsi_serve()
+        .current_dir(&dir.0)
+        .args(run_args(&scenario, free_port(), &out_json, &proc_root, &[]))
+        .env("RSI_FAKE_MODE_FILE", &mode_file)
+        .output()
+        .expect("spawn ablation");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "planted symlink must be refused, not written through: {stderr}"
+    );
+    assert!(stderr.contains("path is a symlink"), "{stderr}");
+    // Victim byte-intact; the plant is still a symlink (no write-through,
+    // no silent replacement of the link).
+    assert_eq!(fs::read(&victim).unwrap(), b"PRECIOUS");
+    assert!(
+        fs::symlink_metadata(&out_json)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let _ = fs::remove_file(std::env::temp_dir().join(format!("golden_{scenario}.json")));
+}
+
+#[test]
+fn ablation_server_log_open_refuses_planted_symlink() {
+    let dir = TempDir::new("hostile-log");
+    let scenario = unique("fake-scenario");
+    plant_engines(&dir.0, &[&scenario]);
+    let proc_root = dir.0.join("proc");
+    fs::create_dir_all(&proc_root).unwrap();
+    let mode_file = dir.0.join("fake-mode.txt");
+
+    // The harness resolves the per-mode server log through temp_dir()
+    // (`ablation_{safe}_{mode}.server.log`): point TMPDIR at a controlled
+    // dir and plant a symlink at the FIRST mode's log path. The refusal
+    // must land before any engine spawn.
+    let tmp = dir.0.join("tmp");
+    fs::create_dir_all(&tmp).unwrap();
+    let victim = dir.0.join("victim.log");
+    fs::write(&victim, b"PRECIOUS").unwrap();
+    let log_path = tmp.join(format!("ablation_{scenario}_minimal.server.log"));
+    std::os::unix::fs::symlink(&victim, &log_path).unwrap();
+
+    let out = rsi_serve()
+        .current_dir(&dir.0)
+        .args(run_args(
+            &scenario,
+            free_port(),
+            &dir.0.join("report.json"),
+            &proc_root,
+            &[],
+        ))
+        .env("RSI_FAKE_MODE_FILE", &mode_file)
+        .env("TMPDIR", &tmp)
+        .output()
+        .expect("spawn ablation");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "planted symlink must be refused, not written through: {stderr}"
+    );
+    assert!(stderr.contains("path is a symlink"), "{stderr}");
+    assert!(stderr.contains(log_path.to_str().unwrap()), "{stderr}");
+    // Victim byte-intact; the plant is still a symlink.
+    assert_eq!(fs::read(&victim).unwrap(), b"PRECIOUS");
+    assert!(
+        fs::symlink_metadata(&log_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    // No engine log was written anywhere under the hostile TMPDIR.
+    assert_eq!(
+        fs::read_dir(&tmp).unwrap().count(),
+        1,
+        "only the plant may exist in TMPDIR"
+    );
+}
