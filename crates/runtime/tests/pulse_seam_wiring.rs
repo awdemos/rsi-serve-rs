@@ -566,3 +566,45 @@ fn quality_config_all_absent_is_a_typed_refusal() {
     // The refusal IS the fence: there is no config to hand HttpSeam, so
     // an empty model can never reach a live seam.
 }
+
+#[test]
+fn pulse_engine_hard_total_clamps_a_hung_leg() {
+    // Group-C N5 adapter-side clamp (defense-in-depth): a black-hole
+    // server (accepts, never answers) against the 90s flush leg must
+    // return the fixed typed error within the configured HARD total,
+    // not the leg timeout. The runner-side PulseBudgetPlan remains the
+    // authoritative composition; this proves the adapter never exceeds
+    // the window bound even used standalone.
+    use std::time::Instant;
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let port = listener.local_addr().expect("addr").port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let hold = thread::spawn(move || {
+        let mut conns = Vec::new();
+        while !stop2.load(Ordering::Relaxed) {
+            if let Ok((s, _)) = listener.accept() {
+                // never read, never write — pure black hole
+                conns.push(s);
+            } else {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    });
+    let engine =
+        LifecyclePulseEngine::new(cfg_for(port)).with_hard_total(Duration::from_millis(200));
+    let t0 = Instant::now();
+    let err = engine.flush_cache().expect_err("clamped");
+    let elapsed = t0.elapsed();
+    stop.store(true, Ordering::Relaxed);
+    let _ = hold.join();
+    assert_eq!(err.to_string(), "pulse engine request failed");
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "hung leg outlasted the hard-total clamp: {elapsed:?}"
+    );
+    // And without the clamp the same leg would carry its 90s nominal
+    // timeout — the config field, not the leg pin, is what bounds it.
+    assert_eq!(cfg_for(port).flush_timeout, Duration::from_secs(90));
+}
