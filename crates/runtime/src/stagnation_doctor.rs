@@ -35,9 +35,12 @@
 //!   doctor needs a text prompt + JSON-schema reply, cf. the quality_retest
 //!   `QualityInference` ruling). Scripted fakes pin every branch; the
 //!   production adapter (`workflow_helpers._DeepSeekDoctorAdapter`,
-//!   `chat_json_with_stats` at temperature 0.25) lands with the
-//!   `workflow.rs` adapter seam per PORT_MAP's stagnation_doctor row — this
-//!   module does NOT touch `workflow.rs`.
+//!   `chat_json_with_stats` at temperature 0.25) has landed as
+//!   `rsi_team::doctor_adapter::DeepSeekDoctorAdapter` (M4 gap67, seam-
+//!   preserving: byte-identical plan/prompt vs the scripted fake, hostile
+//!   replies inert); wiring it into `workflow.rs` waits on that module's
+//!   owner per PORT_MAP's stagnation_doctor row — this module does NOT
+//!   touch `workflow.rs`.
 //!
 //! Deviations (documented, none change the decision semantics):
 //! - Upstream's bare `except Exception` around the agent call (`:140-141`)
