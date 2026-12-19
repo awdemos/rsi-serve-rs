@@ -196,19 +196,21 @@ impl PulseRestart for LifecycleRestartLeg {
     }
 }
 
-/// Boot quality-seam config (m4-wiring §6.8 boot-side fix): the runtime's
-/// [`quality_seam_config_for`] leaves `model` EMPTY for vLLM kinds (the
-/// served-model name is boot state the runtime cannot see — an empty model
-/// 400s at the vLLM engine). The boot owner supplies the served name when
-/// known; an empty/unknown name keeps the runtime default (documented
-/// residual, never fabricated).
-#[must_use]
-pub fn quality_seam_config_boot(lifecycle: &EngineLifecycle, served_model: &str) -> HttpSeamConfig {
-    let mut cfg = quality_seam_config_for(lifecycle);
+/// Boot quality-seam config (m4-wiring §6.8 boot-side fix). The runtime's
+/// [`quality_seam_config_for`] resolves the served model from the lifecycle
+/// spec (N3: `served_model_name || model || model_path`, typed refusal when
+/// all absent — an empty model can never reach a live seam); the boot owner
+/// may still OVERRIDE the resolved name with the served name it knows. An
+/// empty/unknown boot input keeps the runtime resolution (never fabricated).
+pub fn quality_seam_config_boot(
+    lifecycle: &EngineLifecycle,
+    served_model: &str,
+) -> std::result::Result<HttpSeamConfig, SeamError> {
+    let mut cfg = quality_seam_config_for(lifecycle)?;
     if !served_model.is_empty() {
         cfg.model = served_model.to_string();
     }
-    cfg
+    Ok(cfg)
 }
 
 /// The group-C boot composition (m4-wiring §7.1) — constructed ONCE after
@@ -249,9 +251,10 @@ pub fn group_c_boot(
             .lock()
             .map_err(|_| "lifecycle state poisoned".to_string())?;
         pulse = LifecyclePulseEngine::from_lifecycle(lc.engine());
-        quality_seam =
-            QualityHttpSeam::from_config(&quality_seam_config_boot(lc.engine(), served_model))
-                .map_err(|e| e.message)?;
+        quality_seam = QualityHttpSeam::from_config(
+            &quality_seam_config_boot(lc.engine(), served_model).map_err(|e| e.message)?,
+        )
+        .map_err(|e| e.message)?;
     }
     let recovery = Arc::new(LifecyclePulseRecovery::new(
         LifecycleRestartLeg::new(lifecycle, hooks),
@@ -766,7 +769,7 @@ mod tests {
         let run_dir = tmp.path().join("run");
         std::fs::create_dir_all(&run_dir).expect("run dir");
         let lc = EngineLifecycle::new(spec("sglang", 31337, &run_dir));
-        let cfg = quality_seam_config_boot(&lc, "served-model-x");
+        let cfg = quality_seam_config_boot(&lc, "served-model-x").expect("spec resolves");
         // §6.8 fix: the served name rides (an empty model 400s at vLLM).
         assert_eq!(cfg.model, "served-model-x");
         // 300s parity (quality_retest.py:133) — not the 120s default.
@@ -777,14 +780,15 @@ mod tests {
         assert!(QualityHttpSeam::from_config(&cfg).is_ok());
         // vLLM kind: same fix applies (the kind the bug bit).
         let lcv = EngineLifecycle::new(spec("vllm", 31338, &run_dir));
-        let cfgv = quality_seam_config_boot(&lcv, "served-v");
+        let cfgv = quality_seam_config_boot(&lcv, "served-v").expect("spec resolves");
         assert_eq!(cfgv.model, "served-v");
         assert_eq!(cfgv.engine_kind, "vllm");
         assert!(QualityHttpSeam::from_config(&cfgv).is_ok());
-        // Unknown served name: runtime default (empty) kept — documented
-        // residual, never fabricated.
-        let cfg2 = quality_seam_config_boot(&lc, "");
-        assert_eq!(cfg2.model, "");
+        // Unknown served name (empty boot input): the RUNTIME resolution
+        // stands (N3 — spec's model_path; the boot layer can no longer
+        // ship an empty model even if the runtime regressed).
+        let cfg2 = quality_seam_config_boot(&lc, "").expect("model_path resolves");
+        assert_eq!(cfg2.model, run_dir.join("model").to_string_lossy());
     }
 
     struct RestartOk;
