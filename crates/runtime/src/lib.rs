@@ -17,6 +17,7 @@ pub mod lifecycle;
 mod measurement;
 pub mod operator_probe;
 mod ownership;
+pub mod probe_orchestration;
 pub mod profiling;
 pub mod quality_retest;
 pub mod retest;
@@ -117,6 +118,11 @@ pub use operator_probe::{
 pub use ownership::{
     KillSignal, TerminationReport, enable_child_subreaper, os_kill, owned_processes,
     reap_zombie_children, terminate_owned,
+};
+pub use probe_orchestration::{
+    MAX_PROBE_ARTIFACT_SCAN, ProbeBranch, ProbeDecodeLeg, ProbeReport, ProbeState, ProbeTiming,
+    orchestrate_operator_probe, orchestrate_operator_probe_with_decode, read_probe_records,
+    validate_probe_id,
 };
 pub use profiling::{
     DeferredPulseRecovery, DeviceHotspot, EngineRelResolver, FastProfileReport, HardwareHotspots,
