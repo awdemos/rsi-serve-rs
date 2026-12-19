@@ -1414,3 +1414,64 @@ fn spawn_role_table_drift_is_typed_not_panic() {
         }
     }
 }
+
+/// Freeze-lock semantics under `static_workflow_lock` — mirrors upstream
+/// `tests/test_engine_taxonomy.py:326-357`
+/// (`test_static_vs_dynamic_workflow_ablation_slot_cap_and_freeze`): the
+/// initial team still spawns under the lock (it is not "online"), while
+/// online spawn and non-forced prune are rejected with the byte-exact
+/// upstream reasons (`orchestration/team.py:409-410, 449-450`), and the
+/// lock message takes precedence over the specialist cap. `force=true`
+/// bypasses the lock (then meets the min floor instead).
+#[test]
+fn manager_static_workflow_lock_freeze_semantics() {
+    let mgr = AgentTeamManager::new(ManagerConfig {
+        min_specialists: 4,
+        max_specialists: 4,
+        static_workflow_lock: true,
+    });
+    // Default topo (no 1P1D, no arch): pd_kv_transport filtered out; 7
+    // eligible specs truncate to the cap of 4, coordinator always joins.
+    mgr.start_initial_team(&TopologyContext::default());
+    let mut ids: Vec<String> = mgr.workers().into_iter().map(|w| w.agent_id).collect();
+    ids.sort();
+    let mut want = vec![
+        "agent_schedule",
+        "agent_spec_graph",
+        "agent_comm_compile",
+        "agent_model_layer",
+        "agent_global_coordinator",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect::<Vec<_>>();
+    want.sort();
+    assert_eq!(
+        ids, want,
+        "initial team must spawn despite the freeze lock"
+    );
+    assert_eq!(mgr.specialist_count(), 4);
+
+    // Online spawn rejected — byte-exact upstream reason, and it wins over
+    // the (also-satisfied) specialist cap, matching upstream gate order.
+    let s = mgr.spawn_agent_online(&spawn_req("kernel_attn", None), "test");
+    assert!(!s.ok);
+    assert_eq!(
+        s.error,
+        "Static workflow mode (`--disable-workflow-evolution`): online agent spawn is disabled"
+    );
+
+    // Non-forced prune rejected — byte-exact upstream reason.
+    let r = mgr.remove_agent_online("agent_model_layer", "test", false);
+    assert!(!r.ok);
+    assert_eq!(
+        r.error,
+        "Static workflow mode (`--disable-workflow-evolution`): online agent pruning is disabled"
+    );
+
+    // force=true bypasses the lock and lands on the min-specialist floor
+    // (4 >= min 4), proving the freeze gate was stepped over.
+    let rf = mgr.remove_agent_online("agent_model_layer", "test", true);
+    assert!(!rf.ok);
+    assert_eq!(rf.error, "Minimum specialist floor (4) reached");
+}
