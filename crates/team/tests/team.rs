@@ -1446,10 +1446,7 @@ fn manager_static_workflow_lock_freeze_semantics() {
     .map(str::to_string)
     .collect::<Vec<_>>();
     want.sort();
-    assert_eq!(
-        ids, want,
-        "initial team must spawn despite the freeze lock"
-    );
+    assert_eq!(ids, want, "initial team must spawn despite the freeze lock");
     assert_eq!(mgr.specialist_count(), 4);
 
     // Online spawn rejected — byte-exact upstream reason, and it wins over

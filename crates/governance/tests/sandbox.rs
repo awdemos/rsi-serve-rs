@@ -523,11 +523,7 @@ fn engine_internal_only_blocks_cli_flags_and_allows_engine_code() {
     let mut cli_req = req_with_role("schedule");
     cli_req.target_scope = "launch::chunked_prefill_size".into();
     cli_req.hypothesis = "Change CLI flag".into();
-    cli_req.launch_updates =
-        Map::from_iter([(
-            "chunked_prefill_size".to_string(),
-            json!(16384),
-        )]);
+    cli_req.launch_updates = Map::from_iter([("chunked_prefill_size".to_string(), json!(16384))]);
     let err = check_engine_internal_fence(true, false, &cli_req)
         .expect_err("engine-internal mode must reject external launch overrides");
     assert!(matches!(err, AclViolation::EngineInternalMode));
@@ -543,10 +539,7 @@ fn engine_internal_only_blocks_cli_flags_and_allows_engine_code() {
 
     // 2. Env overrides are fenced the same way (upstream `req.env_updates`).
     let mut env_req = req_with_role("kernel_norm");
-    env_req.env_updates = Map::from_iter([(
-        "ORSI_EXPERIMENT".to_string(),
-        json!("1"),
-    )]);
+    env_req.env_updates = Map::from_iter([("ORSI_EXPERIMENT".to_string(), json!("1"))]);
     assert!(matches!(
         check_engine_internal_fence(true, false, &env_req),
         Err(AclViolation::EngineInternalMode)
