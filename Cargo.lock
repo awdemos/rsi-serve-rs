@@ -1278,6 +1278,7 @@ dependencies = [
  "rsi-runtime",
  "rsi-scheduler",
  "rsi-team",
+ "rsi-tui",
  "rsi-web",
  "serde",
  "serde_json",

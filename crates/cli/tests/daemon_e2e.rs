@@ -575,8 +575,10 @@ fn tui_once_renders_daemonized_run_board() {
         String::from_utf8_lossy(&tui_out.stderr)
     );
     let frame = String::from_utf8_lossy(&tui_out.stdout);
+    // The rsi-tui kanban frame renders the status uppercased (upstream
+    // gui.py:137 `status_str.upper()`); all other tokens verbatim.
     assert!(
-        frame.contains("stopped_manual"),
+        frame.contains("STOPPED_MANUAL"),
         "frame must carry the board status: {frame}"
     );
     assert!(
@@ -588,7 +590,7 @@ fn tui_once_renders_daemonized_run_board() {
         "frame must carry the stop reason: {frame}"
     );
     assert!(
-        frame.contains("accepted"),
+        frame.contains("Accepted Lossless Optimizations"),
         "frame must carry verdict counts: {frame}"
     );
 
@@ -766,9 +768,13 @@ fn doctor_lock_held_tracks_real_flock_not_existence() {
     );
 }
 
-/// LOW/MED: the TUI frame must never pass terminal-control bytes from
-/// board-sourced strings to the operator's terminal (ANSI screen
-/// reprogramming / OSC-52 clipboard injection via a hostile run dir).
+/// LOW/MED: the TUI frame must never pass terminal-control bytes FROM
+/// BOARD DATA to the operator's terminal (ANSI screen reprogramming /
+/// OSC-52 clipboard injection via a hostile run dir). The kanban
+/// renderer emits its own fixed palette ESCs (upstream `gui.py:120-122`),
+/// so the contract is palette-only: every ESC in the frame must be one of
+/// the renderer's SGR codes, and no non-ESC control byte (BEL/NUL/CR) may
+/// survive from the board.
 #[test]
 fn tui_sanitizes_control_chars_from_hostile_board() {
     let tmp = TempDir::new("tui-sanitize");
@@ -793,22 +799,53 @@ fn tui_sanitizes_control_chars_from_hostile_board() {
         .output()
         .expect("spawn tui");
     assert!(out.status.success(), "tui must exit 0");
-    assert!(
-        !out.stdout.contains(&0x1b),
-        "ESC from board data must not reach the terminal"
-    );
-    assert!(
-        !out.stdout.contains(&0x07),
-        "BEL from board data must not reach the terminal"
-    );
+    // Every ESC must be a palette SGR the renderer itself emitted —
+    // nothing board-sourced may introduce an escape or a non-SGR CSI.
+    let mut rest = out.stdout.as_slice();
+    let mut esc_count = 0;
+    while let Some(i) = rest.iter().position(|&b| b == 0x1b) {
+        esc_count += 1;
+        let after = &rest[i + 1..];
+        let j = after.iter().position(|&b| b == b'm').unwrap_or_else(|| {
+            panic!("ESC from board data reached the terminal without an SGR terminator")
+        });
+        assert_eq!(
+            after.first(),
+            Some(&b'['),
+            "hostile ESC without CSI introducer"
+        );
+        let code = String::from_utf8_lossy(&after[1..j]).into_owned();
+        assert!(
+            matches!(
+                code.as_str(),
+                "" | "0" | "1" | "2" | "31" | "32" | "33" | "36"
+            ),
+            "non-palette SGR in frame: {code:?}"
+        );
+        rest = &after[j + 1..];
+    }
+    assert!(esc_count > 0, "renderer must still emit its palette");
+    for &b in &out.stdout {
+        assert!(
+            !b.is_ascii_control() || b == b'\n' || b == 0x1b,
+            "board control byte U+{b:04X} reached the terminal"
+        );
+    }
     let text = String::from_utf8_lossy(&out.stdout);
+    // The kanban status cell is uppercased (upstream gui.py:137); the
+    // sanitized plant must survive verbatim inside it.
     assert!(
-        text.contains("ok]52;c;PLANTER"),
+        text.contains("OK]52;C;PLANTER"),
         "sanitized literal must survive: {text}"
     );
+    // Model field: NUL stripped from "m\0odel"; the topology folds to
+    // `0x <gpu_name>` and the ESC plant in gpu_name is stripped to the
+    // inert literal `[H` (palette-only ESCs proved above — a real CSI
+    // plant would have failed that check). The renderer's own BOLD/RESET
+    // wraps the model name, so match the topology cell, not the label.
     assert!(
-        text.contains("model    : model on g"),
-        "NUL/ESC must be stripped from model fields: {text}"
+        text.contains("(0x g[H)"),
+        "NUL/ESC must be stripped from the model field: {text}"
     );
 }
 
