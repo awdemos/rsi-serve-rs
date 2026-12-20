@@ -41,6 +41,10 @@ use rsi_governance::{
 };
 use rsi_llm::{LlmClient, LlmError};
 use rsi_runtime::golden::PackAnchorStrength;
+use rsi_runtime::investigator::{
+    InvestigateRequest, InvestigationBudget, InvestigationToolbox, InvestigatorBackend,
+    InvestigatorError, RealSteadyClock, TaskNotesManager,
+};
 use rsi_scheduler::CentralScheduler;
 use serde_json::{Map, Value, json};
 
@@ -97,12 +101,16 @@ pub struct RoundOutcome {
     pub verdict: Option<rsi_governance::AttemptRecord>,
 }
 
-/// Runner failure modes (LLM seam, verdict channel, artifact IO).
+/// Runner failure modes (LLM seam, verdict channel, artifact IO, nested
+/// investigate loop).
 #[derive(Debug)]
 pub enum WorkflowError {
     Llm(LlmError),
     VerdictChannelClosed,
     Io(std::io::Error),
+    /// Step-2 nested investigate failure (rsi-runtime `InvestigatorError` —
+    /// the loop ran, a seam underneath it failed).
+    Investigate(InvestigatorError),
 }
 
 impl std::fmt::Display for WorkflowError {
@@ -116,6 +124,7 @@ impl std::fmt::Display for WorkflowError {
                 )
             }
             WorkflowError::Io(e) => write!(f, "{e}"),
+            WorkflowError::Investigate(e) => write!(f, "nested investigate failed: {e}"),
         }
     }
 }
@@ -220,6 +229,8 @@ pub struct ParallelNestedWorkflowRunner<L: LlmClient> {
     hot_plugged: bool,
     explicit_files: Vec<String>,
     gate_anchor: Option<GateAnchor>,
+    investigator: Option<Arc<dyn InvestigatorBackend + Send + Sync>>,
+    inv_clock: Option<Arc<dyn rsi_runtime::investigator::SteadyClock>>,
     round: Mutex<u64>,
     digest_cache: Mutex<Option<(String, TargetDigest)>>,
     last_feedback: Mutex<String>,
@@ -240,10 +251,30 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
             hot_plugged: cfg.hot_plugged,
             explicit_files: cfg.explicit_files,
             gate_anchor: cfg.gate_anchor,
+            investigator: None,
+            inv_clock: None,
             round: Mutex::new(0),
             digest_cache: Mutex::new(None),
             last_feedback: Mutex::new(String::new()),
         }
+    }
+
+    /// Opt-in step-2 nested investigate wiring (M5 §6.3-3): the bounded
+    /// ReAct investigator ([`rsi_runtime::investigator::InvestigatorBackend`],
+    /// normally a [`rsi_runtime::investigator::NativeReActInvestigator`])
+    /// plus its clock (`None` = the real monotonic clock). Without this
+    /// the round keeps the pre-M5 step-2 shape and the `inv_*` budgets
+    /// stay inert; the scripted fakes are test-only per the repo
+    /// convention (AGENTS.md M2-B: scripted fakes are test-only).
+    #[must_use]
+    pub fn with_investigator(
+        mut self,
+        investigator: Arc<dyn InvestigatorBackend + Send + Sync>,
+        clock: Option<Arc<dyn rsi_runtime::investigator::SteadyClock>>,
+    ) -> Self {
+        self.investigator = Some(investigator);
+        self.inv_clock = clock;
+        self
     }
 
     /// Upstream `last_feedback` (the step-6 telemetry string fed back into
@@ -310,7 +341,12 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
 
         // -- Step 2-3/6: workflow config + proposal ---------------------------
         let wf = self.workflow_config(&snap);
-        let imp_out = self.propose(&wf, &snap, &seeds, r_dir).await?;
+        let inv_report = self
+            .investigate_round(&wf, &snap, &seeds, round, r_dir)
+            .await?;
+        let imp_out = self
+            .propose(&wf, &snap, &seeds, r_dir, inv_report.as_ref())
+            .await?;
 
         // M4 T19: upstream parses against `dict(self.board.current_launch)`
         // (nested_workflow.py:183) so no-op launch overrides are detected —
@@ -737,6 +773,120 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
         )
     }
 
+    /// Step-2 nested investigate (M5 §6.3-3 — upstream
+    /// `nested_workflow.py:563-642`): run the wired
+    /// [`InvestigatorBackend`] under the `inv_*` budgets and write the
+    /// round's `investigation/investigation_report.json` (the loop itself
+    /// owns the artifact). Returns `None` when no investigator is wired —
+    /// the round keeps the pre-M5 step-2 shape and the budgets stay inert.
+    ///
+    /// The budget construction mirrors upstream: `soft_steps`/`hard_steps`
+    /// come from the workflow config (evolver or runner fallback) and
+    /// [`InvestigationBudget::new`] applies the `__post_init__` clamps.
+    /// The loop runs inline on the round's task: `InvestigatorBackend` is
+    /// deliberately not `Send` (a backend may hold thread-local LLM state),
+    /// and upstream blocks the specialist worker thread for the whole
+    /// investigate call anyway — the synchronous artifact writes elsewhere
+    /// in this round (`write_json`) follow the same shape.
+    async fn investigate_round(
+        &self,
+        wf: &AgentWorkflowConfig,
+        snap: &rsi_board::SharedBoard,
+        seeds: &[String],
+        round: u64,
+        r_dir: &Path,
+    ) -> Result<Option<Value>, WorkflowError> {
+        let Some(inv) = self.investigator.as_ref() else {
+            return Ok(None);
+        };
+        let budget = InvestigationBudget::new(
+            wf.inv_soft_steps.try_into().unwrap_or(u32::MAX),
+            wf.inv_soft_sec,
+            wf.inv_hard_steps.try_into().unwrap_or(u32::MAX),
+            wf.inv_hard_sec,
+        );
+        let context = self.build_investigate_context(wf, snap, seeds);
+        let out_dir = r_dir.join("investigate");
+        // The runtime notes manager owns the round's note mutations
+        // (open clues from the decision). It is opened fresh per round
+        // over the run root (the same persistent artifact the team sink
+        // writes, so clues survive reloads); the team-side
+        // [`ThreadSafeTaskNotes`] stays the in-memory cross-round journal
+        // sink every prompt and step 6 renders — the clues below are
+        // forwarded into it right after the loop.
+        let notes_root = self.board.run_dir();
+        let mut notes = TaskNotesManager::open(&notes_root).map_err(WorkflowError::Investigate)?;
+        let toolbox =
+            InvestigationToolbox::new(&self.engine_dir, context.clone(), None, BTreeMap::new())
+                .map_err(WorkflowError::Investigate)?;
+        let real = RealSteadyClock;
+        let clock_ref: &dyn rsi_runtime::investigator::SteadyClock = match &self.inv_clock {
+            Some(c) => c.as_ref(),
+            None => &real,
+        };
+        let report = inv
+            .investigate(
+                InvestigateRequest {
+                    round_num: round.try_into().unwrap_or(i64::MAX),
+                    toolbox: &toolbox,
+                    task_notes: &mut notes,
+                    context: &context,
+                    budget: &budget,
+                    out_dir: &out_dir,
+                },
+                clock_ref,
+            )
+            .map_err(WorkflowError::Investigate)?;
+        // Upstream shares ONE task-notes manager between the investigate
+        // loop and the round outcome (nested_workflow.py:636 hands
+        // `self.task_notes` to `investigate`); the port split them into
+        // two classes (rsi-runtime `TaskNotesManager` vs the team-side
+        // [`ThreadSafeTaskNotes`], the cross-round sink every prompt and
+        // step 6 renders). Forward the loop's open clues into the team
+        // sink so they survive the round instead of dying with the
+        // runtime manager's per-round file write. Merge semantics mirror
+        // the runtime manager (dedupe + cap 12, oldest dropped).
+        if let Some(clues) = report
+            .get("decision")
+            .and_then(|d| d.get("open_clues"))
+            .and_then(Value::as_array)
+        {
+            let mut merged: Vec<String> = self
+                .task_notes
+                .to_dict()
+                .get("open_clues")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for c in clues.iter().filter_map(|v| v.as_str()) {
+                let c = c.trim();
+                if !c.is_empty() && !merged.iter().any(|x| x == c) {
+                    merged.push(c.to_string());
+                }
+            }
+            merged.truncate(12);
+            self.task_notes.update_open_clues(merged);
+        }
+        Ok(Some(report))
+    }
+
+    /// Step-2 investigate context (upstream `runtime_overview` subset,
+    /// `nested_workflow.py:509-552`): the same overview the analyze/fused
+    /// prompts render, so the ReAct loop and the proposal share one
+    /// evidence view.
+    fn build_investigate_context(
+        &self,
+        wf: &AgentWorkflowConfig,
+        snap: &rsi_board::SharedBoard,
+        seeds: &[String],
+    ) -> Value {
+        self.overview_json(wf, snap, seeds)
+    }
+
     /// Steps 2-3: analyze (standard) or fused synthesize (turbo), writing the
     /// round's evidence artifacts. Returns the implement-stage output.
     async fn propose(
@@ -745,6 +895,7 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
         snap: &rsi_board::SharedBoard,
         seeds: &[String],
         r_dir: &Path,
+        inv_report: Option<&Value>,
     ) -> Result<Value, WorkflowError> {
         if wf.fuse_analyze_implement {
             self.board.update_agent_status(
@@ -757,7 +908,7 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
                 None,
                 Some(self.hot_plugged),
             )?;
-            let user = self.build_fused_user(wf, snap, seeds);
+            let user = self.build_fused_user(wf, snap, seeds, inv_report);
             let out = self
                 .llm
                 .chat_json(&self.implement_system(), &user, wf.impl_temperature)
@@ -789,7 +940,7 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
              Output a single JSON object only.",
             self.agent_id, self.role
         );
-        let analyze_user = self.build_analyze_user(wf, snap, seeds);
+        let analyze_user = self.build_analyze_user(wf, snap, seeds, inv_report);
         let analyze_out = self
             .llm
             .chat_json(&analyze_sys, &analyze_user, ANALYZE_TEMPERATURE)
@@ -899,10 +1050,10 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
     /// block mirror upstream `fused_user` (nested_workflow.py:714-737):
     /// guardrails → (investigation decision) → task notes (6-item window,
     /// :719) → runtime context → instruction block (:724-732). M4 T15
-    /// (§6.3-6) closed the instruction-block gap; two upstream sections
-    /// stay deferred until their producers land (T15 report):
-    /// `## Investigation Decision` (:718, needs the step-2 investigate
-    /// loop — T14's `NativeReActInvestigator` wiring point) and
+    /// (§6.3-6) closed the instruction-block gap; the `## Investigation
+    /// Decision` section (:718) now lands from the step-2 investigate loop
+    /// (M5 §6.3-3 wiring; `inv_report` is `None` when no investigator is
+    /// wired). Still deferred until their producers land (T15 report):
     /// `## Exact Verbatim Current Source Windows` (:721-722, needs the
     /// unported `workflow_helpers.inspect_source_spans`). The conditional
     /// 1P1D/coordinator hints (:728) follow the same fleet-layer wiring.
@@ -913,6 +1064,7 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
         wf: &AgentWorkflowConfig,
         snap: &rsi_board::SharedBoard,
         seeds: &[String],
+        inv_report: Option<&Value>,
     ) -> String {
         let mut s = String::new();
         s.push_str(&format!(
@@ -921,6 +1073,7 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
         ));
         s.push_str(&self.guardrail_section(wf));
         s.push('\n');
+        push_investigation_decision(&mut s, inv_report);
         s.push_str(&self.notes_section(6));
         s.push('\n');
         s.push_str("## Runtime & Profiler Context\n```json\n");
@@ -948,11 +1101,13 @@ impl<L: LlmClient + 'static> ParallelNestedWorkflowRunner<L> {
         wf: &AgentWorkflowConfig,
         snap: &rsi_board::SharedBoard,
         seeds: &[String],
+        inv_report: Option<&Value>,
     ) -> String {
         let mut s = String::new();
         s.push_str("## Workflow Step 2/6: Analyze (Coarse-to-Fine)\n");
         s.push_str(&self.guardrail_section(wf));
         s.push('\n');
+        push_investigation_decision(&mut s, inv_report);
         s.push_str(&self.notes_section(8));
         s.push('\n');
         s.push_str("## Runtime & Profiler Context\n```json\n");
@@ -1231,6 +1386,21 @@ fn write_json(path: &Path, value: &Value) -> Result<(), WorkflowError> {
     }
     std::fs::write(path, serde_json::to_vec_pretty(value)?)?;
     Ok(())
+}
+
+/// Render the upstream `## Investigation Decision` prompt section
+/// (`nested_workflow.py:718` fused / step-2B analyze variant) from the
+/// step-2 investigate report. `None` (no investigator wired) renders
+/// nothing — the pre-M5 prompt shape. The decision object rides verbatim
+/// (the loop already sanitized its leaves at report assembly).
+fn push_investigation_decision(s: &mut String, inv_report: Option<&Value>) {
+    let Some(report) = inv_report else {
+        return;
+    };
+    let decision = report.get("decision").cloned().unwrap_or(Value::Null);
+    s.push_str("## Investigation Decision\n```json\n");
+    s.push_str(&serde_json::to_string_pretty(&decision).unwrap_or_default());
+    s.push_str("\n```\n\n");
 }
 
 /// Upstream truthy content check: any edit, launch/env override, or native
