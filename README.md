@@ -123,8 +123,8 @@ is correct everywhere.
   control arm (`c1d2e38`, merge `073099a`), §6.3-5/6 hotspot fallback chains +
   fused-synth parity (T15 `c661fb6`, merge `cebba6b`).
 - **Kanban TUI** — `gui.py` frame port into `rsi-tui` (`24cf315`): pure model + ANSI
-  renderer + EN/ZH i18n, byte-parity golden frames. CLI `tui` kanban render wiring is
-  not on main yet (unruled).
+  renderer + EN/ZH i18n, byte-parity golden frames. CLI `tui` render wiring LANDED
+  M5 (`82b69b41`): kanban frames, live `l`/`L` language toggle, `--lang en|zh`.
 - **LLM audit + pulse/quality real** — `AuditorLlm` client (`2d16ba0`) wired into
   `evolve --llm-audit` (`b8fba19`); profiling pulse + `QualityHttpSeam` landed
   (`bd20278`) with live boot wiring (group C `4af3c15`, merge `baa7c6f`).
@@ -206,7 +206,7 @@ now points at the Rust subcommand — PORT_MAP §6.2-5 resolved.)
 | `rsi-team` | ✅ M1 + M4 — specialist fleet + autoscaler + 6-step nested workflow runner (T5–T6; 42 golden prompts byte-equal); M4 adds T15 hotspot fallback chains + fused-synth parity (`c661fb6`) |
 | `rsi-evolution` | ✅ M3 — `kb` experience store (JSONL + byte-exact context render, injection-contained) + `outer` loop (Pareto gate, monotonic rollback, KB-fed audit); 57 tests |
 | `rsi-web` | ✅ M3 + M4 — loopback-only axum observatory: token auth + origin gate, board JSON API, vendored template + hash-only CSP; M4 adds collector snapshot parity + Basic-auth (`94253f6`); CLI `web` wiring e2e (`a6c52cd`) |
-| `rsi-tui` | ✅ M4 (`24cf315`) — kanban port of `gui.py` (pure model + renderer + EN/ZH i18n; byte-parity goldens); CLI `tui` render wiring not on main yet |
+| `rsi-tui` | ✅ M4 (`24cf315`) — kanban port of `gui.py` (pure model + renderer + EN/ZH i18n; byte-parity goldens); CLI `tui` render wiring landed M5 (`82b69b41`) |
 
 ## Repository layout
 
