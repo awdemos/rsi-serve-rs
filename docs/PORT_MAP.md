@@ -61,7 +61,7 @@ left out of `m1-inner-loop` per the Task 7 brief.
 | `retest.py` | `rsi-runtime::retest` | **M2-B done** | Cold-start AB/BA replay (T6 `2420ade`, 17 tests); ledger cross-check (5% default) = port choice |
 | `run.py` | `rsi-serve` (cli) | **M2 done** | Offline `start --mock-engine --rounds N` lifecycle done M1 (T6, `crates/cli/src/commands/start.rs`); daemonize (setsid re-exec + `daemon.pid`/`daemon.log` + accelerator flock), `stop`, signals, `tui` attach done T10 `0095047` (5 daemon_e2e tests, 465 workspace; **reviewed — approve**; F1–F5 + CF1 lease carry-forward closed by M2-B T3 `031cc77`); live-engine start path landed M3 (`e87c3dc`: bare `start` = fail-closed preflight in upstream order → workspace → boot → generation-bound hook channel → `HttpSeam` → anchored golden gate → baseline → real-LLM rounds; needs `--model` + `--reference-pack` + a serving engine — GPU-pod-only in practice); `doctor`/`demo` carved out in M0 |
 | `scheduler_and_agents.py` | — | dissolved | Backward-compat facade → direct `rsi-scheduler`/`rsi-llm`/`rsi-team` paths |
-| `sglang_hot_hook.py` | — | stays Python | **Not vendored — no `py-hooks/` dir exists** (`git ls-files` at `59f6876`: zero hits, tracked or untracked; §9 ruling); referenced in place from the read-only upstream, runs inside SGLang workers. Rust side: `HookChannel` trait seam + scripted impl T7 `f77c25d`; real nonce-file/HTTP wire impl landed M2-B T5 `006737e` (loopback-proven); 1P1D prefill/decode fan-out + vLLM `_vllm_control` channel landed M3 (`fa3a29c`) behind the `HookPeerTransport` seam — SSH legs typed-not-available pending live wiring (§6.6) |
+| `sglang_hot_hook.py` | — | stays Python | **Not vendored — no `py-hooks/` dir exists** (`git ls-files` at `59f6876`: zero hits, tracked or untracked; §9 ruling); referenced in place from the read-only upstream, runs inside SGLang workers. Rust side: `HookChannel` trait seam + scripted impl T7 `f77c25d`; real nonce-file/HTTP wire impl landed M2-B T5 `006737e` (loopback-proven); 1P1D prefill/decode fan-out + vLLM `_vllm_control` channel landed M3 (`fa3a29c`) behind the `HookPeerTransport` seam — real `SshTransport` landed M4 (`98714774`; `hook_channel.rs:1603`), boot-wired `4ab235ce` (`REDSRSI_PEER_TRANSPORT=ssh`, `bootwire.rs:150`) — see §6.6-2 |
 | `skills_kb.py` | `rsi-evolution::kb` | **M3 done** | Hardware-scoped experience store (T4 `f6a45ad`: JSONL ledger mirrored — upstream is `scenario_experience.jsonl`, **not** Markdown, deviation recorded; `build_role_context` byte-exact vs frozen-clock goldens; contained joins, O_EXCL atomic writes, 1 MiB/entry · 64 MiB/store · 64 KiB/field · 4096-entry caps) + prompt-injection containment (T5 `0f3382a`: sanitize-before-persist on team rules — stricter C1 fold, provenance `kind`+`ts`+`scenario_id` no fabricated generation, 4096-char context cap, re-sanitized read side) |
 | `source_control.py` | `rsi-runtime::workspace` | **M2 done** | Clone-independent snapshots (`git -c core.hooksPath= clone --no-local`), auto-bootstrap, clean-ref derivation (T8 `44fe907`, 45 tests) |
 | `stagnation_doctor.py` | `rsi-runtime::stagnation_doctor` | **M4 done (T13) + seam-deferred (production adapter)** | LLM stagnation diagnosis on no-gain rounds (`d95ae6c`, merge `504b14a`; 11 tests): last-6-rounds drift rule + byte-exact prompt behind `DiagnosisSeam` + heuristic agent. Row drift fixed (§9): old target `rsi-team` wrong. The production adapter is upstream `workflow_helpers._DeepSeekDoctorAdapter` — ported as the `rsi-team::doctor_adapter` seam (gap #6, `11b27624`) |
@@ -304,16 +304,20 @@ Open items carried to M3+ — **M3 status (2026-12-17, branch `m3`; §6.6)**:
 4. **gzip trace decode** — **CLOSED (M3 `21cb8c6`, flate2 — approved manifest
    exception)**.
 5. **`QualityInference` HttpSeam adapter** — **CLOSED (M4 `bd20278`)**: `QualityHttpSeam` landed (§6.6-8).
-6. **Engine-side probe orchestration** — **STILL OPEN** (`lifecycle.py:178-220` hook
-   dispatch, artifact wait, `recovery_required` → `_server_dirty`).
+6. **Engine-side probe orchestration** — **CLOSED (M4 T10, merge `fcf4c75e`; impl
+   `930fd127`)**: `crates/runtime/src/probe_orchestration.rs` (417 ln + 1121 ln tests)
+   ports `lifecycle.py:178-220` (hook dispatch, artifact wait, `recovery_required` →
+   server dirty); wired at the lifecycle entry point (`lifecycle.rs:1578`
+   `orchestrate_operator_probe`).
 7. **Retest ledger 5% tolerance** — **CLOSED (M3 `f9c8fee`)**: upstream has no ledger
    check (`summarize` never reads the board) → kept as a port-added guard, re-ruled:
    5% default documented as a port-level choice, configurable, provenance stamped into
    `status.json` `ledger_check`.
 
-Other tracked carryovers — **M4 status**: 1P1D SSH-staged nonce fan-out — **logic
-CLOSED (M3 `fa3a29c`)** behind `HookPeerTransport`, but `SshTransport` is
-typed-not-available (live wiring open, §6.6); vLLM `_vllm_control` channel — **logic
+Other tracked carryovers — **M4 status**: 1P1D SSH-staged nonce fan-out — **CLOSED
+(M4 T5 `98714774`, merge `fcf4c75e`)**: real `SshTransport` landed behind
+`HookPeerTransport` (logic `fa3a29c` M3) and boot-wired `4ab235ce` (§6.6-2); vLLM
+`_vllm_control` channel — **logic
 CLOSED (M3 `fa3a29c`)**, boot wiring **CLOSED (M4 T6 `ed3dbd4`)** (§6.6-3);
 `workload_observation.py` — **CLOSED (M4 T12 `340f9fb`)**; `current_launch_map`
 tp_size projection — **CLOSED (M4 T19/T20 `445d01c`)**.
@@ -354,14 +358,17 @@ Open items after M3 (honest list; M4 closures folded in at `59f6876`):
 
 1. **Out-of-band anchor root is the boot cwd** — **CLOSED/HARDENED (M4 `63206e7`)**:
    `REDSRSI_ANCHOR_DIR` override (absolute, no `..`, typed refusals) + symlink-resistant
-   anchor resolution + loud `BootCwdImplicit` labelling (7 hostile tests). Remaining
-   sub-items: boot still calls `repo_anchor_dir` directly (`live.rs:852`) — the override
-   is inert until that call site switches — plus operator guidance for a trusted root.
-2. **`SshTransport` typed-not-available** — 1P1D fan-out logic is real and loopback-
-   proven, but the SSH legs need live wiring (`fa3a29c`; `workspace.rs` deferred-seam
-   precedent). Sequential legs are documented vs upstream's concurrent futures
-   (transaction-equivalent via fan-out `revert`; a decode-side effect after prefill
-   failure is impossible here).
+   anchor resolution + loud `BootCwdImplicit` labelling (7 hostile tests). Boot call-site
+   sub-item **CLOSED (M4 `4ab235ce`)**: `live.rs` boot now resolves through
+   `resolve_boot_anchor` → `resolve_anchor_dir_with` (`bootwire.rs:68`), so the override
+   is live. Remaining: operator guidance for a trusted root.
+2. **`SshTransport` typed-not-available** — **CLOSED (M4 T5 `98714774`, merge
+   `fcf4c75e`)**: real `SshTransport` (`hook_channel.rs:1603` — ControlMaster legs, strict
+   host-key verification, argv-vector construction, sanitized failures) boot-wired
+   `4ab235ce` (`bootwire.rs:150`, `REDSRSI_PEER_TRANSPORT=ssh`). 1P1D fan-out logic real
+   and loopback-proven (`fa3a29c`). Sequential legs are documented vs upstream's concurrent
+   futures (transaction-equivalent via fan-out `revert`; a decode-side effect after
+   prefill failure is impossible here).
 3. **`real_vllm_control_channel_for_lifecycle` wiring** — **CLOSED (M4 T6 `ed3dbd4`)**:
    `start_inner` builds its own `VllmControlChannel` from the per-generation bearer,
    fail-closed (sglang byte-unchanged).
@@ -375,9 +382,11 @@ Open items after M3 (honest list; M4 closures folded in at `59f6876`):
    `collector.rs` projects the typed board into the upstream snapshot shape (differential
    parity vs CPython ground truth, fail-closed per-cluster drops) and 401s now carry
    `WWW-Authenticate: Basic` so the pinned template's credential-less fetch can auth.
-7. **Engine-side probe orchestration** — `lifecycle.py:178-220` hook dispatch,
-   `operator_probe_<id>.*.json` artifact wait, `recovery_required` → `_server_dirty`
-   (§6.5 item 6, unchanged).
+7. **Engine-side probe orchestration** — **CLOSED (M4 T10, merge `fcf4c75e`; impl
+   `930fd127`)**: `crates/runtime/src/probe_orchestration.rs` (417 ln + 1121 ln tests)
+   covers `lifecycle.py:178-220` hook dispatch, `operator_probe_<id>.*.json` artifact
+   wait, `recovery_required` → server dirty; wired at `lifecycle.rs:1578`
+   (§6.5 item 6).
 8. **`QualityInference` HttpSeam adapter** — **CLOSED (M4 `bd20278`)**:
    `QualityHttpSeam` (`ignore_eos=false` + `finish_reason` extraction over the validated
    seam; §6.5 item 5).
@@ -387,8 +396,8 @@ Open items after M3 (honest list; M4 closures folded in at `59f6876`):
 10. **`workload_observation.py` + nested-workflow §6.3-3/5/6** — **CLOSED (M4)**:
     `340f9fb` (T12), `9bad38d` (T14 investigator port), `c661fb6` (T15 §6.3-5/6).
     Remaining: nested step-2 wiring (`workflow.rs` call site) — unruled.
-11. **1P1D sequential-vs-concurrent-legs note** — see item 2; keep visible until a
-    live multi-host pod can exercise it.
+11. **1P1D sequential-vs-concurrent-legs note** — transport now real (item 2); keep the
+    note visible until a live multi-host pod can exercise it.
 12. Minor/unplanned residue: `accepted_ledger` untrusted-input treatment — **CLOSED
     (M4 T19/T20 `445d01c`)**; `current_launch_map` tp_size projection — **CLOSED
     (`445d01c`)**; `SendLifecycle` `unsafe impl Send` adversarial review — open
