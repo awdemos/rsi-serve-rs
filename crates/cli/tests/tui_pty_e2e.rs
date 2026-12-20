@@ -3,8 +3,8 @@
 //! Upstream gui.py:345-355: `q`/`Q`/ctrl-C print the detached line and
 //! exit 0 (`_poll_keypress` needs cbreak stdin, so a pipe is not enough —
 //! `script(1)` provides the pty). Upstream has no arrow-key handling;
-//! `l`/`L` is the language toggle (a documented no-op stub in this port —
-//! no i18n layer yet). Skips cleanly when `script` is unavailable.
+//! `l`/`L` is the live EN/中文 language toggle (the `rsi-tui` i18n layer
+//! via `render_kanban_frame`). Skips cleanly when `script` is unavailable.
 
 use std::fs;
 use std::io::Write;
@@ -46,6 +46,58 @@ fn script_available() -> bool {
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+#[test]
+fn tui_loop_toggles_language_on_l_and_detaches_on_q() {
+    if !script_available() {
+        eprintln!("skip: script(1) unavailable — key loop covered by unit tests");
+        return;
+    }
+    let tmp = TempDir::new("toggle");
+    // A finalized board + runs/latest via the demo writer.
+    let demo = rsi_serve()
+        .args(["demo", "--once"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("spawn demo");
+    assert!(demo.status.success(), "demo must seed the board");
+
+    let bin = env!("CARGO_BIN_EXE_rsi-serve");
+    let mut child = Command::new("script")
+        .args(["-qec", &format!("{bin} tui --interval 0.2"), "/dev/null"])
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn script");
+    // Let the loop boot and render at least one EN frame, then toggle
+    // with `l`. `script(1)` does not propagate stdin EOF into the pty, so
+    // the loop must be detached with `q` (same contract as the detach
+    // test) — the frame captured after the toggle proves the flip.
+    std::thread::sleep(Duration::from_millis(1200));
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    stdin.write_all(b"l").expect("write toggle key");
+    // Give the loop a few ticks to render the toggled (中文) frame.
+    std::thread::sleep(Duration::from_millis(800));
+    stdin.write_all(b"q").expect("write detach key");
+    drop(stdin);
+    let out = child.wait_with_output().expect("wait script");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "tui must exit 0 after toggle+detach (script exit {:?}): {text}",
+        out.status.code()
+    );
+    assert!(
+        text.contains("Detached rsi-serve Terminal TUI."),
+        "detach line must print after the toggle: {text}"
+    );
+    assert!(
+        text.contains("[中文]"),
+        "`l` must toggle the rendered frame to Chinese (rsi-tui i18n): {text}"
+    );
 }
 
 /// Boot `rsi-serve tui` under `script` (a pty), let it render, send one
@@ -98,7 +150,7 @@ fn tui_loop_detaches_on_q_and_ctrl_c() {
              stdin EOF): {text}"
         );
         assert!(
-            text.contains("status"),
+            text.contains("Status"),
             "the loop must have rendered frames before the key: {text}"
         );
     }

@@ -14,12 +14,13 @@ use std::io::{self, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use clap::Args;
 use rsi_board::{SharedBoard, read_board};
 use rsi_runtime::{KillSignal, accelerator_lock_path, os_kill};
+use rsi_tui::{KeyAction, Lang, key_action, normalize_lang, render_kanban_frame};
 
 pub mod ablation;
 pub mod add_agent;
@@ -593,6 +594,11 @@ pub struct TuiArgs {
     /// Refresh interval in seconds (upstream default 1.2)
     #[arg(long, default_value_t = 1.2)]
     pub interval: f64,
+
+    /// Display language: 'en' (default) or 'zh' (upstream gui.py
+    /// `--lang`; `[L]` toggles live in loop mode)
+    #[arg(long, value_parser = ["en", "zh"], default_value = "en")]
+    pub lang: String,
 }
 
 pub fn tui(args: TuiArgs) -> ExitCode {
@@ -681,25 +687,6 @@ pub(crate) fn link_latest_run(runs_root: &Path, run_dir: &Path) {
             let _ = std::fs::remove_file(&link);
         }
         let _ = std::os::unix::fs::symlink(run_dir, &link);
-    }
-}
-
-/// Keypress action mapping (upstream gui.py:345-352): `q`/`Q`/ctrl-C
-/// detach, `l`/`L` toggle EN/中文. Upstream has NO arrow-key handling —
-/// the loop refreshes on the interval tick alone (the plan's "arrow
-/// parity" is: parity = no arrows; only these keys exist upstream).
-#[derive(Debug, PartialEq, Eq)]
-enum TuiKey {
-    Quit,
-    ToggleLang,
-    Ignore,
-}
-
-fn tui_key_action(ch: u8) -> TuiKey {
-    match ch {
-        b'q' | b'Q' | 0x03 => TuiKey::Quit,
-        b'l' | b'L' => TuiKey::ToggleLang,
-        _ => TuiKey::Ignore,
     }
 }
 
@@ -811,24 +798,29 @@ impl Drop for StdinRawMode {
 
 /// Terminal Kanban attach: a PURE board reader — the board file is the
 /// only channel, no IPC, no control-inbox writes (upstream's TUI contract,
-/// RD-2 §5). Loop mode polls stdin for keypresses (upstream
-/// `_poll_keypress`): `q`/`Q`/ctrl-C detach with the upstream line and
-/// exit 0 (M2-B T3). Declared deviations: no EN/中文 toggle — `l`/`L` are
-/// consumed as no-ops because the port has no i18n layer yet; cbreak goes
-/// through `stty(1)` rather than termios FFI (layout-agnostic, see
-/// [`StdinRawMode`]); stdin EOF exits cleanly. `crates/tui` is an empty
-/// stub and adding the `rsi-tui` dependency would violate the manifest
-/// constraint, so the frame renderer + key loop live here.
+/// RD-2 §5). Rendering goes through the `rsi-tui` kanban crate (the port
+/// of upstream `gui.py` `render_terminal_frame`, incl. the EN/中文 i18n
+/// layer), so the `[L]`/`l` language toggle is live, not a no-op. Loop
+/// mode polls stdin for keypresses (upstream `_poll_keypress`):
+/// `q`/`Q`/ctrl-C detach with the upstream line and exit 0 (M2-B T3).
+/// Declared deviations: cbreak goes through `stty(1)` rather than termios
+/// FFI (layout-agnostic, see [`StdinRawMode`]); stdin EOF exits cleanly;
+/// upstream's `--once`-on-missing-board hard error is kept (the port
+/// resolves the board up front like the M2 reader did).
 fn tui_execute(args: &TuiArgs) -> Result<()> {
     let board_fp = resolve_board_file(if args.run_dir.is_empty() {
         None
     } else {
         Some(Path::new(&args.run_dir))
     })?;
-    let run_dir = board_parent(&board_fp).to_path_buf();
+    let mut lang = normalize_lang(
+        Some(&args.lang),
+        std::env::var("REDRSI_LANG").ok().as_deref(),
+    );
     if args.once {
         let board = read_board(&board_fp)?;
-        print!("{}", tui_frame(&board, &run_dir));
+        // Upstream `print(frame)` (gui.py:333-335): frame + newline.
+        println!("{}", frame(&board, lang));
         return Ok(());
     }
     let raw = StdinRawMode::enter();
@@ -837,8 +829,9 @@ fn tui_execute(args: &TuiArgs) -> Result<()> {
         // Upstream re-reads each tick and keeps the last frame when the
         // board is momentarily missing/unparsable (gui.py:329-336).
         if let Ok(board) = read_board(&board_fp) {
-            // Clear screen + home (upstream `\033[2J\033[H`).
-            print!("\u{1b}[2J\u{1b}[H{}", tui_frame(&board, &run_dir));
+            // Clear screen + home + frame + newline (upstream
+            // `"\033[2J\033[H" + frame + "\n"`, gui.py:337).
+            println!("\u{1b}[2J\u{1b}[H{}", frame(&board, lang));
             io::stdout().flush().ok();
         }
         if !raw.active {
@@ -847,14 +840,17 @@ fn tui_execute(args: &TuiArgs) -> Result<()> {
             continue;
         }
         match poll_stdin_key(sys::STDIN_FD, interval) {
-            KeyPoll::Key(ch) => match tui_key_action(ch) {
-                TuiKey::Quit => {
+            KeyPoll::Key(ch) => match key_action(ch) {
+                KeyAction::Quit => {
                     // Upstream gui.py:349-351 (brand-adjusted).
                     println!("\nDetached rsi-serve Terminal TUI.");
                     return Ok(());
                 }
-                // No i18n layer yet — consumed as a no-op (stub above).
-                TuiKey::ToggleLang | TuiKey::Ignore => {}
+                // Live i18n toggle (gui.py:346-347): the next frame
+                // renders in the other language — the rsi-tui port of
+                // upstream's `active_lang` flip.
+                KeyAction::ToggleLang => lang = lang.toggle(),
+                KeyAction::Ignore => {}
             },
             // stdin closed (e.g. piped input exhausted): clean exit.
             KeyPoll::Eof => return Ok(()),
@@ -863,13 +859,25 @@ fn tui_execute(args: &TuiArgs) -> Result<()> {
     }
 }
 
+/// One kanban frame via `rsi-tui` (the `gui.py:117-276` port). The
+/// `--run-dir` line the M0 hand-rolled frame carried is not an upstream
+/// frame element (upstream prints the board only) — dropped for parity.
+fn frame(board: &SharedBoard, lang: Lang) -> String {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    render_kanban_frame(board, lang, now_unix)
+}
+
 /// Board-sourced strings are attacker-influenceable whenever the run dir
 /// is (shared-pod symlink swap or a planted `--run-dir`): strip
 /// terminal-control characters — ESC/C0 enable ANSI screen reprogramming
 /// and OSC-52 clipboard injection — before they reach the operator's
 /// terminal. `\n`/`\t` survive; total length is capped so a hostile board
 /// cannot flood the frame. Applied to EVERY board-sourced string in the
-/// frame renderer (status, stop_reason, model, gpu, agents, reject).
+/// `demo` text frame (status, stop_reason, model, gpu, agents, reject);
+/// the `tui` kanban sanitizes inside `rsi-tui` (`sanitize::sanitize_cell`).
 const SANITIZE_MAX_CHARS: usize = 160;
 
 fn sanitize_board_text(s: &str) -> String {
@@ -877,73 +885,6 @@ fn sanitize_board_text(s: &str) -> String {
         .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
         .take(SANITIZE_MAX_CHARS)
         .collect()
-}
-
-/// One Kanban frame (upstream `render_terminal_frame` shape, text-only):
-/// status + stop reason, model, throughputs, verdict counts, agent strip,
-/// latest reject. Every board-sourced string goes through
-/// [`sanitize_board_text`] first (adv-review: terminal injection).
-fn tui_frame(board: &SharedBoard, run_dir: &Path) -> String {
-    let speedup_x = if board.baseline_tok_s > 0.0 {
-        board.current_best_tok_s / board.baseline_tok_s
-    } else {
-        0.0
-    };
-    let mut out = String::new();
-    out.push_str("=== rsi-serve Terminal TUI ===\n");
-    out.push_str(&format!(
-        "run      : {}\n",
-        sanitize_board_text(&run_dir.display().to_string())
-    ));
-    let status = sanitize_board_text(&board.status);
-    if board.stop_reason.is_empty() {
-        out.push_str(&format!("status   : {status}\n"));
-    } else {
-        out.push_str(&format!(
-            "status   : {}  ({})\n",
-            status,
-            sanitize_board_text(&board.stop_reason)
-        ));
-    }
-    out.push_str(&format!(
-        "model    : {} on {} (tp={})\n",
-        sanitize_board_text(&board.model_name),
-        sanitize_board_text(&board.gpu_name),
-        board.tp_size
-    ));
-    out.push_str(&format!("baseline : {:.1} tok/s\n", board.baseline_tok_s));
-    out.push_str(&format!(
-        "best     : {:.1} tok/s\n",
-        board.current_best_tok_s
-    ));
-    out.push_str(&format!(
-        "speedup  : {speedup_x:.2}x (+{:.1}%)\n",
-        board.cumulative_speedup_pct
-    ));
-    out.push_str(&format!(
-        "accepted : {}   rejected: {}\n",
-        board.accepted_count, board.rejected_count
-    ));
-    let agents: Vec<String> = board
-        .agents
-        .iter()
-        .map(|a| {
-            format!(
-                "{}:{}",
-                sanitize_board_text(&a.agent_id),
-                sanitize_board_text(&a.state)
-            )
-        })
-        .collect();
-    out.push_str(&format!("agents   : {}\n", agents.join(", ")));
-    if let Some(last) = board.rejected_recent.last() {
-        out.push_str(&format!(
-            "latest reject: #{} {}\n",
-            last.seq_id,
-            sanitize_board_text(&last.reject_reason)
-        ));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1117,14 +1058,15 @@ mod tests {
     fn tui_key_action_maps_upstream_keys() {
         // gui.py:345-352: q/Q/ctrl-C detach, l/L toggle, everything else
         // (incl. arrow-key ESC sequences) ignored — upstream has no
-        // arrow handling.
-        assert_eq!(tui_key_action(b'q'), TuiKey::Quit);
-        assert_eq!(tui_key_action(b'Q'), TuiKey::Quit);
-        assert_eq!(tui_key_action(0x03), TuiKey::Quit);
-        assert_eq!(tui_key_action(b'l'), TuiKey::ToggleLang);
-        assert_eq!(tui_key_action(b'L'), TuiKey::ToggleLang);
-        assert_eq!(tui_key_action(b'x'), TuiKey::Ignore);
-        assert_eq!(tui_key_action(0x1b), TuiKey::Ignore); // ESC (arrow prefix)
+        // arrow handling. The mapping lives in rsi-tui (the CLI's loop
+        // delegates to it); pinned here at the call-site crate too.
+        assert_eq!(key_action(b'q'), KeyAction::Quit);
+        assert_eq!(key_action(b'Q'), KeyAction::Quit);
+        assert_eq!(key_action(0x03), KeyAction::Quit);
+        assert_eq!(key_action(b'l'), KeyAction::ToggleLang);
+        assert_eq!(key_action(b'L'), KeyAction::ToggleLang);
+        assert_eq!(key_action(b'x'), KeyAction::Ignore);
+        assert_eq!(key_action(0x1b), KeyAction::Ignore); // ESC (arrow prefix)
     }
 
     #[test]
