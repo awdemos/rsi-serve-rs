@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex};
 use rsi_board::{Hotspot, LiveBoard, SharedBoard, read_board};
 use rsi_governance::{AttemptRecord, FileEdit, PatchRequest};
 use rsi_llm::{FixtureClient, FixtureReply};
+use rsi_runtime::investigator::{
+    InvestigatorError, NativeReActInvestigator, SteadyClock, StepRunner, TokenUsage,
+};
 use rsi_scheduler::{CentralScheduler, MockEngineAdapter, MockEvalScript, SchedulerConfig};
 use rsi_team::workflow::{ParallelNestedWorkflowRunner, RoundKind, RunnerCfg};
 use rsi_team::{
@@ -2484,4 +2487,337 @@ async fn fused_prompt_mirrors_upstream_instruction_block_and_notes_window() {
     // Notes window: last 6 of 8 facts (:719) — the oldest two drop out.
     assert!(user.contains("- fact-3") && user.contains("- fact-8"));
     assert!(!user.contains("- fact-1") && !user.contains("- fact-2"));
+}
+
+// ---------------------------------------------------------------------------
+// M5 §6.3-3 — nested step-2 ReAct wiring: `with_investigator` makes the
+// `inv_*` budgets live (the call site runs the bounded loop under the
+// config budgets, writes `investigation/investigation_report.json`, and
+// feeds the decision into the analyze/fused prompts). Scripted fakes are
+// test-only per the repo convention (AGENTS.md M2-B).
+// ---------------------------------------------------------------------------
+
+/// Scripted step runner: pops queued replies, records every call (mirrors
+/// `crates/runtime/tests/investigator.rs` — test-only fake).
+struct ScriptedStepRunner {
+    replies: Mutex<std::collections::VecDeque<Result<(Value, TokenUsage), String>>>,
+    calls: Mutex<Vec<(String, String, Value)>>,
+}
+
+impl ScriptedStepRunner {
+    fn new(replies: Vec<Result<(Value, TokenUsage), String>>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.into()),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+    fn call_log(&self) -> Vec<(String, String, Value)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl StepRunner for ScriptedStepRunner {
+    fn run(
+        &self,
+        step_name: &str,
+        system_prompt: &str,
+        step_ctx: &Value,
+        _out_dir: &Path,
+    ) -> Result<(Value, TokenUsage), InvestigatorError> {
+        self.calls.lock().unwrap().push((
+            step_name.to_string(),
+            system_prompt.to_string(),
+            step_ctx.clone(),
+        ));
+        let item = self.replies.lock().unwrap().pop_front();
+        match item {
+            Some(Ok(pair)) => Ok(pair),
+            Some(Err(msg)) => Err(InvestigatorError::StepRunner(msg)),
+            None => panic!("scripted step runner exhausted"),
+        }
+    }
+}
+
+/// Sequence-driven clock: pops one value per read; repeats the last value
+/// once exhausted (deterministic time-budget tests without real waits —
+/// same shape as the runtime suite's `SeqClock`).
+struct SeqClock {
+    values: Mutex<std::collections::VecDeque<f64>>,
+    last: Mutex<f64>,
+}
+
+impl SeqClock {
+    fn new(values: Vec<f64>) -> Arc<Self> {
+        Arc::new(Self {
+            values: Mutex::new(values.into()),
+            last: Mutex::new(0.0),
+        })
+    }
+}
+
+impl SteadyClock for SeqClock {
+    fn now_secs(&self) -> f64 {
+        let mut values = self.values.lock().unwrap();
+        if let Some(v) = values.pop_front() {
+            *self.last.lock().unwrap() = v;
+        }
+        *self.last.lock().unwrap()
+    }
+}
+
+fn zero_usage() -> TokenUsage {
+    TokenUsage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_input_tokens: 0,
+    }
+}
+
+fn inv_reply(action: &str) -> (Value, TokenUsage) {
+    (json!({"action": action}), zero_usage())
+}
+
+fn inv_tool_reply(tool: &str, args: Value) -> (Value, TokenUsage) {
+    (
+        json!({"action": "tool", "tool": tool, "args": args}),
+        zero_usage(),
+    )
+}
+
+/// Runner wired with the scripted investigator (the M5 call-site shape).
+fn wired_runner(
+    h: &Harness,
+    llm: Arc<FixtureClient>,
+    plan: &PlannedRound,
+    inv: Arc<NativeReActInvestigator>,
+    clock: Option<Arc<SeqClock>>,
+) -> ParallelNestedWorkflowRunner<FixtureClient> {
+    let cfg = RunnerCfg {
+        agent_id: plan.agent_id.clone(),
+        role: plan.role.clone(),
+        mission: format!("mock mission for {}", plan.role),
+        llm,
+        scheduler: h.scheduler.clone(),
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: Some(h.evolver.clone()),
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+        gate_anchor: None,
+    };
+    ParallelNestedWorkflowRunner::new(cfg).with_investigator(inv, clock.map(|c| c as Arc<_>))
+}
+
+fn round_inv_report(h: &Harness, agent_id: &str, round: u32) -> Value {
+    let path = h
+        .run_dir
+        .join("nested_workflows")
+        .join(agent_id)
+        .join(format!("round_{round:03}"))
+        .join("investigate")
+        .join("investigation_report.json");
+    serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
+        .unwrap_or_else(|e| panic!("investigation report must parse: {e}"))
+}
+
+/// Budget observation #1: the soft STEP limit is observed — the loop stops
+/// after `inv_soft_steps` steps and the report carries the bounded trace.
+/// The evolver config for turbo is `inv_soft_steps=1, inv_hard_steps=2`
+/// (autoscale.rs); the call site feeds exactly those into
+/// `InvestigationBudget`, so two queued conclusive replies cannot both run.
+#[tokio::test]
+async fn investigate_runs_within_soft_step_budget() {
+    let mut h = Harness::new("inv-steps", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let fakes = ScriptedStepRunner::new(vec![
+        Ok(inv_tool_reply(
+            "inspect_runtime_state",
+            json!({"aspect": "hotspots"}),
+        )),
+        Ok(inv_reply("propose_candidate")),
+        Ok(inv_reply("propose_candidate")),
+    ]);
+    let inv = Arc::new(NativeReActInvestigator::new(fakes.clone()));
+    let llm = llm_with(vec![plan.proposal.clone()]);
+    let runner = wired_runner(&h, llm.clone(), &plan, inv, None);
+
+    let outcome = runner.run_round().await.expect("round succeeds");
+    assert_eq!(outcome.kind, RoundKind::Adopted);
+
+    // The budget was observed: exactly soft_steps (1) runner calls.
+    let log = fakes.call_log();
+    assert_eq!(log.len(), 1, "soft step budget must cap the loop at 1 step");
+    assert_eq!(log[0].0, "investigate_s01");
+    // The step context carries the budget contract from the config.
+    let budget = &log[0].2["budget"];
+    assert_eq!(budget["soft_limit_steps"], json!(1));
+    assert_eq!(budget["hard_limit_steps"], json!(2));
+    assert_eq!(budget["current_step"], json!(1));
+
+    // The report artifact exists under the round dir with the bounded trace.
+    let report = round_inv_report(&h, &plan.agent_id, 1);
+    assert_eq!(report["round"], json!(1));
+    assert_eq!(report["steps_used"], json!(1));
+    assert_eq!(report["allowed_steps_final"], json!(1));
+    assert_eq!(
+        report["steps_trace"].as_array().unwrap().len(),
+        1,
+        "trace must stay within the step budget"
+    );
+}
+
+/// Budget observation #2: the TIME budget is observed — the loop stops with
+/// `time_budget_reached` once elapsed time passes the budget, even though
+/// step budget remains. The turbo config's `inv_soft_steps=1` would exit on
+/// step exhaustion before the loop-top time check can fire again, so this
+/// uses the evolver-less runner fallback (`inv_soft_steps=2`,
+/// `inv_soft_sec=40.0`, `inv_hard_sec=80.0`): step 1 runs, the next
+/// loop-top check sees elapsed 41.0 >= 40.0 and stops.
+#[tokio::test]
+async fn investigate_stops_on_time_budget() {
+    let mut h = Harness::new("inv-time", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let fakes = ScriptedStepRunner::new(vec![
+        Ok(inv_tool_reply(
+            "inspect_runtime_state",
+            json!({"aspect": "hotspots"}),
+        )),
+        Ok(inv_reply("propose_candidate")),
+        Ok(inv_reply("propose_candidate")),
+    ]);
+    let inv = Arc::new(NativeReActInvestigator::new(fakes.clone()));
+    // Clock reads: t0=0.0, loop-top check 0.0 (step 1 runs), next check
+    // 41.0 >= soft 40.0 -> stop after exactly one step; the trailing
+    // reads feed the final `wall_sec` computation.
+    let clock = SeqClock::new(vec![0.0, 0.0, 41.0, 41.0, 41.0]);
+    // Evolver-less runner: the fallback config carries the 2-step/40s
+    // budget — and `standard_6step`, so the proposal stage is analyze +
+    // implement (two fixture replies).
+    let llm = llm_with(vec![
+        json!({"summary": "analyze", "target_scope": plan.request.target_scope.clone(), "inspect_targets": [], "fleet_actions": []}),
+        plan.proposal.clone(),
+    ]);
+    let cfg = RunnerCfg {
+        agent_id: plan.agent_id.clone(),
+        role: plan.role.clone(),
+        mission: format!("mock mission for {}", plan.role),
+        llm,
+        scheduler: h.scheduler.clone(),
+        board: h.board.clone(),
+        task_notes: h.notes.clone(),
+        evolver: None,
+        engine_dir: h.engine_dir.clone(),
+        hot_plugged: false,
+        explicit_files: vec![],
+        gate_anchor: None,
+    };
+    let runner =
+        ParallelNestedWorkflowRunner::new(cfg).with_investigator(inv, Some(clock as Arc<_>));
+
+    let outcome = runner.run_round().await.expect("round succeeds");
+    assert_eq!(outcome.kind, RoundKind::Adopted);
+
+    let log = fakes.call_log();
+    assert_eq!(
+        log.len(),
+        1,
+        "time budget must stop the loop before the step budget"
+    );
+    let report = round_inv_report(&h, &plan.agent_id, 1);
+    assert_eq!(report["stop_reason"], json!("time_budget_reached"));
+    // No conclusive candidate → the default insufficient-evidence decision.
+    assert_eq!(report["decision"]["action"], json!("insufficient_evidence"));
+}
+
+/// The decision rides into the turbo-fused step-3 prompt:
+/// `## Investigation Decision` (upstream nested_workflow.py:718) carries
+/// the loop's conclusive candidate.
+#[tokio::test]
+async fn investigation_decision_lands_in_fused_prompt() {
+    let mut h = Harness::new("inv-fused", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let fakes = ScriptedStepRunner::new(vec![Ok((
+        json!({"action": "propose_candidate", "summary": "swap fwd kernel",
+              "open_clues": ["check cuda graph capture"]}),
+        zero_usage(),
+    ))]);
+    let inv = Arc::new(NativeReActInvestigator::new(fakes));
+    let llm = llm_with(vec![plan.proposal.clone()]);
+    let runner = wired_runner(&h, llm.clone(), &plan, inv, None);
+
+    let outcome = runner.run_round().await.expect("round succeeds");
+    assert_eq!(outcome.kind, RoundKind::Adopted);
+    let calls = llm.calls();
+    assert_eq!(calls.len(), 1, "turbo_fused: one proposal call");
+    assert!(
+        calls[0].user.contains("## Investigation Decision"),
+        "fused prompt must carry the investigation decision section"
+    );
+    assert!(
+        calls[0].user.contains("swap fwd kernel"),
+        "decision summary must ride into the prompt"
+    );
+    // The loop's open clues forward into the cross-round notes sink.
+    let notes: Value =
+        serde_json::from_str(&std::fs::read_to_string(h.run_dir.join("task_notes.json")).unwrap())
+            .unwrap();
+    assert!(
+        notes["open_clues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_str() == Some("check cuda graph capture")),
+        "investigate open clues must land in the team notes sink"
+    );
+}
+
+/// No investigator wired (the default `RunnerCfg` shape): the round keeps
+/// the pre-M5 step-2 shape — no `investigate/` artifact, identical LLM
+/// call count.
+#[tokio::test]
+async fn unwired_runner_keeps_pre_m5_step2_shape() {
+    let mut h = Harness::new("inv-off", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let llm = llm_with(vec![plan.proposal.clone()]);
+    let runner = h.runner(llm.clone(), &plan, vec![]);
+
+    let outcome = runner.run_round().await.expect("round succeeds");
+    assert_eq!(outcome.kind, RoundKind::Adopted);
+    assert_eq!(llm.calls().len(), 1);
+    let rdir = h
+        .run_dir
+        .join("nested_workflows")
+        .join(&plan.agent_id)
+        .join("round_001");
+    assert!(
+        !rdir.join("investigate").exists(),
+        "unwired rounds must not run the investigate loop"
+    );
+}
+
+/// Investigator seam failure surfaces as `WorkflowError::Investigate`
+/// (typed, never a silent skip): a runner that raises fails the round.
+#[tokio::test]
+async fn investigator_seam_failure_is_a_typed_round_error() {
+    let mut h = Harness::new("inv-err", true);
+    h.plan_sequential(1);
+    let plan = h.plan[0].clone();
+    let fakes = ScriptedStepRunner::new(vec![Err("llm transport down".to_string())]);
+    let inv = Arc::new(NativeReActInvestigator::new(fakes));
+    let llm = llm_with(vec![plan.proposal.clone()]);
+    let runner = wired_runner(&h, llm.clone(), &plan, inv, None);
+
+    let err = runner
+        .run_round()
+        .await
+        .expect_err("seam failure must fail the round");
+    assert!(
+        matches!(err, rsi_team::workflow::WorkflowError::Investigate(_)),
+        "expected WorkflowError::Investigate, got {err:?}"
+    );
 }
