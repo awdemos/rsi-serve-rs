@@ -478,3 +478,26 @@ observatory fidelity `94253f6` (merge `c8736d1`) · group C pulse/quality boot w
 `4af3c15` (merge `baa7c6f`) · T19/T20 `445d01c` · direct_goal `c1d2e38` (merge
 `073099a`) · secfix `d26765f`/`87cfb3e` (merges `955a601`/`858bbf0`) · flake fixes
 `23f6a7f`/`94c70d5`/`1d97c8e`/`59f6876`.
+
+## 10. M5 rulings & wiring (2026-12-20)
+
+**`replay` stub — PINNED, not retired** (closes M4 plan T17's pin-or-retire
+decision). The design spec pins the semantics (improvement #5,
+`docs/superpowers/specs/2026-12-14-rsi-serve-rs-design.md:106-108`): every LLM
+proposal and trial verdict is journaled append-only at `runs/<id>/journal.jsonl`
+(already produced by `start` — see AGENTS.md Step 3), and `rsi-serve replay`
+re-runs the decision loop offline from that journal. Upstream has no `replay`
+subcommand (`run.py:609-620`), so this is a deliberate Rust-side addition, not a
+parity break; the stub stays exit-2 (`crates/cli/src/commands/mod.rs:49`) until
+the offline re-run is implemented against the existing journal format. Do not
+wire it to anything invented; the journal is the contract.
+
+**M5 workstream-1 wiring landed** (merges `27295c4d`/`82b69b41`/`3613b0a5`,
+gates 1448/1448 at `e77d044d`): CLI `tui` renders via `rsi-tui` kanban with
+live `l`/`L` language toggle + `--lang en|zh`/`REDRSI_LANG` (§6.6-12 closed);
+nested step-2 `NativeReActInvestigator` call site live in `rsi-team` workflow
+rounds so `inv_soft/hard_steps` + `inv_*_sec` budgets are enforced (§6.3-3
+closed; report decision forwarded to analyze/fused prompts, open clues merged
+into the cross-round notes sink). Still open for M5: T23 deferred/partial test
+rows, `export_ascend_traces` subprocess leg + live SSH trace retrieval
+(pod-gated), README rsi-tui line refresh.

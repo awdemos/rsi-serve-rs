@@ -43,9 +43,11 @@ fn not_implemented(command: &str) -> ExitCode {
 /// Stub — deliberately NOT an upstream subcommand: upstream's
 /// `_COMMAND_DISPATCH` (redrsi_serve/run.py:609-620) lists start,
 /// add-agent, tui, gui, web, prepare-engine, demo, evolve, stop and doctor,
-/// and no `replay`. The M4 plan (T17) keeps the name as an explicit stub
-/// until a journal/replay surface is specified upstream; wiring it to
-/// anything invented here would break CLI parity.
+/// and no `replay`. Ruling (PORT_MAP §10, 2026-12-20): PINNED, not retired —
+/// design spec improvement #5 (design.md:106-108) fixes the semantics:
+/// re-run the decision loop offline from the append-only
+/// `runs/<id>/journal.jsonl` that `start` already writes. Implement against
+/// that journal; wire nothing invented.
 pub fn replay() -> ExitCode {
     not_implemented("replay")
 }
