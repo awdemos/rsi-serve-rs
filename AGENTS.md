@@ -26,7 +26,7 @@ Read `recommended_mode` from the JSON:
 | `recommended_mode` | Meaning |
 |---|---|
 | `0-gpu-demo` | Expected on this host. Continue to Step 2. |
-| `live_rsi` / `ablation_3way` | Needs GPU + serving engine + `.redrsi.env` — those paths are stubs until M2; do not attempt. |
+| `live_rsi` / `ablation_3way` | Live `start` landed in M3 and `ablation` in M4, but both still need GPU + serving engine + `.redrsi.env`; on this 0-GPU host, do not attempt. |
 
 `doctor --check-api` runs a live probe with upstream tri-state semantics (2xx–3xx →
 `true`; 404/405 → `true` + "(endpoint reachable; /models not exposed)"; other →
@@ -116,9 +116,10 @@ scripted-mock values, never as live-optimized results.
 - **Report only numbers read from artifacts** (`runs/latest/shared_board.json`, gate
   output); never invent or extrapolate metrics.
 - **Never print API keys** or `.redrsi.env` contents.
-- Working set at M2-B: `doctor` (+`--check-api`), `demo`, `start --mock-engine` (all
-  modes lease), `stop`, `tui`; `web`/`evolve`/`prepare-engine`/`add-agent`/`replay` exit
-  2 with `not implemented` — expected (M3), not a regression.
+- Working set: `doctor` (+`--check-api`), `demo`, `start` (mock and live modes; all
+  modes lease), `stop`, `tui` (kanban via `rsi-tui`), `web`, `evolve`, `prepare-engine`,
+  `add-agent`, and `ablation` are real; `replay` remains the only `not implemented`
+  (exit 2) stub.
 - Do **not** ad-hoc-fix the open gaps listed in `docs/PORT_MAP.md` §6.3/§6.5 — they are
   pinned prerequisites (M3+) with upstream line references and task-report evidence.
 - Conventional commits; change only files your task names; docs live in `README.md`,
