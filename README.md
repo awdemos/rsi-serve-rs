@@ -1,12 +1,5 @@
 # rsi-serve-rs
 
-<!-- product-intro-video -->
-<a href="https://github.com/awdemos/rsi-serve-rs/releases/download/intro-video/awdemos-rsi-serve-rs-intro.mp4?v=3"><img src="https://github.com/awdemos/rsi-serve-rs/releases/download/intro-video/awdemos-rsi-serve-rs-preview.gif?v=3" alt="Rsi Serve RS intro video preview (click for full video with sound)" width="100%"></a>
-
-<p align="center"><a href="https://github.com/awdemos/rsi-serve-rs/releases/download/intro-video/awdemos-rsi-serve-rs-intro.mp4?v=3">Watch or download the intro video with sound (MP4)</a> | <a href="https://github.com/awdemos/rsi-serve-rs/releases/download/intro-video/awdemos-rsi-serve-rs-poster.jpg?v=3">Poster image</a></p>
-<!-- /product-intro-video -->
-
-
 A Rust port of RedRSI-Serve, a multi-agent system that coordinates language-model agents to tune settings for an LLM serving engine. The control plane is one static binary with a typed shared board file, atomic board writes, and no Python on the control-plane path. The external contracts stay compatible with the Python original: the `shared_board.json` schema, the `runs/` directory layout, and the CLI subcommand shape.
 
 Design notes: [docs/superpowers/specs/2026-12-14-rsi-serve-rs-design.md](docs/superpowers/specs/2026-12-14-rsi-serve-rs-design.md). Module-by-module mapping from the Python original to Rust crates: [docs/PORT_MAP.md](docs/PORT_MAP.md). The upstream repository is a read-only reference and is never modified from here.
