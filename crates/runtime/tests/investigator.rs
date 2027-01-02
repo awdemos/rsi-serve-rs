@@ -1671,8 +1671,8 @@ fn external_cli_success_extracts_json_and_pins_argv() {
 }
 
 #[test]
-fn external_cli_non_codex_uses_p_flag_and_claude_binary() {
-    let t = TempDir::new("cli-claude");
+fn external_cli_non_codex_uses_p_flag_and_assistant_binary() {
+    let t = TempDir::new("cli-assistant");
     seed_engine(t.path());
     let launcher = ScriptedLauncher::new(
         true,
@@ -1681,7 +1681,7 @@ fn external_cli_non_codex_uses_p_flag_and_claude_binary() {
             stdout: "{}".to_string(),
         }),
     );
-    let inv = cli_inv(launcher.clone(), "claude");
+    let inv = cli_inv(launcher.clone(), "assistant");
     let tb = open_toolbox(t.path(), json!({}), None, BTreeMap::new());
     let mut notes = notes_in(t.path());
     inv.investigate(
@@ -1697,7 +1697,7 @@ fn external_cli_non_codex_uses_p_flag_and_claude_binary() {
     )
     .unwrap();
     let runs = launcher.run_log();
-    assert_eq!(&runs[0].0[..2], &["claude".to_string(), "-p".to_string()]);
+    assert_eq!(&runs[0].0[..2], &["assistant".to_string(), "-p".to_string()]);
 }
 
 #[test]
